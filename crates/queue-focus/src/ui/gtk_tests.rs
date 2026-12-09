@@ -1207,7 +1207,7 @@ fn receipts_settle_what_the_window_sent() {
     let window = main_of(&ui).window.clone();
     let alerted = |heading: &str| has_label(&window, heading);
     let received = |command: Id, outcome: ReceiptOutcome| {
-        ui.settle(&Settlement { command, outcome }, None);
+        ui.settle(&Settlement { command, outcome });
         settle();
     };
     let refused = || ReceiptOutcome::Rejected {
@@ -1266,14 +1266,21 @@ fn receipts_settle_what_the_window_sent() {
     // A receipt for a change sent from elsewhere is not this window's to tell.
     received(Id::new_v4(), refused());
     assert!(window.visible_dialog().is_none());
-    // What came with it still is: a warning about saving it, as before
-    // receipts carried their warnings.
-    ui.settle(
-        &Settlement {
-            command: Id::new_v4(),
-            outcome: ReceiptOutcome::Applied { revision: 1 },
+    // A warning that came with it is told all the same: it is about the
+    // device's storage, whoever sent the command.
+    service.announce(
+        crate::service::Changes {
+            tasks: false,
+            settings: false,
+            status: false,
         },
-        Some("The receipt was saved, but not durably."),
+        qf_sync::WorkerUpdate {
+            settlement: Some(Settlement {
+                command: Id::new_v4(),
+                outcome: ReceiptOutcome::Applied { revision: 1 },
+            }),
+            warning: Some("The receipt was saved, but not durably.".into()),
+        },
     );
     settle();
     assert!(alerted("Queue Focus needs attention"));
@@ -1853,11 +1860,11 @@ fn a_shared_queue_takes_drops_and_adds_the_server_decides() {
     hero_target.emit_by_name::<()>("leave", &[]);
     assert!(!hero.has_css_class("drop-into"));
 
-    // A receipt that comes with a warning about saving it is told over the
-    // window that sent its command, even with the main window open, and
-    // before that window, its task added, would go. The event tells it: the
-    // status, which changes a moment before in the same exchange and names
-    // the same command, settles nothing then.
+    // A receipt that comes with a warning about saving it: the warning is
+    // told first, over the quick add window in front of the main one, and
+    // the window, its task added, stays for it. The event settles the add:
+    // the status, which changes a moment before in the same exchange and
+    // names the same command, settles nothing then.
     ui.quick_add_dialog();
     settle();
     let quick = ui.quick.get().unwrap();
@@ -1896,6 +1903,20 @@ fn a_shared_queue_takes_drops_and_adds_the_server_decides() {
     assert!(quick.window.is_visible(), "which stays for it");
     assert_eq!(quick.entry.text(), "", "its task added");
     assert_eq!(ui.waits.borrow().len(), 0);
+    quick.window.close();
+    settle();
+    assert_eq!(visible_toplevels(), 1);
+    // With both windows shown, an alert goes over the one the user is in.
+    ui.quick_add_dialog();
+    settle();
+    window.present();
+    settle();
+    assert!(window.is_active() && !quick.window.is_active());
+    ui.tell("Something to read", "Over the window the user is in.");
+    settle();
+    assert!(window.visible_dialog().is_some(), "over the main window");
+    assert!(!quick.alerting());
+    close_alert(&window);
     quick.window.close();
     settle();
     assert_eq!(visible_toplevels(), 1);

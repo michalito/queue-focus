@@ -182,15 +182,15 @@ impl Ui {
                 let weak = weak.clone();
                 glib::idle_add_local_once(move || {
                     if let Some(ui) = weak.upgrade() {
-                        ui.settle(&settlement, None);
+                        ui.settle(&settlement);
                     }
                 });
             }
         });
         let weak = Rc::downgrade(&ui);
-        service.on_settled(move |settlement, warning| {
+        service.on_settled(move |settlement| {
             if let Some(ui) = weak.upgrade() {
-                ui.settle(settlement, warning);
+                ui.settle(settlement);
             }
         });
         // A setting changed here, or from another client over D-Bus: put the
@@ -286,19 +286,26 @@ impl Ui {
         self.main.get().expect("built above")
     }
 
-    /// A dialog presented on a hidden window is never seen: only offer visible ones.
+    /// The window an alert goes over: the one the user is in, else the quick
+    /// add window, which opens in front of the main one. A dialog presented
+    /// on a hidden window is never seen, so only visible ones are offered.
     fn visible_window(&self) -> Option<gtk::Window> {
+        let quick = self
+            .quick
+            .get()
+            .filter(|q| q.window.is_visible())
+            .map(|q| q.window.clone());
         let main = self
             .main
             .get()
             .filter(|m| m.window.is_visible())
             .map(|m| m.window.clone().upcast::<gtk::Window>());
-        main.or_else(|| {
-            self.quick
-                .get()
-                .filter(|q| q.window.is_visible())
-                .map(|q| q.window.clone())
-        })
+        let active = [&quick, &main]
+            .into_iter()
+            .flatten()
+            .find(|w| w.is_active())
+            .cloned();
+        active.or(quick).or(main)
     }
 
     /// Show the alerts that came while nobody was looking.
@@ -370,7 +377,7 @@ impl Ui {
         self.update_sync_status();
         // Its event has gone by already, so nothing else will settle it.
         if let Some(settlement) = self.status_receipt() {
-            self.settle(&settlement, None);
+            self.settle(&settlement);
         }
     }
 
@@ -447,18 +454,11 @@ impl Ui {
     }
 
     /// Tell what the server decided about a change this window sent, the
-    /// first time either way says so, and what came with the receipt. A
-    /// refusal is told. An entry it locked is given back first, so an alert
-    /// hands the keyboard back to it: then cleared when its task was added
-    /// and it still holds what was sent. A warning goes over the window that
-    /// sent the change, before that window, its task added, can go.
-    fn settle(&self, settlement: &Settlement, warning: Option<&str>) {
-        const WARNING: &str = "Queue Focus needs attention";
+    /// first time either way says so. A refusal is told. An entry it locked
+    /// is given back first, so an alert hands the keyboard back to it: then
+    /// cleared when its task was added and it still holds what was sent.
+    fn settle(&self, settlement: &Settlement) {
         let Some(waiter) = self.waits.borrow_mut().settle(settlement) else {
-            // Not this window's change; what came with it is still told.
-            if let Some(warning) = warning {
-                self.alert(WARNING, warning);
-            }
             return;
         };
         let refusal = match &settlement.outcome {
@@ -467,9 +467,6 @@ impl Ui {
         };
         match waiter {
             Waiter::Change => {
-                if let Some(warning) = warning {
-                    self.alert(WARNING, warning);
-                }
                 if let Some(reason) = refusal {
                     self.alert("Shared change was not applied", &reason);
                 }
@@ -482,9 +479,6 @@ impl Ui {
                 unlock(&entry, focused);
                 // Over the window it was typed in, not whichever shows.
                 let window = entry.root().and_downcast::<gtk::Window>();
-                if let Some(warning) = warning {
-                    self.alert_over(window.as_ref(), WARNING, warning);
-                }
                 if let Some(reason) = refusal {
                     self.alert_over(window.as_ref(), "Shared task was not added", &reason);
                 } else if entry.text() == text {
