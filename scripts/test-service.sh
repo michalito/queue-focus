@@ -26,27 +26,7 @@ if [ "${QF_SERVICE_TEST_INNER:-}" != 1 ]; then
 EOF
   # Fails fsync on a directory while the named file exists, so the service
   # commits a change it cannot make crash-safe.
-  cat >"$TEST_ROOT/fail-dir-sync.c" <<'EOF'
-#define _GNU_SOURCE
-#include <dlfcn.h>
-#include <errno.h>
-#include <stdlib.h>
-#include <sys/stat.h>
-#include <unistd.h>
-
-int fsync(int fd) {
-    static int (*real_fsync)(int);
-    if (!real_fsync) real_fsync = (int (*)(int))dlsym(RTLD_NEXT, "fsync");
-    const char *flag = getenv("QF_FAIL_DIR_SYNC");
-    struct stat st;
-    if (flag && access(flag, F_OK) == 0 && fstat(fd, &st) == 0 && S_ISDIR(st.st_mode)) {
-        errno = EIO;
-        return -1;
-    }
-    return real_fsync(fd);
-}
-EOF
-  cc -shared -fPIC -o "$TEST_ROOT/fail-dir-sync.so" "$TEST_ROOT/fail-dir-sync.c" -ldl
+  cc -shared -fPIC -o "$TEST_ROOT/fail-dir-sync.so" "$ROOT/scripts/fail-dir-sync.c" -ldl
   export QF_SERVICE_TEST_INNER=1 TEST_ROOT
   export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
   export HOME="$TEST_ROOT/home" XDG_DATA_HOME="$TEST_ROOT/data"

@@ -6,6 +6,7 @@ use std::{fs, io, path::Path};
 pub struct Host {
     _lock: DataLock,
     worker: Option<Worker>,
+    warned: Repeats,
 }
 
 impl Host {
@@ -30,6 +31,7 @@ impl Host {
             Self {
                 _lock: lock,
                 worker,
+                warned: Repeats::default(),
             },
             engine,
             warning,
@@ -71,7 +73,15 @@ impl Host {
     }
 
     /// Channel receive/send and local persistence only. The worker owns HTTP.
+    /// A host pumps on every request and every second, and a warning that
+    /// repeats the last pump's is not told again.
     pub fn pump(&mut self, engine: &mut Engine) -> WorkerUpdate {
+        let mut update = self.exchange(engine);
+        update.warning = self.warned.only_new(update.warning);
+        update
+    }
+
+    fn exchange(&mut self, engine: &mut Engine) -> WorkerUpdate {
         let clock = match ClockSample::now() {
             Ok(clock) => clock,
             Err(error) => {
@@ -81,12 +91,30 @@ impl Host {
                 }
             }
         };
-        let update = match (&mut self.worker, engine.sync_client_mut()) {
+        let mut update = match (&mut self.worker, engine.sync_client_mut()) {
             (Some(worker), Some(client)) => worker.tick(client, clock),
             _ => WorkerUpdate::default(),
         };
         engine.refresh_sync(clock);
+        // A focus command saved short of durable storage was answered only
+        // that it is pending; the host tells the rest.
+        if let Some(untold) = engine.take_untold_warning() {
+            update.warning = Some(untold);
+        }
         update
+    }
+}
+
+/// The last warning told. One that comes again straight after is not news:
+/// it is told again only once a pump has passed without it.
+#[derive(Default)]
+pub(crate) struct Repeats(Option<String>);
+
+impl Repeats {
+    pub(crate) fn only_new(&mut self, warning: Option<String>) -> Option<String> {
+        let repeated = warning.is_some() && warning == self.0;
+        self.0.clone_from(&warning);
+        warning.filter(|_| !repeated)
     }
 }
 

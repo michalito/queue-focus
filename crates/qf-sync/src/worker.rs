@@ -26,6 +26,10 @@ pub struct Worker {
     halted: bool,
     discard_inflight: bool,
     last_tick: Option<u64>,
+    /// A client was opened since the last tick. A save it found short of
+    /// durable storage then was handed to nobody, so the first retry that
+    /// fails tells it.
+    opened: bool,
 }
 impl Worker {
     pub fn start(config: Config) -> io::Result<Self> {
@@ -62,6 +66,7 @@ impl Worker {
             halted: false,
             discard_inflight: false,
             last_tick: None,
+            opened: true,
         })
     }
     pub fn wake(&mut self) {
@@ -87,12 +92,14 @@ impl Worker {
         self.discard_inflight = self.busy;
         self.wake = true;
         self.next = 0;
+        self.opened = true;
     }
 
     /// Call on the existing serialized engine boundary. Only file saves and
     /// bounded channel operations happen here; HTTP is entirely on the worker.
     pub fn tick(&mut self, client: &mut Client, clock: ClockSample) -> WorkerUpdate {
         let mut update = WorkerUpdate::default();
+        let opened = std::mem::take(&mut self.opened);
         // The boot clock includes sleep. A resumed main loop should reconnect
         // promptly rather than wait out a pre-sleep network backoff.
         if self
@@ -161,9 +168,15 @@ impl Worker {
                 }
             }
         }
+        // A save that committed short of durable storage is told by whoever
+        // was handed it: the change's requester, or the receipt above. Each
+        // retry that fails again says nothing new, every tick, so it tells
+        // only an outage nobody was handed: one found when the client opened.
         if client.status(clock).state == ConnectionState::Durability {
             if let Err(error) = client.retry_durability() {
-                update.warning = Some(error.to_string());
+                if opened && update.warning.is_none() {
+                    update.warning = Some(error.to_string());
+                }
             }
         }
         if !self.halted && !self.busy && (self.wake || clock.boot >= self.next) {

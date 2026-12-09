@@ -559,3 +559,21 @@ fn transport_rejects_wrong_device_and_exposes_history_recovery_without_queue_ove
     assert!(error.recovery_required());
     assert!(!error.retryable());
 }
+
+/// A warning that comes again straight after is not told again, until a
+/// pump has passed without it or another has come between.
+#[test]
+fn a_warning_is_told_again_only_after_it_stopped() {
+    let mut warned = host::Repeats::default();
+    let worker_gone = || Some("Sync worker is unavailable; restart the app.".to_string());
+    assert!(warned.only_new(worker_gone()).is_some());
+    assert!(warned.only_new(worker_gone()).is_none());
+    assert!(warned.only_new(worker_gone()).is_none());
+    assert!(warned.only_new(None).is_none());
+    assert!(
+        warned.only_new(worker_gone()).is_some(),
+        "it stopped, and came back"
+    );
+    assert!(warned.only_new(Some("another".into())).is_some());
+    assert!(warned.only_new(worker_gone()).is_some());
+}

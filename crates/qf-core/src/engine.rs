@@ -455,6 +455,16 @@ impl Engine {
         self.shared_mut()?.retry()
     }
 
+    /// A save short of durable storage that no answer could carry, for the
+    /// host to tell: a focus command's, whose answer is only that it is
+    /// pending. Taken once.
+    pub fn take_untold_warning(&mut self) -> Option<String> {
+        match &mut self.queue {
+            Queue::Local(_) => None,
+            Queue::Shared(shared) => shared.take_untold(),
+        }
+    }
+
     /// Take in what the worker changed in the journal: the queue the views
     /// show and the status. Called after each exchange.
     pub fn refresh_sync(&mut self, clock: ClockSample) {

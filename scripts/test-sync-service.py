@@ -66,6 +66,10 @@ with tempfile.TemporaryDirectory(prefix="qf-sync-native-") as temporary:
     try:
         database = root / "server/queue.db"
         run([BIN / "qf-sync-server", "init", database])
+        # Preloaded into each service: syncing a directory fails while the
+        # device's marker exists, so a save commits short of durable storage.
+        shim = root / "fail-dir-sync.so"
+        run(["cc", "-shared", "-fPIC", "-o", shim, ROOT / "scripts/fail-dir-sync.c", "-ldl"])
 
         def server_start(address):
             process = launch([BIN / "qf-sync-server", "serve", database, address],
@@ -106,8 +110,11 @@ with tempfile.TemporaryDirectory(prefix="qf-sync-native-") as temporary:
                        GSK_RENDERER="cairo", GSETTINGS_BACKEND="memory")
             log = (directory / "service.log").open("w+")
             logs.append(log)
-            app = launch([BIN / "queue-focus", "service"], env=env, stdout=log, stderr=log)
-            devices.append({"env": env, "app": app, "data": data, "log": log})
+            marker = directory / "fail-dir-sync"
+            service_env = dict(env, LD_PRELOAD=str(shim), QF_FAIL_DIR_SYNC=str(marker))
+            app = launch([BIN / "queue-focus", "service"], env=service_env, stdout=log, stderr=log)
+            devices.append({"env": env, "service_env": service_env, "app": app, "data": data,
+                            "log": log, "log_path": directory / "service.log", "marker": marker})
 
         def state(device):
             return json.loads(run([BIN / "queue-focus", "status"], device["env"]).stdout)
@@ -153,7 +160,7 @@ with tempfile.TemporaryDirectory(prefix="qf-sync-native-") as temporary:
         assert state(a)["sync"]["summary"] == "1 change saved on this device, waiting to sync."
         run([BIN / "queue-focus", "quit"], a["env"])
         a["app"].wait(timeout=5)
-        a["app"] = launch([BIN / "queue-focus", "service"], env=a["env"],
+        a["app"] = launch([BIN / "queue-focus", "service"], env=a["service_env"],
                           stdout=a["log"], stderr=a["log"])
         wait_for(lambda: state(a)["sync"]["pending"] == 1, "journal survives app restart")
         refused = run(["gdbus", "call", "--session", "--dest", NAME, "--object-path", OBJECT,
@@ -184,7 +191,51 @@ with tempfile.TemporaryDirectory(prefix="qf-sync-native-") as temporary:
                             and state(d)["sync"]["pending"] == 0 for d in devices), "CLI completion")
         for device in devices:
             assert json.loads((device["data"] / "tasks.json").read_text())["tasks"].startswith("Sync is enabled")
-        print("native sync integration passed: two primary services, forwarded CLI, shared Now/pause/undo, offline restart and convergence")
+
+        # A save that commits short of durable storage is told once, by
+        # whoever was handed it, however often the service retries meanwhile:
+        # every request and every second.
+        def told(device):
+            """How many times the service has told of a failed directory sync."""
+            return device["log_path"].read_text().count("Input/output error")
+
+        def outage(device, cause, label):
+            before = told(device)
+            device["marker"].touch()
+            cause()
+            wait_for(lambda: state(device)["sync"]["state"] == "durability", f"{label} short of storage")
+            time.sleep(3)
+            assert told(device) == before + 1, (label, told(device) - before)
+            device["marker"].unlink()
+            wait_for(lambda: state(device)["sync"]["state"] == "online", f"{label} made crash-safe")
+            assert told(device) == before + 1, (label, "told again once cured")
+
+        # A receipt saved short of storage: the exchange that brought it was
+        # handed the failure, and tells it.
+        def serve_again():
+            global server
+            server, _ = server_start(address)
+
+        stop(server)
+        wait_for(lambda: state(a)["sync"]["state"] == "offline", "offline for the receipt")
+        run([BIN / "queue-focus", "add", "Short of storage"], a["env"])
+        outage(a, serve_again, "a receipt")
+        wait_for(lambda: state(a)["sync"]["pending"] == 0, "the receipt's change synced")
+        # A change to Now saved short of storage: its answer says only that
+        # it is pending, so the service tells the rest.
+        short = next(t["id"] for t in state(a)["next"] if t["title"] == "Short of storage")
+        outage(a, lambda: call(a, "Promote", str(short), pending=True), "a change to Now")
+        wait_for(lambda: state(a)["current"] and state(a)["current"]["title"] == "Short of storage",
+                 "the change to Now applied once crash-safe")
+        # Short of storage when the service starts: nobody was handed it, and
+        # the service tells it.
+        def restart():
+            run([BIN / "queue-focus", "quit"], a["env"])
+            a["app"].wait(timeout=5)
+            a["app"] = launch([BIN / "queue-focus", "service"], env=a["service_env"],
+                              stdout=a["log"], stderr=a["log"])
+        outage(a, restart, "a start")
+        print("native sync integration passed: two primary services, forwarded CLI, shared Now/pause/undo, offline restart and convergence, durability outages told once")
         succeeded = True
     finally:
         for process in reversed(processes):
