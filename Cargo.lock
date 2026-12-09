@@ -1446,12 +1446,15 @@ dependencies = [
 name = "queue-focus"
 version = "0.6.0"
 dependencies = [
+ "axum",
  "gio",
  "gtk4",
  "libadwaita",
  "qf-core",
  "qf-sync",
+ "qf-sync-server",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]

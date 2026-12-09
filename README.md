@@ -685,7 +685,7 @@ make run
 
 `make test` runs the Rust workspace tests, native prerequisite tests, extension tests, local installer integration tests, and version integration tests. The integration tests use temporary homes and project copies. They do not install into the developer account.
 
-`make test-ui` checks CSS parsing, rendered work/personal/untagged colors, light/dark theme changes, selected-button fallbacks, Queue/Board rendering, drop controllers, focus recovery and drag feedback in a real GTK window on an isolated X display, using temporary task and settings files. It needs `Xvfb`, `xvfb-run` and `dbus-run-session`. The regular Rust tests cover placement and anchored movement across all bucket pairs.
+`make test-ui` checks CSS parsing, rendered work/personal/untagged colors, light/dark theme changes, selected-button fallbacks, Queue/Board rendering, drop controllers, focus recovery, drag feedback, task menus, and how sync receipts settle what a window sent in a real GTK window on an isolated X display, using temporary task and settings files. It also drives the window against a real sync server run in process: a drop into Now and an add to it wait for the server's answer. It needs `Xvfb`, `xvfb-run` and `dbus-run-session`. The regular Rust tests cover placement and anchored movement across all bucket pairs.
 
 `make test-install` runs only the installer tests. `make test-version` runs only the version tests. `make test-extension` runs only the extension tests.
 

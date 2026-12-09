@@ -42,6 +42,12 @@ impl<E: PartialEq> Waits<E> {
         self.waiting.push((command, waiter));
     }
 
+    /// How many commands wait on a receipt.
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.waiting.len()
+    }
+
     /// Whether `entry` waits on a receipt, and so must not send again.
     pub fn holds(&self, entry: &E) -> bool {
         self.waiting

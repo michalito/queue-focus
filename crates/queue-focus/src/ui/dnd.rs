@@ -1,0 +1,253 @@
+//! Dragging tasks between buckets. GTK draws no feedback of its own, so where
+//! a task would land is spelt out here: a line before a row or after the last
+//! one, a ring around a target that takes the task whole, and a fade on the
+//! row it came from.
+use super::placement::Destination;
+use super::widgets::row_id;
+use super::Ui;
+use adw::prelude::*;
+use gtk::{gdk, glib};
+use qf_core::Bucket;
+use std::cell::RefCell;
+use std::rc::Rc;
+
+impl Ui {
+    /// Dropping on a bucket's header appends to it — this is the only way into
+    /// a collapsed or empty bucket. The line shows after the last row it holds.
+    pub(super) fn header_drop(
+        self: &Rc<Self>,
+        header: &impl IsA<gtk::Widget>,
+        bucket: Bucket,
+        list: &gtk::ListBox,
+    ) {
+        self.append_drop(header, bucket, Highlight::End(list.downgrade()));
+    }
+
+    /// A list is zero-height while empty, so its placeholder has to accept the
+    /// drop that would otherwise have landed on the list.
+    pub(super) fn empty_drop(self: &Rc<Self>, placeholder: &impl IsA<gtk::Widget>, bucket: Bucket) {
+        self.append_drop(placeholder, bucket, Highlight::Ring);
+    }
+
+    pub(super) fn append_drop(
+        self: &Rc<Self>,
+        widget: &impl IsA<gtk::Widget>,
+        bucket: Bucket,
+        highlight: Highlight,
+    ) {
+        let this = self.clone();
+        widget.add_controller(drop_target(highlight, move |id, _, _| {
+            this.request(|s| Destination::Append(bucket).apply(s, id))
+                .accepted()
+        }));
+    }
+
+    /// Drop on a list → wherever the insertion line was promising.
+    pub(super) fn list_drop(self: &Rc<Self>, list: &gtk::ListBox, bucket: Bucket) {
+        let this = self.clone();
+        list.add_controller(drop_target(Highlight::Before, move |id, target, y| {
+            let before = target
+                .downcast_ref::<gtk::ListBox>()
+                .and_then(|l| anchor_at(l, y))
+                .and_then(|r| row_id(&r));
+            this.request(|s| Destination::List { bucket, before }.apply(s, id))
+                .accepted()
+        }));
+    }
+
+    /// Dropping on the current task's panel, or on what stands for it, makes
+    /// the task current: it takes over, and the one shown steps back to the
+    /// front of Next.
+    pub(super) fn current_drop(
+        self: &Rc<Self>,
+        widget: &impl IsA<gtk::Widget>,
+        highlight: Highlight,
+    ) {
+        let this = self.clone();
+        widget.add_controller(drop_target(highlight, move |id, _, _| {
+            this.request(|s| Destination::Current.apply(s, id))
+                .accepted()
+        }));
+    }
+}
+
+/// Read the task at pickup time: a hero survives rebuilds and may now show a
+/// different task, or be empty. Asking the controller avoids a widget cycle.
+pub(super) fn task_drag_source() -> gtk::DragSource {
+    let drag = gtk::DragSource::builder()
+        .actions(gdk::DragAction::MOVE)
+        .build();
+    drag.connect_prepare(|source, _, _| {
+        let id = row_id(&source.widget()?)?;
+        Some(gdk::ContentProvider::for_value(&id.to_value()))
+    });
+    drag.connect_drag_begin(|source, _| {
+        if let Some(widget) = source.widget() {
+            source.set_icon(Some(&pick_up(&widget)), 0, 0);
+        }
+    });
+    drag.connect_drag_end(|source, _, _| {
+        if let Some(widget) = source.widget() {
+            put_down(&widget);
+        }
+    });
+    drag
+}
+
+/// Pick a row up: the icon the drag carries away, and the fade left on the row
+/// it came from so the copy under the pointer is plainly the one being moved.
+/// The order is the point — a live paintable would take the fade with it and
+/// dim the card under the pointer too — so both happen here, together.
+pub(super) fn pick_up(widget: &gtk::Widget) -> gdk::Paintable {
+    match still_picture(widget) {
+        Some(picture) => {
+            widget.add_css_class("dragging");
+            picture.upcast()
+        }
+        // Nothing drawn yet to picture, so nothing to spoil by fading either.
+        None => gtk::WidgetPaintable::new(Some(widget)).upcast(),
+    }
+}
+
+/// Put a row back down, however the drag ended. A drop and a pointer leaving
+/// clear the mark themselves, but a drag cancelled in place — Escape — emits
+/// neither, and a line left pointing nowhere would outlive the drag.
+pub(super) fn put_down(widget: &gtk::Widget) {
+    widget.remove_css_class("dragging");
+    unmark();
+}
+
+/// A still picture of a widget, for a drag icon that has to keep looking like
+/// the row did when it was picked up. None before the widget has been drawn.
+pub(super) fn still_picture(widget: &gtk::Widget) -> Option<gdk::Texture> {
+    let renderer = widget.native()?.renderer()?;
+    let snapshot = gtk::Snapshot::new();
+    gtk::WidgetPaintable::new(Some(widget)).snapshot(
+        &snapshot,
+        widget.width() as f64,
+        widget.height() as f64,
+    );
+    Some(renderer.render_texture(&snapshot.to_node()?, None))
+}
+
+/// What a drop target draws while a drag is over it.
+pub(super) enum Highlight {
+    /// Ring the target itself: the hero, or an empty bucket's placeholder.
+    Ring,
+    /// The target is a list: mark the row the task would land in front of.
+    Before,
+    /// The line after the bucket's last row — for the targets that append: a
+    /// header, or the space under the rows.
+    End(glib::WeakRef<gtk::ListBox>),
+    /// The Now heading: the task would take the hero's place, so ring that.
+    Hero(glib::WeakRef<gtk::Box>),
+}
+
+thread_local! {
+    /// Where the drag is pointing right now. One drag means one mark, and
+    /// clearing it has to reach whatever was marked last — which is not always
+    /// something the target under the pointer can see. A bucket's header and
+    /// the space under its rows both draw on the list, and the Now heading
+    /// draws on the hero, so the mark can be on a widget other than the target.
+    static MARKED: RefCell<Vec<(gtk::Widget, &'static str)>> = const { RefCell::new(Vec::new()) };
+}
+
+fn mark(widget: &impl IsA<gtk::Widget>, class: &'static str) {
+    widget.add_css_class(class);
+    MARKED.with(|marked| marked.borrow_mut().push((widget.clone().upcast(), class)));
+}
+
+/// Take the mark away, wherever it is. A rebuild does this too: it can come
+/// in the middle of a drag, from another client, and the marked row with it.
+pub(super) fn unmark() {
+    let marked = MARKED.with(|marked| std::mem::take(&mut *marked.borrow_mut()));
+    for (widget, class) in marked {
+        widget.remove_css_class(class);
+    }
+}
+
+impl Highlight {
+    /// The list this highlight draws in, if it draws in one. `Before` never
+    /// holds its list: the list owns the controller that owns this, and holding
+    /// it back would be a cycle nothing could break.
+    fn list(&self, target: &gtk::Widget) -> Option<gtk::ListBox> {
+        match self {
+            Highlight::Ring | Highlight::Hero(_) => None,
+            Highlight::Before => target.downcast_ref::<gtk::ListBox>().cloned(),
+            // An empty list is zero pixels tall, so a line drawn on it would
+            // not show at all.
+            Highlight::End(list) => list.upgrade().filter(|l| l.first_child().is_some()),
+        }
+    }
+
+    pub(super) fn show(&self, target: &gtk::Widget, y: f64, dragged: Option<u64>) {
+        unmark();
+        if let Highlight::Hero(hero) = self {
+            if let Some(hero) = hero.upgrade() {
+                mark(&hero, "drop-into");
+            }
+            return;
+        }
+        let Some(list) = self.list(target) else {
+            mark(target, "drop-into");
+            return;
+        };
+        if matches!(self, Highlight::Before) {
+            if let Some(row) = anchor_at(&list, y) {
+                // Over the row it came from there is nothing to promise: the
+                // drop is a no-op, so it gets the fade and no line.
+                if row_id(&row) != dragged {
+                    mark(&row, "drop-before");
+                }
+                return;
+            }
+        }
+        // Anywhere else on a bucket: the task lands at the end.
+        mark(&list, "drop-end");
+    }
+}
+
+/// The row a drop at `y` would land in front of: the one under the pointer
+/// while the pointer is in its top half, the one after it below that, and none
+/// at all past the last row's middle — which means the end of the list.
+fn anchor_at(list: &gtk::ListBox, y: f64) -> Option<gtk::ListBoxRow> {
+    let row = list.row_at_y(y as i32)?;
+    let Some(bounds) = row.compute_bounds(list) else {
+        return Some(row);
+    };
+    if y < f64::from(bounds.y() + bounds.height() / 2.0) {
+        return Some(row);
+    }
+    row.next_sibling().and_downcast::<gtk::ListBoxRow>()
+}
+
+/// A drop target accepting a dragged task id; `f(id, target_widget, y)` returns
+/// whether the drop was taken.
+fn drop_target(
+    highlight: Highlight,
+    f: impl Fn(u64, gtk::Widget, f64) -> bool + 'static,
+) -> gtk::DropTarget {
+    let target = gtk::DropTarget::new(u64::static_type(), gdk::DragAction::MOVE);
+    // Read the id while the pointer is still moving, so the feedback can tell
+    // which row the drag came from.
+    target.set_preload(true);
+    target.connect_motion(move |t, _x, y| {
+        if let Some(w) = t.widget() {
+            let dragged = t.value().and_then(|v| v.get::<u64>().ok());
+            highlight.show(&w, y, dragged);
+        }
+        gdk::DragAction::MOVE
+    });
+    target.connect_leave(|_| unmark());
+    target.connect_drop(
+        move |t, value, _x, y| match (value.get::<u64>(), t.widget()) {
+            (Ok(id), Some(w)) => {
+                // A drop emits no leave of its own.
+                unmark();
+                f(id, w, y)
+            }
+            _ => false,
+        },
+    );
+    target
+}

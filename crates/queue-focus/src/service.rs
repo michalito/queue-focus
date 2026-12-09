@@ -38,6 +38,8 @@ pub struct Service {
     settings_changed: RefCell<Vec<Listener>>,
     /// Told about a failure to write the settings, once per outage.
     problems: RefCell<Vec<Problem>>,
+    /// Told after each second's tick.
+    ticked: RefCell<Vec<Listener>>,
     emit: RefCell<Option<Emitter>>,
 }
 
@@ -66,6 +68,7 @@ impl Service {
             changed: RefCell::new(Vec::new()),
             settings_changed: RefCell::new(Vec::new()),
             problems: RefCell::new(Vec::new()),
+            ticked: RefCell::new(Vec::new()),
             emit: RefCell::new(None),
         });
         Ok((service, warning))
@@ -194,6 +197,7 @@ impl Service {
             .tick(now, local_time(now), random());
         self.report(tick.settings_problem);
         self.draw(tick.flash);
+        notify(&self.ticked);
     }
 
     // ---- listening -----------------------------------------------------
@@ -216,6 +220,12 @@ impl Service {
 
     pub fn on_problem(&self, f: impl Fn(&str) + 'static) {
         self.problems.borrow_mut().push(Rc::new(f));
+    }
+
+    /// Told once a second, after the engine's tick: the one clock the
+    /// windows' clocks move by.
+    pub fn on_tick(&self, f: impl Fn() + 'static) {
+        self.ticked.borrow_mut().push(Rc::new(f));
     }
 
     /// Installed by `dbus::export`. Emission is a request to draw, not an

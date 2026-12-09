@@ -18,6 +18,12 @@ adw = { package = "libadwaita", version = "0.9", features = ["v1_5"] }
 gio = { version = "0.22", features = ["v2_80"] }
 serde_json = "1"
 
+[dev-dependencies]
+# The windows' tests run a real sync server in process, as qf-sync's do.
+qf-sync-server = { path = "../qf-sync-server" }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync"] }
+axum = "0.8"
+
 [package.metadata.deb]
 name = "queue-focus"
 maintainer = "Michael Sinoplis <sinoplismichael@gmail.com>"

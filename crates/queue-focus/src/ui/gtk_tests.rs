@@ -1,5 +1,11 @@
 //! Run with `make test-ui`: a real GTK window on a private X display.
+use super::dnd::{pick_up, put_down, still_picture, unmark, Highlight};
+use super::rows::RowStyle;
+use super::tasks::TaskPage;
+use super::widgets::row_id;
 use super::*;
+use gtk::{gdk, pango};
+use qf_core::Bucket;
 
 fn settle() {
     let context = glib::MainContext::default();
@@ -61,7 +67,9 @@ fn real_widgets_drive_placement_drops_focus_and_drag_feedback() {
     drag_feedback();
     hero_dressing();
     entries_add_to_now_while_it_is_empty();
+    menus_are_built_when_they_open();
     receipts_settle_what_the_window_sent();
+    a_shared_queue_takes_drops_and_adds_the_server_decides();
 }
 
 /// Check the stylesheet with the real parser, then the actual widgets' colors:
@@ -292,14 +300,40 @@ fn title_in(root: &impl IsA<gtk::Widget>, class: &str) -> gtk::Label {
         .unwrap()
 }
 
-fn hero_of(ui: &Rc<Ui>, page: Page) -> gtk::Box {
-    ui.heroes
-        .borrow()
+fn main_of(ui: &Ui) -> &MainWindow {
+    ui.main.get().expect("the main window was shown")
+}
+
+fn page_of(ui: &Ui, page: Page) -> &TaskPage {
+    main_of(ui).tasks.page(page).expect("a task page")
+}
+
+fn hero_of(ui: &Ui, page: Page) -> gtk::Box {
+    page_of(ui, page).hero.clone()
+}
+
+fn section_count(ui: &Ui, page: Page, bucket: Bucket) -> gtk::Label {
+    page_of(ui, page)
+        .sections
         .iter()
-        .find(|h| h.page == page)
+        .find(|s| s.bucket == bucket)
         .unwrap()
-        .root
+        .count
         .clone()
+}
+
+fn list_of(ui: &Ui, page: Page, bucket: Bucket) -> gtk::ListBox {
+    page_of(ui, page)
+        .lists
+        .iter()
+        .find(|l| l.bucket == bucket)
+        .unwrap()
+        .list
+        .clone()
+}
+
+fn later_open(ui: &Ui) -> bool {
+    main_of(ui).tasks.later.revealer.reveals_child()
 }
 
 fn placement_drops_and_focus() {
@@ -332,19 +366,13 @@ fn placement_drops_and_focus() {
     // Inspect GTK's actual row order, independently of Placement::visible.
     let rendered_ids = || {
         let mut ids = Vec::new();
-        let page = ui.current_page();
+        let Some(parts) = main_of(&ui).tasks.page(ui.current_page()) else {
+            return ids;
+        };
         // Both pages lead with a hero holding the current task.
-        ids.extend(
-            ui.heroes
-                .borrow()
-                .iter()
-                .find(|h| h.page == page)
-                .and_then(|h| row_id(&h.root)),
-        );
-        for list in ui.lists.borrow().iter().filter(|l| l.page == page) {
-            if list.style == RowStyle::Later
-                && !ui.later.borrow().as_ref().unwrap().0.reveals_child()
-            {
+        ids.extend(row_id(&parts.hero));
+        for list in &parts.lists {
+            if list.style == RowStyle::Later && !later_open(&ui) {
                 continue;
             }
             let mut child = list.list.first_child();
@@ -357,28 +385,17 @@ fn placement_drops_and_focus() {
     };
     let in_bucket =
         |bucket: Bucket| -> Vec<u64> { service.store().in_bucket(bucket).map(|t| t.id).collect() };
-    let section = |page: Page, bucket: Bucket| {
-        ui.sections
-            .borrow()
-            .iter()
-            .find(|s| s.page == page && s.bucket == bucket)
-            .unwrap()
-            .count
-            .clone()
-    };
-    let list_of = |page: Page, bucket: Bucket| {
-        ui.lists
-            .borrow()
-            .iter()
-            .find(|l| l.page == page && l.bucket == bucket)
-            .unwrap()
-            .list
-            .clone()
-    };
+    let section = |page: Page, bucket: Bucket| section_count(&ui, page, bucket);
+    let list_of = |page: Page, bucket: Bucket| list_of(&ui, page, bucket);
     assert_eq!(rendered_ids(), [current, side, queued, next]);
     assert_eq!(section(Page::Queue, Bucket::Next).text(), "2");
     // Now holds one task and the hero shows it: neither page lists the bucket.
-    assert!(ui.lists.borrow().iter().all(|l| l.bucket != Bucket::Now));
+    for page in [Page::Queue, Page::Board] {
+        assert!(page_of(&ui, page)
+            .lists
+            .iter()
+            .all(|l| l.bucket != Bucket::Now));
+    }
 
     // A drop on a row's top half lands in front of it, and focus follows the task.
     ui.row_for(next).unwrap().grab_focus();
@@ -418,11 +435,10 @@ fn placement_drops_and_focus() {
     assert!(list_of(Page::Board, Bucket::Side).has_css_class(RowStyle::SideCard.css()));
     assert!(list_of(Page::Board, Bucket::Later).has_css_class(RowStyle::BoardLater.css()));
     // The Now quadrant has no "empty" line of its own — the hero carries one.
-    assert!(ui
+    assert!(page_of(&ui, Page::Board)
         .sections
-        .borrow()
         .iter()
-        .find(|s| s.page == Page::Board && s.bucket == Bucket::Now)
+        .find(|s| s.bucket == Bucket::Now)
         .unwrap()
         .placeholder
         .is_none());
@@ -461,7 +477,7 @@ fn placement_drops_and_focus() {
     assert_eq!(ui.focused_row().as_ref().and_then(row_id), Some(queued));
     ui.set_page(Page::Settings);
     assert!(rendered_ids().is_empty());
-    ui.win.borrow().as_ref().unwrap().destroy();
+    main_of(&ui).window.destroy();
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -544,7 +560,7 @@ fn hero_dressing() {
     assert_eq!(title.ellipsize(), pango::EllipsizeMode::None);
     assert!(!title.layout().is_ellipsized());
     assert!(title.layout().line_count() > 3);
-    assert!(card.height() < ui.win.borrow().as_ref().unwrap().height());
+    assert!(card.height() < main_of(&ui).window.height());
     let scroll = title
         .ancestor(gtk::ScrolledWindow::static_type())
         .unwrap()
@@ -559,13 +575,7 @@ fn hero_dressing() {
     ui.request(|s| s.promote(queued)).done().unwrap();
     settle();
     assert_eq!(drag_payload(&card), Some(queued));
-    let side_header = ui
-        .sections
-        .borrow()
-        .iter()
-        .find(|s| s.page == Page::Board && s.bucket == Bucket::Side)
-        .unwrap()
-        .count
+    let side_header = section_count(&ui, Page::Board, Bucket::Side)
         .parent()
         .unwrap();
     // Dragged out of its panel the current task leaves Now empty: the task it
@@ -588,7 +598,7 @@ fn hero_dressing() {
     assert!(has_label(&card, "empty — drop a task here"));
     assert!(has_label(&band, "empty — promote one ↑"));
 
-    ui.win.borrow().as_ref().unwrap().destroy();
+    main_of(&ui).window.destroy();
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -620,28 +630,11 @@ fn drag_feedback() {
     ui.show(Page::Board);
     settle();
 
-    let list = |bucket: Bucket| {
-        ui.lists
-            .borrow()
-            .iter()
-            .find(|l| l.page == Page::Board && l.bucket == bucket)
-            .unwrap()
-            .list
-            .clone()
-    };
-    let header = |bucket: Bucket| {
-        ui.sections
-            .borrow()
-            .iter()
-            .find(|s| s.page == Page::Board && s.bucket == bucket)
-            .unwrap()
-            .count
-            .parent()
-            .unwrap()
-    };
+    let list = |bucket: Bucket| list_of(&ui, Page::Board, bucket);
+    let header = |bucket: Bucket| section_count(&ui, Page::Board, bucket).parent().unwrap();
     let hero = hero_of(&ui, Page::Board);
     let next = list(Bucket::Next);
-    let window = ui.win.borrow().as_ref().unwrap().clone();
+    let window = main_of(&ui).window.clone();
     board_lines_are_inset(&window, &next);
     save_picture(&window, "board");
     let (first, second) = (next.row_at_index(0).unwrap(), next.row_at_index(1).unwrap());
@@ -845,7 +838,7 @@ fn drag_feedback() {
     assert_eq!(service.store().current().unwrap().id, was_current);
     assert!(!hero.has_css_class("drop-into"));
 
-    ui.win.borrow().as_ref().unwrap().destroy();
+    main_of(&ui).window.destroy();
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -875,7 +868,7 @@ fn entries_add_to_now_while_it_is_empty() {
         settle();
     };
 
-    let entry = ui.entry.borrow().clone().unwrap();
+    let entry = main_of(&ui).entry.clone();
     enter(&entry, "first");
     assert_eq!(titles(Bucket::Now), ["first"]);
     enter(&entry, "second");
@@ -890,7 +883,7 @@ fn entries_add_to_now_while_it_is_empty() {
     assert!(service.store().current().is_none());
     ui.quick_add_dialog();
     settle();
-    let quick = ui.quick.borrow().as_ref().unwrap().1.clone();
+    let quick = ui.quick.get().unwrap().entry.clone();
     enter(&quick, "fourth @side");
     assert!(service.store().current().is_none(), "a marker is kept");
     ui.quick_add_dialog();
@@ -899,8 +892,8 @@ fn entries_add_to_now_while_it_is_empty() {
     assert_eq!(titles(Bucket::Now), ["fifth"]);
     assert_eq!(titles(Bucket::Side), ["fourth"]);
 
-    ui.win.borrow().as_ref().unwrap().destroy();
-    ui.quick.borrow().as_ref().unwrap().0.destroy();
+    main_of(&ui).window.destroy();
+    ui.quick.get().unwrap().window.destroy();
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -926,7 +919,7 @@ fn receipts_settle_what_the_window_sent() {
     let ui = Ui::new(app, service.clone());
     ui.show(Page::Queue);
     settle();
-    let window = ui.win.borrow().as_ref().unwrap().clone();
+    let window = main_of(&ui).window.clone();
     let alerted = |heading: &str| has_label(&window, heading);
     let received = |command: Id, outcome: ReceiptOutcome| {
         ui.settle(&Settlement { command, outcome });
@@ -938,20 +931,20 @@ fn receipts_settle_what_the_window_sent() {
 
     // Rebuilding replaces the rows, and the controls registered with them go
     // too: a long-lived service does not collect one per row per change.
-    let registered = ui.focus_controls.borrow().len();
+    let registered = ui.rendered.borrow().focus_controls.len();
     for _ in 0..3 {
         ui.rebuild();
     }
-    assert_eq!(ui.focus_controls.borrow().len(), registered);
+    assert_eq!(ui.rendered.borrow().focus_controls.len(), registered);
 
     // An entry whose task was sent stays locked until the receipt. Then it is
     // cleared and given the keyboard back, which the lock took from it.
-    let entry = ui.entry.borrow().clone().unwrap();
+    let entry = main_of(&ui).entry.clone();
     entry.set_text("shared add !now");
     entry.grab_focus();
     settle();
     let command = Id::new_v4();
-    ui.waits.borrow_mut().wait(
+    ui.wait(
         command,
         Waiter::Add {
             entry: entry.clone(),
@@ -959,7 +952,6 @@ fn receipts_settle_what_the_window_sent() {
             focused: entry.state_flags().contains(gtk::StateFlags::FOCUS_WITHIN),
         },
     );
-    lock(&entry);
     settle();
     assert!(
         GtkWindowExt::focus(&window).is_none(),
@@ -980,20 +972,45 @@ fn receipts_settle_what_the_window_sent() {
 
     // A refused change made with a button or a key is told once.
     let command = Id::new_v4();
-    ui.waits.borrow_mut().wait(command, Waiter::Change);
+    ui.wait(command, Waiter::Change);
     received(command, refused());
     assert!(alerted("Shared change was not applied"));
+    close_alert(&window);
+    received(command, refused());
+    assert!(window.visible_dialog().is_none(), "told once");
     // A receipt for a change sent from elsewhere is not this window's to tell.
     received(Id::new_v4(), refused());
+    assert!(window.visible_dialog().is_none());
+
+    // A refused add keeps its draft, and the entry has the keyboard back by
+    // the time the alert closes: a key typed then edits the draft rather than
+    // reaching the window, where `d` would complete the current task.
+    entry.set_text("refused add !now");
+    entry.grab_focus();
+    settle();
+    let command = Id::new_v4();
+    ui.wait(
+        command,
+        Waiter::Add {
+            entry: entry.clone(),
+            text: entry.text().into(),
+            focused: true,
+        },
+    );
+    received(command, refused());
+    assert!(alerted("Shared task was not added"));
+    assert_eq!(entry.text(), "refused add !now");
+    close_alert(&window);
+    assert!(entry.state_flags().contains(gtk::StateFlags::FOCUS_WITHIN));
 
     // A refusal that comes while no window shows waits for the next one, and
     // the quick add window keeps its draft for another try.
     ui.quick_add_dialog();
     settle();
-    let quick = ui.quick.borrow().as_ref().unwrap().1.clone();
+    let quick = ui.quick.get().unwrap().entry.clone();
     quick.set_text("draft !now");
     let command = Id::new_v4();
-    ui.waits.borrow_mut().wait(
+    ui.wait(
         command,
         Waiter::Add {
             entry: quick.clone(),
@@ -1001,7 +1018,6 @@ fn receipts_settle_what_the_window_sent() {
             focused: false,
         },
     );
-    lock(&quick);
     ui.hide();
     received(command, refused());
     assert_eq!(quick.text(), "draft !now");
@@ -1014,8 +1030,242 @@ fn receipts_settle_what_the_window_sent() {
     ui.quick_add_dialog();
     settle();
     assert!(ui.untold.borrow().is_empty(), "told once a window shows");
+    // A plain window cannot hold the alert, so it is a window of its own, and
+    // hiding the quick add window must not leave it behind on the desktop.
+    let shown = || {
+        gtk::Window::list_toplevels()
+            .into_iter()
+            .filter(|w| w.is_visible())
+            .count()
+    };
+    assert!(shown() > 1, "the quick add window and its alert");
+    ui.hide();
+    settle();
+    assert_eq!(shown(), 0, "the alert went with the window");
 
     window.destroy();
-    ui.quick.borrow().as_ref().unwrap().0.destroy();
+    ui.quick.get().unwrap().window.destroy();
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Close the alert the window is showing, as its button would.
+fn close_alert(window: &adw::ApplicationWindow) {
+    window
+        .visible_dialog()
+        .expect("an alert is showing")
+        .force_close();
+    settle();
+}
+
+/// Every task carries a menu, built when it opens: a rebuild makes one button
+/// a task, not a popover of nine, and the menu offers what can be done then.
+fn menus_are_built_when_they_open() {
+    let dir = std::env::temp_dir().join(format!("qf-menus-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (service, _) = crate::service::Service::open_in(&dir).unwrap();
+    let queued = service
+        .update(|s| {
+            s.add("current", Bucket::Now, None);
+            s.add("queued", Bucket::Next, None)
+        })
+        .unwrap()
+        .value;
+    let app = adw::Application::builder()
+        .application_id("org.queuefocus.MenuTest")
+        .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(None::<&gtk::gio::Cancellable>).unwrap();
+    let ui = Ui::new(app, service.clone());
+    ui.show(Page::Queue);
+    settle();
+    let menu_in = |root: &gtk::Widget| {
+        descendants(root)
+            .into_iter()
+            .find_map(|w| w.downcast::<gtk::MenuButton>().ok())
+            .expect("a menu")
+    };
+    let row = ui.row_for(queued).unwrap();
+    let menu = menu_in(&row);
+    assert!(menu.popover().is_none(), "nothing is built until it opens");
+    menu.popup();
+    settle();
+    let popover = menu.popover().expect("built as it opened");
+    assert!(has_label(&popover, "Make current"));
+    assert!(has_label(&popover, "Move to Later"));
+    assert!(
+        !has_label(&popover, "Move to Next"),
+        "it is in Next already"
+    );
+    menu.popdown();
+    // The current task is current already.
+    let hero_menu = menu_in(hero_of(&ui, Page::Queue).upcast_ref());
+    hero_menu.popup();
+    settle();
+    let popover = hero_menu.popover().unwrap();
+    assert!(!has_label(&popover, "Make current"));
+    assert!(has_label(&popover, "Done"));
+    // An item runs once its popover has closed.
+    let done = descendants(&popover)
+        .into_iter()
+        .filter_map(|w| w.downcast::<gtk::Button>().ok())
+        .find(|b| has_label(b, "Done"))
+        .unwrap();
+    done.emit_clicked();
+    settle();
+    assert!(!popover.is_visible());
+    assert_eq!(service.store().current().unwrap().id, queued);
+
+    main_of(&ui).window.destroy();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A sync server on a free local port, run in process as qf-sync's tests run
+/// one, with this device's queue made the shared one.
+struct SyncServer {
+    dir: std::path::PathBuf,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl SyncServer {
+    /// Start a server and set the device directory `device` up as the first
+    /// device, its queue seeded with `tasks`.
+    fn start(tasks: &qf_core::Store) -> (SyncServer, std::path::PathBuf) {
+        use qf_sync_server::Database;
+        let dir = std::env::temp_dir().join(format!("qf-shared-{}", Id::new_v4()));
+        let mut database = Database::create(&dir.join("server/queue.db")).unwrap();
+        let enrolled = database.enroll("GNOME").unwrap();
+        let http = Database::open(&dir.join("server/queue.db")).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                    axum::serve(listener, qf_sync_server::router(http))
+                        .with_graceful_shutdown(async {
+                            let _ = stopped.await;
+                        })
+                        .await
+                        .unwrap();
+                });
+        });
+        let device = dir.join("device");
+        qf_core::save(&device.join("tasks.json"), tasks).unwrap();
+        let config = qf_sync::Config {
+            version: qf_core::sync::PROTOCOL_VERSION,
+            device: enrolled.device,
+            token: enrolled.token,
+            url: format!("http://{address}"),
+            allow_loopback_http: true,
+        };
+        qf_sync::setup::setup(&device, config, qf_sync::setup::Mode::Initialize).unwrap();
+        let server = SyncServer {
+            dir,
+            stop: Some(stop),
+            thread: Some(thread),
+        };
+        (server, device)
+    }
+}
+
+impl Drop for SyncServer {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// The window against a real shared queue. A drop into Now and an add to it
+/// are sent, not done: GTK is told the drop was taken, the entry is locked,
+/// and nothing moves until the server's receipt, which settles each once.
+fn a_shared_queue_takes_drops_and_adds_the_server_decides() {
+    let mut seed = qf_core::Store::new();
+    seed.add("current", Bucket::Now, None);
+    let queued = seed.add("queued", Bucket::Next, None);
+    let (server, device) = SyncServer::start(&seed);
+    let (service, _) = crate::service::Service::open_in(&device).unwrap();
+    let app = adw::Application::builder()
+        .application_id("org.queuefocus.SharedTest")
+        .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(None::<&gtk::gio::Cancellable>).unwrap();
+    let ui = Ui::new(app, service.clone());
+    ui.show(Page::Queue);
+    settle();
+    let window = main_of(&ui).window.clone();
+    // The service's own second does not run here: each turn of this loop is
+    // one, exchanging with the server through the worker.
+    let until = |what: &str, done: &dyn Fn() -> bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !done() {
+            assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+            service.request(|_| ());
+            let context = glib::MainContext::default();
+            while context.pending() {
+                context.iteration(false);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    };
+    let current = || service.store().current().map(|t| t.title.clone());
+    let focus_available = || {
+        service
+            .engine()
+            .sync_status()
+            .is_some_and(|s| s.focus_available)
+    };
+    until("a fresh view of the server", &focus_available);
+
+    // Dropped on the banner, a task is sent to take over. The drop is taken —
+    // GTK animates nothing back — and the queue waits for the server.
+    let hero = hero_of(&ui, Page::Queue);
+    assert!(drop_target_of(&hero).emit_by_name::<bool>(
+        "drop",
+        &[&glib::BoxedValue(queued.to_value()), &0.0f64, &0.0f64]
+    ));
+    assert_eq!(current().as_deref(), Some("current"), "nothing moves yet");
+    assert_eq!(ui.waits.borrow().len(), 1);
+    until("the promotion's receipt", &|| {
+        current().as_deref() == Some("queued")
+    });
+    until("the receipt settled", &|| ui.waits.borrow().len() == 0);
+    assert!(
+        window.visible_dialog().is_none(),
+        "an applied change is not told"
+    );
+
+    // An add to Now locks its entry until the receipt, then clears it and
+    // gives it the keyboard back.
+    until("a fresh view again", &focus_available);
+    let entry = main_of(&ui).entry.clone();
+    entry.set_text("shared add !now");
+    entry.grab_focus();
+    settle();
+    entry.emit_by_name::<()>("activate", &[]);
+    assert!(!entry.is_sensitive(), "locked while the server decides");
+    assert_eq!(entry.text(), "shared add !now");
+    until("the add's receipt", &|| {
+        current().as_deref() == Some("shared add")
+    });
+    until("the entry given back", &|| entry.is_sensitive());
+    assert_eq!(entry.text(), "");
+    assert!(entry.state_flags().contains(gtk::StateFlags::FOCUS_WITHIN));
+    assert!(window.visible_dialog().is_none());
+
+    window.destroy();
+    drop(ui);
+    drop(service);
+    drop(server);
 }
