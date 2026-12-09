@@ -1,0 +1,86 @@
+// Drive the shipped focus-command module without a bus or GNOME actors.
+import assert from 'node:assert/strict';
+import {test} from 'node:test';
+import {FocusCommands, refusal} from '../queue-focus@queuefocus.org/focus.js';
+
+function tracker() {
+    const told = [];
+    const focus = new FocusCommands({
+        settled: (what, settlement) => told.push(['settled', what, settlement.outcome.status]),
+        lost: what => told.push(['lost', what]),
+    });
+    return {focus, told};
+}
+
+const refused = command => ({command, outcome: {status: 'rejected', reason: {code: 'conflict'}}});
+const applied = command => ({command, outcome: {status: 'applied', revision: 7}});
+const status = (settlement, focus_command = null) => ({
+    state: 'online', focus_command, last_focus_settlement: settlement,
+});
+
+test('a refused change is told once, whether its event or the status comes first', () => {
+    for (const order of [['event', 'status'], ['status', 'event']]) {
+        const {focus, told} = tracker();
+        focus.sent('promote', 'Make it current', status(null, 'promote'));
+        for (const way of order) {
+            if (way === 'event') focus.settle(refused('promote'));
+            else focus.status(status(refused('promote')));
+        }
+        assert.deepEqual(told, [['settled', 'Make it current', 'rejected']], order.join(' then '));
+    }
+});
+
+test('an applied change settles too, and the status repeating it later settles nothing', () => {
+    const {focus, told} = tracker();
+    focus.sent('pause', 'Pause it', null);
+    focus.settle(applied('pause'));
+    focus.status(status(applied('pause')));
+    assert.deepEqual(told, [['settled', 'Pause it', 'applied']]);
+});
+
+test('a receipt for a change sent by another client settles nothing here', () => {
+    const {focus, told} = tracker();
+    focus.sent('mine', 'Mine', null);
+    focus.settle(refused('theirs'));
+    focus.status(status(refused('theirs')));
+    assert.deepEqual(told, []);
+});
+
+test('a receipt that came before the answer naming its command settles it at once', () => {
+    const {focus, told} = tracker();
+    focus.sent('quick', 'Quick', status(applied('quick')));
+    assert.deepEqual(told, [['settled', 'Quick', 'applied']]);
+});
+
+test('after the service changed, its first status settles, keeps or lets go of each change', () => {
+    const {focus, told} = tracker();
+    focus.sent('decided', 'Decided', null);
+    focus.sent('waiting', 'Waiting', null);
+    focus.sent('unseen', 'Unseen', null);
+    focus.disconnected();
+    focus.status(status(refused('decided'), 'waiting'));
+    assert.deepEqual(told, [['settled', 'Decided', 'rejected'], ['lost', 'Unseen']]);
+    // Only the first status after the change lets go; the one still waited on stays.
+    focus.status(status(refused('decided'), null));
+    assert.equal(told.length, 2);
+    focus.settle(applied('waiting'));
+    assert.deepEqual(told.at(-1), ['settled', 'Waiting', 'applied']);
+});
+
+test('a service that does not say what it waits on lets go of nothing', () => {
+    const {focus, told} = tracker();
+    focus.sent('older', 'Older', null);
+    focus.disconnected();
+    focus.status({state: 'online'});
+    assert.deepEqual(told, []);
+    focus.settle(refused('older'));
+    assert.deepEqual(told, [['settled', 'Older', 'rejected']]);
+});
+
+test('a refusal is put in words, and one this version does not know still is', () => {
+    assert.equal(refusal({code: 'conflict'}), 'The queue changed on another device.');
+    assert.equal(refusal({code: 'expired'}), 'The request expired before it could be confirmed.');
+    assert.equal(refusal({code: 'missing_task'}), 'The task no longer exists.');
+    assert.match(refusal({code: 'capacity'}), /refused it/);
+    assert.match(refusal(undefined), /refused it/);
+});

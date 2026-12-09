@@ -19,6 +19,7 @@ import Shell from 'gi://Shell';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import {FlashOverlay} from './flash.js';
 import {connectQueue} from './dbus.js';
+import {FocusCommands, refusal} from './focus.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as MessageTray from 'resource:///org/gnome/shell/ui/messageTray.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
@@ -55,6 +56,11 @@ function panelClock(task) {
 function cardClock(task) {
     const t = elapsed(task.started_at, task.paused_at);
     return task.paused_at ? `${t} ${PAUSE_GLYPH}` : t;
+}
+
+/** A task's title, quoted, for a sentence that names it. */
+function quoted(title) {
+    return `“${title}”`;
 }
 
 function label(text, styleClass, props = {}) {
@@ -99,7 +105,11 @@ class QueueFocusIndicator extends PanelMenu.Button {
         this._prefs = {show_timer: true};
         this._flash = new FlashOverlay();
         this._quickAddPending = false;
-        this._pendingFocusAdd = null;
+        // Changes to Now sent from here, waiting for the server's receipt.
+        this._focus = new FocusCommands({
+            settled: (what, settlement) => this._focusSettled(what, settlement),
+            lost: what => this._focusLost(what),
+        });
         this._focusControls = [];
         this._syncLabel = null;
         this._entry = null;
@@ -157,7 +167,7 @@ class QueueFocusIndicator extends PanelMenu.Button {
         this._connection = connectQueue({
             state: state => this._apply(state),
             status: sync => this._applySync(sync),
-            settled: result => this._settled(result),
+            settled: settlement => this._focus.settle(settlement),
             settings: settings => this._applySettings(settings),
             flash: event => this._flash.show(event),
             warning: message => Main.notifyError(APP_NAME, message),
@@ -181,6 +191,7 @@ class QueueFocusIndicator extends PanelMenu.Button {
     // ---- state → panel ----------------------------------------------------
 
     _apply(state) {
+        if (!state) this._focus.disconnected();
         if (!state && this._state?.sync) this._dropUndo();
         this._state = state;
         this._applySync(state?.sync, false);
@@ -234,24 +245,49 @@ class QueueFocusIndicator extends PanelMenu.Button {
             }
             if (refresh) this._refreshMenu();
         }
-        if (sync.last_focus_settlement) this._settled(sync.last_focus_settlement);
+        this._focus.status(sync);
     }
 
-    _settled(result) {
-        const pending = this._pendingFocusAdd;
-        if (!pending || pending.command !== result.command) return;
-        this._pendingFocusAdd = null;
-        this._quickAddPending = false;
-        pending.entry.clutter_text.editable = true;
-        if (result.outcome?.status === 'applied') {
-            if (pending.entry.get_text() === pending.text) {
-                pending.entry.set_text('');
-                this.menu.close();
+    /**
+     * The server decided a change to Now sent from here. A refusal is told;
+     * a quick add is given its entry back, and emptied once its task is in.
+     */
+    _focusSettled(what, settlement) {
+        what.waiting?.destroy();
+        const applied = settlement.outcome?.status === 'applied';
+        if (what.entry) {
+            this._quickAddDone(what);
+            if (applied) {
+                if (what.entry.get_text() === what.text) {
+                    what.entry.set_text('');
+                    this.menu.close();
+                }
+            } else {
+                this._notify('Shared task was not added', 'The queue changed or the request expired. Your draft is retained; review it before retrying.');
             }
-        } else {
-            this._notify('Shared task was not added', 'The queue changed or the request expired. Your draft is retained; review it before retrying.');
+            this._refreshMenu();
+            return;
         }
-        this._refreshMenu();
+        if (!applied) this._notify(`Could not ${what.doing}`, refusal(settlement.outcome?.reason));
+    }
+
+    /**
+     * The service changed before the receipt for a change to Now sent from
+     * here was seen, and it can no longer be known.
+     */
+    _focusLost(what) {
+        what.waiting?.destroy();
+        const doing = what.entry ? 'add the task' : what.doing;
+        if (what.entry) {
+            this._quickAddDone(what);
+            this._refreshMenu();
+        }
+        this._notify(`Could not confirm: ${doing}`, 'Queue Focus restarted before the server answered. Check the queue before trying again.');
+    }
+
+    _quickAddDone(what) {
+        this._quickAddPending = false;
+        what.entry.clutter_text.editable = true;
     }
 
     _applySettings(settings) {
@@ -314,9 +350,16 @@ class QueueFocusIndicator extends PanelMenu.Button {
         });
     }
 
-    _fail(name, err) {
+    /**
+     * Tell a request's failure. A change to Now sent to the server is not one:
+     * it waits for the server's receipt, and `what` says what it was doing.
+     * The open menu's sync line says it is waiting; with the menu shut, a
+     * notification does, until the receipt.
+     */
+    _fail(name, err, what = {doing: 'change Now'}) {
         if (err.pendingCommand) {
-            this._notify('Sent, waiting for confirmation');
+            if (!this.menu.isOpen) what.waiting = this._notify('Sent, waiting for confirmation');
+            this._focus.sent(err.pendingCommand, what, this._state?.sync);
             return;
         }
         console.warn(`queue-focus: ${name} failed: ${err.message}`);
@@ -326,9 +369,13 @@ class QueueFocusIndicator extends PanelMenu.Button {
     /** Pause or resume the current task's clock. */
     togglePause() {
         if (!this._focusAvailable()) return;
+        const current = this._state?.current;
+        const doing = current
+            ? `${current.paused_at ? 'resume' : 'pause'} ${quoted(current.title)}`
+            : 'pause or resume the timer';
         this._connection.request('TogglePause', [], (res, err) => {
             if (err) {
-                this._fail('TogglePause', err);
+                this._fail('TogglePause', err, {doing});
                 return;
             }
             if (res[0]) {
@@ -343,7 +390,7 @@ class QueueFocusIndicator extends PanelMenu.Button {
         if (!this._focusAvailable()) return;
         this._connection.request('Promote', [task.id], (_res, err) => {
             if (err) {
-                this._fail('Promote', err);
+                this._fail('Promote', err, {doing: `make ${quoted(task.title)} current`});
                 return;
             }
             this._dropUndo();
@@ -354,9 +401,11 @@ class QueueFocusIndicator extends PanelMenu.Button {
     /** Complete the current task, then offer to undo that. */
     completeCurrent() {
         if (!this._focusAvailable()) return;
+        // The task, as it was when sent: by a refusal it may have gone.
+        const title = this._state?.current?.title;
         this._connection.request('CompleteCurrent', [], (res, err) => {
             if (err) {
-                this._fail('CompleteCurrent', err);
+                this._fail('CompleteCurrent', err, {doing: title ? `complete ${quoted(title)}` : 'complete the current task'});
                 return;
             }
             const [id, title] = res;
@@ -372,7 +421,7 @@ class QueueFocusIndicator extends PanelMenu.Button {
     completeTask(task) {
         this._connection.request('Complete', [task.id], (_res, err) => {
             if (err) {
-                this._fail('Complete', err);
+                this._fail('Complete', err, {doing: `complete ${quoted(task.title)}`});
                 return;
             }
             this._offerUndo(task.id, task.title);
@@ -419,9 +468,10 @@ class QueueFocusIndicator extends PanelMenu.Button {
     }
 
     undoComplete(id) {
+        const title = this._undo?.id === id ? this._undo.title : null;
         this._connection.request('UndoComplete', [id], (res, err) => {
             if (err) {
-                this._fail('UndoComplete', err);
+                this._fail('UndoComplete', err, {doing: title ? `undo completing ${quoted(title)}` : 'undo the completion'});
                 return;
             }
             if (!res[0]) this._notify('Nothing to undo', 'The queue changed since.');
@@ -673,9 +723,9 @@ class QueueFocusIndicator extends PanelMenu.Button {
             // An empty bucket means "Now if it is empty, else wherever Settings says".
             this._connection.request('Add', [text, ''], (_res, err) => {
                 if (err?.pendingCommand) {
-                    this._pendingFocusAdd = {command: err.pendingCommand, text: draftText, entry};
+                    // The menu stays open while it waits, and its sync line says so.
                     entry.clutter_text.editable = false;
-                    this._applySync(this._state?.sync);
+                    this._focus.sent(err.pendingCommand, {entry, text: draftText}, this._state?.sync);
                     return;
                 }
                 this._quickAddPending = false;
