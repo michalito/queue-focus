@@ -209,7 +209,7 @@ impl Ui {
             let promote = menu_item(&popover, "Make current", Some("⏎"), false, move || {
                 this.request(|s| s.promote(id));
             });
-            promote.set_sensitive(self.focus_available());
+            self.menu_focus_control(&promote);
             items.append(&promote);
         }
         let this = self.clone();

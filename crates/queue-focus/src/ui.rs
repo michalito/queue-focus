@@ -291,15 +291,20 @@ impl Ui {
         let Some(window) = self.visible_window() else {
             return;
         };
-        let quick = self.quick.get().filter(|q| q.window == window);
         let untold = std::mem::take(&mut *self.untold.borrow_mut());
         for (heading, message) in untold {
-            let dialog = adw::AlertDialog::new(Some(&heading), Some(&message));
-            dialog.add_response("ok", "OK");
-            dialog.present(Some(&window));
-            if let Some(quick) = quick {
-                quick.keep(&dialog);
-            }
+            self.present_alert(&window, &heading, &message);
+        }
+    }
+
+    /// An alert over `window`. One over the quick add window is a window of
+    /// its own, and is kept to close with it.
+    fn present_alert(&self, window: &gtk::Window, heading: &str, message: &str) {
+        let dialog = adw::AlertDialog::new(Some(heading), Some(message));
+        dialog.add_response("ok", "OK");
+        dialog.present(Some(window));
+        if let Some(quick) = self.quick.get().filter(|q| &q.window == window) {
+            quick.keep(&dialog);
         }
     }
 
@@ -386,6 +391,17 @@ impl Ui {
         self.tell(heading, body);
     }
 
+    /// As `alert`, over the window it concerns while that window shows.
+    fn alert_over(&self, window: Option<gtk::Window>, heading: &str, body: &str) {
+        match window.filter(|w| w.is_visible()) {
+            Some(window) => {
+                eprintln!("queue-focus: {heading}: {body}");
+                self.present_alert(&window, heading, body);
+            }
+            None => self.alert(heading, body),
+        }
+    }
+
     /// Tell what the server decided about a change this window sent, the
     /// first time either way says so. A refusal is told. An entry it locked
     /// is given back first, so the alert hands the keyboard back to it: then
@@ -411,7 +427,9 @@ impl Ui {
             } => {
                 unlock(&entry, focused);
                 if let Some(reason) = refusal {
-                    self.alert("Shared task was not added", &reason);
+                    // Over the window it was typed in, not whichever shows.
+                    let window = entry.root().and_downcast::<gtk::Window>();
+                    self.alert_over(window, "Shared task was not added", &reason);
                 } else if entry.text() == text {
                     entry.set_text("");
                     if let Some(quick) = self.quick.get().filter(|q| q.entry == entry) {

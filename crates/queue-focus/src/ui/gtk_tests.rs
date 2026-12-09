@@ -1002,6 +1002,31 @@ fn receipts_settle_what_the_window_sent() {
     close_alert(&window);
     assert!(entry.state_flags().contains(gtk::StateFlags::FOCUS_WITHIN));
 
+    // With both windows open, a refusal of what the quick add window sent is
+    // told over it rather than over the main window, and goes with it.
+    ui.quick_add_dialog();
+    settle();
+    let quick = ui.quick.get().unwrap().entry.clone();
+    quick.set_text("both open !now");
+    let command = Id::new_v4();
+    ui.wait(
+        command,
+        Waiter::Add {
+            entry: quick.clone(),
+            text: quick.text().into(),
+            focused: false,
+        },
+    );
+    received(command, refused());
+    assert!(
+        window.visible_dialog().is_none(),
+        "not over the main window"
+    );
+    assert_eq!(visible_toplevels(), 3, "both windows, and the alert");
+    ui.quick.get().unwrap().window.close();
+    settle();
+    assert_eq!(visible_toplevels(), 1, "the alert went with its window");
+
     // A refusal that comes while no window shows waits for the next one, and
     // the quick add window keeps its draft for another try.
     ui.quick_add_dialog();
@@ -1031,20 +1056,42 @@ fn receipts_settle_what_the_window_sent() {
     assert!(ui.untold.borrow().is_empty(), "told once a window shows");
     // A plain window cannot hold the alert, so it is a window of its own, and
     // hiding the quick add window must not leave it behind on the desktop.
-    let shown = || {
-        gtk::Window::list_toplevels()
-            .into_iter()
-            .filter(|w| w.is_visible())
-            .count()
-    };
-    assert!(shown() > 1, "the quick add window and its alert");
+    assert!(
+        visible_toplevels() > 1,
+        "the quick add window and its alert"
+    );
     ui.hide();
     settle();
-    assert_eq!(shown(), 0, "the alert went with the window");
+    assert_eq!(visible_toplevels(), 0, "the alert went with the window");
 
     window.destroy();
     ui.quick.get().unwrap().window.destroy();
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// How many windows are on the desktop, alerts over a plain window included.
+fn visible_toplevels() -> usize {
+    gtk::Window::list_toplevels()
+        .into_iter()
+        .filter(|w| w.is_visible())
+        .count()
+}
+
+/// The item of an open menu that says `label`.
+fn menu_item_in(popover: &gtk::Popover, label: &str) -> gtk::Button {
+    descendants(popover)
+        .into_iter()
+        .filter_map(|w| w.downcast::<gtk::Button>().ok())
+        .find(|b| has_label(b, label))
+        .unwrap_or_else(|| panic!("no {label} item"))
+}
+
+/// The menu a task's widget carries.
+fn menu_in(root: &impl IsA<gtk::Widget>) -> gtk::MenuButton {
+    descendants(root)
+        .into_iter()
+        .find_map(|w| w.downcast::<gtk::MenuButton>().ok())
+        .expect("a menu")
 }
 
 /// Close the alert the window is showing, as its button would.
@@ -1077,19 +1124,19 @@ fn menus_are_built_when_they_open() {
     let ui = Ui::new(app, service.clone());
     ui.show(Page::Queue);
     settle();
-    let menu_in = |root: &gtk::Widget| {
-        descendants(root)
-            .into_iter()
-            .find_map(|w| w.downcast::<gtk::MenuButton>().ok())
-            .expect("a menu")
-    };
     let row = ui.row_for(queued).unwrap();
     let menu = menu_in(&row);
     assert!(menu.popover().is_none(), "nothing is built until it opens");
     menu.popup();
     settle();
     let popover = menu.popover().expect("built as it opened");
-    assert!(has_label(&popover, "Make current"));
+    // "Make current" follows the sync status for as long as the menu is open.
+    let make_current = menu_item_in(&popover, "Make current");
+    assert!(make_current.is_sensitive());
+    ui.set_focus_controls_enabled(false);
+    assert!(!make_current.is_sensitive());
+    ui.set_focus_controls_enabled(true);
+    assert!(make_current.is_sensitive());
     assert!(has_label(&popover, "Move to Later"));
     assert!(
         !has_label(&popover, "Move to Next"),
@@ -1097,19 +1144,14 @@ fn menus_are_built_when_they_open() {
     );
     menu.popdown();
     // The current task is current already.
-    let hero_menu = menu_in(hero_of(&ui, Page::Queue).upcast_ref());
+    let hero_menu = menu_in(&hero_of(&ui, Page::Queue));
     hero_menu.popup();
     settle();
     let popover = hero_menu.popover().unwrap();
     assert!(!has_label(&popover, "Make current"));
     assert!(has_label(&popover, "Done"));
     // An item runs once its popover has closed.
-    let done = descendants(&popover)
-        .into_iter()
-        .filter_map(|w| w.downcast::<gtk::Button>().ok())
-        .find(|b| has_label(b, "Done"))
-        .unwrap();
-    done.emit_clicked();
+    menu_item_in(&popover, "Done").emit_clicked();
     settle();
     assert!(!popover.is_visible());
     assert_eq!(service.store().current().unwrap().id, queued);
@@ -1193,6 +1235,7 @@ fn a_shared_queue_takes_drops_and_adds_the_server_decides() {
     let mut seed = qf_core::Store::new();
     seed.add("current", Bucket::Now, None);
     let queued = seed.add("queued", Bucket::Next, None);
+    let other = seed.add("other", Bucket::Next, None);
     let (server, device) = SyncServer::start(&seed);
     let (service, _) = crate::service::Service::open_in(&device).unwrap();
     let app = adw::Application::builder()
@@ -1229,6 +1272,12 @@ fn a_shared_queue_takes_drops_and_adds_the_server_decides() {
 
     // Dropped on the banner, a task is sent to take over. The drop is taken —
     // GTK animates nothing back — and the queue waits for the server.
+    // Another task's menu is open the while, offering to make it current.
+    let menu = menu_in(&ui.row_for(other).unwrap());
+    menu.popup();
+    settle();
+    let make_current = menu_item_in(&menu.popover().unwrap(), "Make current");
+    assert!(make_current.is_sensitive());
     let hero = hero_of(&ui, Page::Queue);
     assert!(drop_target_of(&hero).emit_by_name::<bool>(
         "drop",
@@ -1236,10 +1285,38 @@ fn a_shared_queue_takes_drops_and_adds_the_server_decides() {
     ));
     assert_eq!(current().as_deref(), Some("current"), "nothing moves yet");
     assert_eq!(ui.waits.borrow().len(), 1);
+    // One change to Now at a time: the open menu stops offering another.
+    assert!(!make_current.is_sensitive());
+    menu.popdown();
     until("the promotion's receipt", &|| {
         current().as_deref() == Some("queued")
     });
     until("the receipt settled", &|| ui.waits.borrow().len() == 0);
+
+    // A receipt can be in the status before its wait begins. The wait reads
+    // the status at once, so the entry it locks is given straight back.
+    let early = service
+        .engine()
+        .sync_status()
+        .and_then(|s| s.last_focus_settlement.clone())
+        .expect("the status keeps the last receipt")
+        .command;
+    let entry = main_of(&ui).entry.clone();
+    entry.set_text("early");
+    ui.wait(
+        early,
+        Waiter::Add {
+            entry: entry.clone(),
+            text: "early".into(),
+            focused: false,
+        },
+    );
+    assert!(
+        entry.is_sensitive(),
+        "a receipt in hand does not leave it locked"
+    );
+    assert_eq!(ui.waits.borrow().len(), 0);
+    assert_eq!(entry.text(), "", "an applied add clears what it sent");
     assert!(
         window.visible_dialog().is_none(),
         "an applied change is not told"
@@ -1248,7 +1325,6 @@ fn a_shared_queue_takes_drops_and_adds_the_server_decides() {
     // An add to Now locks its entry until the receipt, then clears it and
     // gives it the keyboard back.
     until("a fresh view again", &focus_available);
-    let entry = main_of(&ui).entry.clone();
     entry.set_text("shared add !now");
     entry.grab_focus();
     settle();

@@ -74,8 +74,9 @@ pub(super) struct Rendered {
     /// Every label showing the current task's elapsed time.
     timers: Vec<gtk::Label>,
     /// The controls that change Now or its timer, which a shared queue only
-    /// offers while it can send such a change.
-    focus_controls: Vec<gtk::Widget>,
+    /// offers while it can send such a change. Held weakly: each goes with
+    /// its row, or with its menu when that closes.
+    focus_controls: Vec<glib::WeakRef<gtk::Widget>>,
     /// The entry standing in for the title being renamed.
     rename_entry: Option<gtk::Entry>,
 }
@@ -430,7 +431,10 @@ impl Ui {
         }
         rendered.placement = placement;
         let rename_entry = rendered.rename_entry.clone();
-        *self.rendered.borrow_mut() = rendered;
+        // The last drawing is let go of outside the borrow: dropping it may
+        // finalize widgets, and their handlers may read what replaced it.
+        let drawn = self.rendered.replace(rendered);
+        drop(drawn);
 
         // Window tint follows the current task's tag.
         for tag in [Tag::Work, Tag::Personal] {
@@ -461,27 +465,53 @@ impl Ui {
         }
     }
 
-    /// Register a control that changes Now or its timer, as available as the
-    /// sync status says it is.
+    /// Register a control that changes Now or its timer: as available as the
+    /// sync status says it is, now and after every change to it.
     fn focus_control(&self, rendered: &mut Rendered, widget: &impl IsA<gtk::Widget>) {
         widget.set_sensitive(self.focus_available());
-        rendered.focus_controls.push(widget.clone().upcast());
+        rendered
+            .focus_controls
+            .push(widget.upcast_ref::<gtk::Widget>().downgrade());
+    }
+
+    /// As `focus_control`, for one built after the rows: a menu's item,
+    /// built as the menu opens, which may stay open while the status changes.
+    fn menu_focus_control(&self, widget: &impl IsA<gtk::Widget>) {
+        widget.set_sensitive(self.focus_available());
+        let mut rendered = self.rendered.borrow_mut();
+        rendered.focus_controls.retain(|w| w.upgrade().is_some());
+        rendered
+            .focus_controls
+            .push(widget.upcast_ref::<gtk::Widget>().downgrade());
     }
 
     /// Offer the controls that change Now or its timer, or hold them back.
     /// They are collected first, so nothing is borrowed while GTK runs
     /// their handlers.
     pub(super) fn set_focus_controls_enabled(&self, enabled: bool) {
-        let controls = self.rendered.borrow().focus_controls.clone();
+        let controls: Vec<gtk::Widget> = {
+            let mut rendered = self.rendered.borrow_mut();
+            rendered.focus_controls.retain(|w| w.upgrade().is_some());
+            rendered
+                .focus_controls
+                .iter()
+                .filter_map(glib::WeakRef::upgrade)
+                .collect()
+        };
         for control in controls {
             control.set_sensitive(enabled);
         }
     }
 
-    /// How many such controls the last rebuild registered.
+    /// How many such controls are registered and still there.
     #[cfg(test)]
     pub(super) fn focus_control_count(&self) -> usize {
-        self.rendered.borrow().focus_controls.len()
+        self.rendered
+            .borrow()
+            .focus_controls
+            .iter()
+            .filter(|w| w.upgrade().is_some())
+            .count()
     }
 
     /// Move every clock showing the current task's elapsed time on.
