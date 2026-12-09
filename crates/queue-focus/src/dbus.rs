@@ -100,7 +100,7 @@ pub fn attach(conn: &gio::DBusConnection, service: &SharedService) {
         }
     });
     let settled_conn = conn.clone();
-    service.on_settled(move |settlement| {
+    service.on_settled(move |settlement, _| {
         let json = serde_json::to_string(settlement).expect("settlement");
         emit(&settled_conn, "CommandSettled", Some(&(json,).to_variant()));
     });

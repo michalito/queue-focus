@@ -6,7 +6,8 @@ Local appearance, reminders and keyboard shortcuts stay device-specific.
 
 Queue edits can be saved offline. Moving into or out of Now, completion of Now,
 pause/resume and undo require a fresh server connection. Those actions show
-“Sent, waiting for confirmation” until the server accepts or rejects them.
+“Sent, waiting for confirmation” until the server accepts or rejects them, and
+a window that sent one says so if the server rejects it.
 The timer continues to display offline. Rejected drafts remain available;
 ordinary additions use your configured queue even when Now is empty.
 

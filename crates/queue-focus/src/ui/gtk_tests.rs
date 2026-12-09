@@ -1,5 +1,10 @@
 //! Run with `make test-ui`: a real GTK window on a private X display.
+use super::dnd::{pick_up, put_down, still_picture, unmark, Highlight};
+use super::tasks::{RowStyle, TaskPage};
+use super::widgets::row_id;
 use super::*;
+use gtk::{gdk, pango};
+use qf_core::Bucket;
 
 fn settle() {
     let context = glib::MainContext::default();
@@ -19,7 +24,9 @@ fn drop_target_of(widget: &impl IsA<gtk::Widget>) -> gtk::DropTarget {
         .unwrap()
 }
 
+/// Drop as a real drag does: over the target, then let go there.
 fn emit_drop(widget: &impl IsA<gtk::Widget>, id: u64, y: f64) {
+    emit_motion(widget, y);
     let target = drop_target_of(widget);
     assert!(target.emit_by_name::<bool>("drop", &[&glib::BoxedValue(id.to_value()), &0.0f64, &y]));
     settle();
@@ -61,6 +68,9 @@ fn real_widgets_drive_placement_drops_focus_and_drag_feedback() {
     drag_feedback();
     hero_dressing();
     entries_add_to_now_while_it_is_empty();
+    menus_are_built_when_they_open();
+    receipts_settle_what_the_window_sent();
+    a_shared_queue_takes_drops_and_adds_the_server_decides();
 }
 
 /// Check the stylesheet with the real parser, then the actual widgets' colors:
@@ -291,14 +301,40 @@ fn title_in(root: &impl IsA<gtk::Widget>, class: &str) -> gtk::Label {
         .unwrap()
 }
 
-fn hero_of(ui: &Rc<Ui>, page: Page) -> gtk::Box {
-    ui.heroes
-        .borrow()
+fn main_of(ui: &Ui) -> &MainWindow {
+    ui.main.get().expect("the main window was shown")
+}
+
+fn page_of(ui: &Ui, page: Page) -> &TaskPage {
+    main_of(ui).tasks.page(page).expect("a task page")
+}
+
+fn hero_of(ui: &Ui, page: Page) -> gtk::Box {
+    page_of(ui, page).hero.clone()
+}
+
+fn section_count(ui: &Ui, page: Page, bucket: Bucket) -> gtk::Label {
+    page_of(ui, page)
+        .sections
         .iter()
-        .find(|h| h.page == page)
+        .find(|s| s.bucket == bucket)
         .unwrap()
-        .root
+        .count
         .clone()
+}
+
+fn list_of(ui: &Ui, page: Page, bucket: Bucket) -> gtk::ListBox {
+    page_of(ui, page)
+        .lists
+        .iter()
+        .find(|l| l.bucket == bucket)
+        .unwrap()
+        .list
+        .clone()
+}
+
+fn later_open(ui: &Ui) -> bool {
+    main_of(ui).tasks.later.revealer.reveals_child()
 }
 
 fn placement_drops_and_focus() {
@@ -331,19 +367,13 @@ fn placement_drops_and_focus() {
     // Inspect GTK's actual row order, independently of Placement::visible.
     let rendered_ids = || {
         let mut ids = Vec::new();
-        let page = ui.current_page();
+        let Some(parts) = main_of(&ui).tasks.page(ui.current_page()) else {
+            return ids;
+        };
         // Both pages lead with a hero holding the current task.
-        ids.extend(
-            ui.heroes
-                .borrow()
-                .iter()
-                .find(|h| h.page == page)
-                .and_then(|h| row_id(&h.root)),
-        );
-        for list in ui.lists.borrow().iter().filter(|l| l.page == page) {
-            if list.style == RowStyle::Later
-                && !ui.later.borrow().as_ref().unwrap().0.reveals_child()
-            {
+        ids.extend(row_id(&parts.hero));
+        for list in &parts.lists {
+            if list.style == RowStyle::Later && !later_open(&ui) {
                 continue;
             }
             let mut child = list.list.first_child();
@@ -356,28 +386,17 @@ fn placement_drops_and_focus() {
     };
     let in_bucket =
         |bucket: Bucket| -> Vec<u64> { service.store().in_bucket(bucket).map(|t| t.id).collect() };
-    let section = |page: Page, bucket: Bucket| {
-        ui.sections
-            .borrow()
-            .iter()
-            .find(|s| s.page == page && s.bucket == bucket)
-            .unwrap()
-            .count
-            .clone()
-    };
-    let list_of = |page: Page, bucket: Bucket| {
-        ui.lists
-            .borrow()
-            .iter()
-            .find(|l| l.page == page && l.bucket == bucket)
-            .unwrap()
-            .list
-            .clone()
-    };
+    let section = |page: Page, bucket: Bucket| section_count(&ui, page, bucket);
+    let list_of = |page: Page, bucket: Bucket| list_of(&ui, page, bucket);
     assert_eq!(rendered_ids(), [current, side, queued, next]);
     assert_eq!(section(Page::Queue, Bucket::Next).text(), "2");
     // Now holds one task and the hero shows it: neither page lists the bucket.
-    assert!(ui.lists.borrow().iter().all(|l| l.bucket != Bucket::Now));
+    for page in [Page::Queue, Page::Board] {
+        assert!(page_of(&ui, page)
+            .lists
+            .iter()
+            .all(|l| l.bucket != Bucket::Now));
+    }
 
     // A drop on a row's top half lands in front of it, and focus follows the task.
     ui.row_for(next).unwrap().grab_focus();
@@ -393,12 +412,28 @@ fn placement_drops_and_focus() {
     emit_drop(&next_header, next, 0.0);
     assert_eq!(in_bucket(Bucket::Next), [queued, next]);
     ui.row_for(queued).unwrap().grab_focus();
-    ui.update(|s| s.move_to(queued, Bucket::Later, None))
+    ui.request(|s| s.move_to(queued, Bucket::Later, None))
+        .done()
         .unwrap();
     assert_eq!(ui.focused_row().as_ref().and_then(row_id), Some(next));
+    // While the shelf is shut its rows cannot be seen, so a line after them
+    // would not show: dragged over, its header rings instead.
+    let later_header = section_count(&ui, Page::Queue, Bucket::Later)
+        .parent()
+        .and_then(|head| head.parent())
+        .unwrap();
+    let later_list = list_of(Page::Queue, Bucket::Later);
+    emit_motion(&later_header, 0.0);
+    assert!(later_header.has_css_class("drop-into"));
+    assert!(!later_list.has_css_class("drop-end"));
+    emit_leave(&later_header);
     ui.set_later_open(true);
     settle();
     assert_eq!(rendered_ids(), [current, side, next, later, queued]);
+    emit_motion(&later_header, 0.0);
+    assert!(later_list.has_css_class("drop-end"), "open, the line shows");
+    assert!(!later_header.has_css_class("drop-into"));
+    emit_leave(&later_header);
 
     // Dropping on the queue's banner takes over as the current task, and the
     // task it replaces steps back to the front of Next.
@@ -416,11 +451,10 @@ fn placement_drops_and_focus() {
     assert!(list_of(Page::Board, Bucket::Side).has_css_class(RowStyle::SideCard.css()));
     assert!(list_of(Page::Board, Bucket::Later).has_css_class(RowStyle::BoardLater.css()));
     // The Now quadrant has no "empty" line of its own — the hero carries one.
-    assert!(ui
+    assert!(page_of(&ui, Page::Board)
         .sections
-        .borrow()
         .iter()
-        .find(|s| s.page == Page::Board && s.bucket == Bucket::Now)
+        .find(|s| s.bucket == Bucket::Now)
         .unwrap()
         .placeholder
         .is_none());
@@ -445,19 +479,21 @@ fn placement_drops_and_focus() {
     assert_eq!(section(Page::Board, Bucket::Next).text(), "3");
     assert_eq!(section(Page::Board, Bucket::Side).text(), "0");
     // Moving the current task out leaves Now empty; nothing is pulled in.
-    ui.update(|s| s.move_to(side, Bucket::Side, None)).unwrap();
+    ui.request(|s| s.move_to(side, Bucket::Side, None))
+        .done()
+        .unwrap();
     settle();
     assert!(service.store().current().is_none());
     assert_eq!(section(Page::Board, Bucket::Now).text(), "0");
     assert_eq!(rendered_ids(), [side, queued, next, current, later]);
     ui.row_for(side).unwrap().grab_focus();
-    ui.update(|s| s.remove(side)).unwrap();
+    ui.request(|s| s.remove(side)).done().unwrap();
     assert_eq!(rendered_ids(), [queued, next, current, later]);
     // Side led the page, so focus falls to whatever took its place.
     assert_eq!(ui.focused_row().as_ref().and_then(row_id), Some(queued));
     ui.set_page(Page::Settings);
     assert!(rendered_ids().is_empty());
-    ui.win.borrow().as_ref().unwrap().destroy();
+    main_of(&ui).window.destroy();
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -531,14 +567,16 @@ fn hero_dressing() {
     settle();
     assert!(offers_tooltip(&title_in(&band, "current-title")));
     ui.set_page(Page::Board);
-    ui.update(|s| s.rename(queued_id, "queued")).unwrap();
+    ui.request(|s| s.rename(queued_id, "queued"))
+        .done()
+        .unwrap();
     settle();
     let title = title_in(&card, "current-title");
     assert_eq!(title.text(), long_title);
     assert_eq!(title.ellipsize(), pango::EllipsizeMode::None);
     assert!(!title.layout().is_ellipsized());
     assert!(title.layout().line_count() > 3);
-    assert!(card.height() < ui.win.borrow().as_ref().unwrap().height());
+    assert!(card.height() < main_of(&ui).window.height());
     let scroll = title
         .ancestor(gtk::ScrolledWindow::static_type())
         .unwrap()
@@ -550,16 +588,10 @@ fn hero_dressing() {
     let current = service.store().current().unwrap().id;
     assert_eq!(drag_payload(&card), Some(current));
     let queued = service.store().in_bucket(Bucket::Next).next().unwrap().id;
-    ui.update(|s| s.promote(queued)).unwrap();
+    ui.request(|s| s.promote(queued)).done().unwrap();
     settle();
     assert_eq!(drag_payload(&card), Some(queued));
-    let side_header = ui
-        .sections
-        .borrow()
-        .iter()
-        .find(|s| s.page == Page::Board && s.bucket == Bucket::Side)
-        .unwrap()
-        .count
+    let side_header = section_count(&ui, Page::Board, Bucket::Side)
         .parent()
         .unwrap();
     // Dragged out of its panel the current task leaves Now empty: the task it
@@ -582,7 +614,7 @@ fn hero_dressing() {
     assert!(has_label(&card, "empty — drop a task here"));
     assert!(has_label(&band, "empty — promote one ↑"));
 
-    ui.win.borrow().as_ref().unwrap().destroy();
+    main_of(&ui).window.destroy();
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -614,28 +646,11 @@ fn drag_feedback() {
     ui.show(Page::Board);
     settle();
 
-    let list = |bucket: Bucket| {
-        ui.lists
-            .borrow()
-            .iter()
-            .find(|l| l.page == Page::Board && l.bucket == bucket)
-            .unwrap()
-            .list
-            .clone()
-    };
-    let header = |bucket: Bucket| {
-        ui.sections
-            .borrow()
-            .iter()
-            .find(|s| s.page == Page::Board && s.bucket == bucket)
-            .unwrap()
-            .count
-            .parent()
-            .unwrap()
-    };
+    let list = |bucket: Bucket| list_of(&ui, Page::Board, bucket);
+    let header = |bucket: Bucket| section_count(&ui, Page::Board, bucket).parent().unwrap();
     let hero = hero_of(&ui, Page::Board);
     let next = list(Bucket::Next);
-    let window = ui.win.borrow().as_ref().unwrap().clone();
+    let window = main_of(&ui).window.clone();
     board_lines_are_inset(&window, &next);
     save_picture(&window, "board");
     let (first, second) = (next.row_at_index(0).unwrap(), next.row_at_index(1).unwrap());
@@ -655,6 +670,17 @@ fn drag_feedback() {
     assert!(!first.has_css_class("drop-before"));
     emit_leave(&now_header);
     assert!(!hero.has_css_class("drop-into"));
+    // A target's leave takes away only its own mark: the pointer can be over
+    // the next target, its mark drawn, before the last one hears it left.
+    emit_motion(&next, first_top);
+    assert!(first.has_css_class("drop-before"));
+    emit_leave(&now_header);
+    assert!(
+        first.has_css_class("drop-before"),
+        "not the heading's to take"
+    );
+    emit_leave(&next);
+    assert!(!first.has_css_class("drop-before"));
 
     // A row's top half means "in front of this one"; its bottom half means the
     // one after it. The line follows the pointer rather than piling up behind.
@@ -830,7 +856,7 @@ fn drag_feedback() {
     assert!(!hero.has_css_class("drop-into"));
 
     // With no current task the heading still rings the hero, and fills it.
-    ui.update(|s| s.remove(to_now)).unwrap();
+    ui.request(|s| s.remove(to_now)).done().unwrap();
     settle();
     assert!(row_id(&hero).is_none());
     emit_motion(&now_header, 0.0);
@@ -839,7 +865,265 @@ fn drag_feedback() {
     assert_eq!(service.store().current().unwrap().id, was_current);
     assert!(!hero.has_css_class("drop-into"));
 
-    ui.win.borrow().as_ref().unwrap().destroy();
+    // A rebuild while the pointer is held still over a row — another client's
+    // change — puts rows under it that GTK has yet to lay out. Asked again as
+    // the status changes with it, the target draws no line where the rows
+    // are not; the line waits for the pointer to move, and the drop lands
+    // where the pointer is.
+    let later = list(Bucket::Later);
+    let moving = row_id(&later.row_at_index(0).unwrap()).unwrap();
+    service
+        .update(|s| {
+            s.add("one", Bucket::Next, None);
+            s.add("two", Bucket::Next, None);
+        })
+        .unwrap();
+    settle();
+    let next = list(Bucket::Next);
+    let head = next.row_at_index(0).unwrap();
+    let head_bounds = head.compute_bounds(&next).unwrap();
+    let head_top = f64::from(head_bounds.y()) + 2.0;
+    emit_motion(&next, head_top);
+    assert!(head.has_css_class("drop-before"));
+    service
+        .update(|s| s.add("incoming", Bucket::Next, None))
+        .unwrap();
+    ui.update_sync_status();
+    let marked = |list: &gtk::ListBox| {
+        list.has_css_class("drop-end")
+            || descendants(list)
+                .iter()
+                .any(|w| w.has_css_class("drop-before"))
+    };
+    assert!(!marked(&next), "no line drawn on rows not yet laid out");
+    // The rebuild forgot the promise under a pointer held still, and GTK can
+    // report the pointer where it was — Wayland does, on being told there is
+    // no move. It has not moved, so nothing is promised again.
+    let over =
+        drop_target_of(&next).emit_by_name::<gdk::DragAction>("motion", &[&0.0f64, &head_top]);
+    assert!(over.is_empty(), "the pointer has not moved");
+    assert!(!marked(&next));
+    // Moved, but over rows that have no place yet, it is offered no move
+    // either: with nothing marked, nothing is promised.
+    let head_top = head_top + 2.0;
+    let over =
+        drop_target_of(&next).emit_by_name::<gdk::DragAction>("motion", &[&0.0f64, &head_top]);
+    assert!(over.is_empty(), "no mark, no move");
+    assert!(!marked(&next));
+    // Nor is a drop let go of then taken as one at the end of the list: no
+    // row is under the pointer only because none has its place yet.
+    let before: Vec<u64> = service
+        .store()
+        .in_bucket(Bucket::Next)
+        .map(|t| t.id)
+        .collect();
+    assert!(!drop_target_of(&next).emit_by_name::<bool>(
+        "drop",
+        &[&glib::BoxedValue(moving.to_value()), &0.0f64, &head_top]
+    ));
+    let after: Vec<u64> = service
+        .store()
+        .in_bucket(Bucket::Next)
+        .map(|t| t.id)
+        .collect();
+    assert_eq!(after, before, "refused, not appended");
+    settle();
+    emit_motion(&next, head_top);
+    let head = next.row_at_index(0).unwrap();
+    assert!(head.has_css_class("drop-before"), "the next move draws it");
+    // Asked again while it still takes the drag — a status change — a
+    // target keeps the line it showed, even where the rows have reflowed
+    // under the pointer since: the head grown tall enough to sit under where
+    // the pointer was over the next row.
+    let second = next.row_at_index(1).unwrap();
+    let second_top = f64::from(second.compute_bounds(&next).unwrap().y()) + 2.0;
+    emit_motion(&next, second_top);
+    assert!(second.has_css_class("drop-before"));
+    head.set_size_request(-1, (second_top * 3.0) as i32);
+    settle();
+    ui.update_sync_status();
+    assert!(second.has_css_class("drop-before"), "the line shown stands");
+    assert!(!head.has_css_class("drop-before"));
+    let second_id = row_id(&second).unwrap();
+    assert!(drop_target_of(&next).emit_by_name::<bool>(
+        "drop",
+        &[&glib::BoxedValue(moving.to_value()), &0.0f64, &second_top]
+    ));
+    settle();
+    let order: Vec<u64> = service
+        .store()
+        .in_bucket(Bucket::Next)
+        .map(|t| t.id)
+        .collect();
+    let at = order.iter().position(|id| *id == moving).unwrap();
+    assert_eq!(order[at + 1], second_id, "and lands there");
+    let head = next.row_at_index(0).unwrap();
+    // After a rebuild, even once laid out, what a pointer held still is over
+    // may have moved — rows grown into the space under the last one — so the
+    // line after them waits for the pointer as well.
+    emit_motion(&space, 0.0);
+    assert!(next.has_css_class("drop-end"));
+    service
+        .update(|s| s.add("grows", Bucket::Next, None))
+        .unwrap();
+    settle();
+    ui.update_sync_status();
+    assert!(!next.has_css_class("drop-end"), "it waits for the pointer");
+    emit_leave(&space);
+
+    // The layout can also shift under a pointer held still without any
+    // rebuild — the sync line wrapping above the lists, the window resized —
+    // so GTK can let go over another row than the line was drawn by. The line
+    // moved with its row, and the drop lands where the line is.
+    settle();
+    let rows: Vec<gtk::ListBoxRow> = (0..2).map(|i| next.row_at_index(i).unwrap()).collect();
+    let top = |row: &gtk::ListBoxRow| f64::from(row.compute_bounds(&next).unwrap().y()) + 2.0;
+    let (first_top, second_top) = (top(&rows[0]), top(&rows[1]));
+    let second_id = row_id(&rows[1]).unwrap();
+    let mover = service
+        .store()
+        .in_bucket(Bucket::Later)
+        .next()
+        .expect("a task to move")
+        .id;
+    emit_motion(&next, second_top);
+    assert!(rows[1].has_css_class("drop-before"));
+    assert!(drop_target_of(&next).emit_by_name::<bool>(
+        "drop",
+        &[&glib::BoxedValue(mover.to_value()), &0.0f64, &first_top]
+    ));
+    settle();
+    let order: Vec<u64> = service
+        .store()
+        .in_bucket(Bucket::Next)
+        .map(|t| t.id)
+        .collect();
+    let at = order.iter().position(|id| *id == mover).unwrap();
+    assert_eq!(
+        order[at + 1],
+        second_id,
+        "in front of the row the line was by"
+    );
+    let head_id = row_id(&head).unwrap();
+    emit_drop(&next, moving, head_top);
+    let order: Vec<u64> = service
+        .store()
+        .in_bucket(Bucket::Next)
+        .map(|t| t.id)
+        .collect();
+    assert_eq!(order[..2], [moving, head_id], "it lands where the line was");
+
+    // A header promises the end of its bucket, but a line after rows
+    // scrolled out of sight would promise it unseen: the header rings
+    // instead, until the end is in view.
+    service
+        .update(|s| {
+            for n in 0..40 {
+                s.add(&format!("filler {n}"), Bucket::Next, None);
+            }
+        })
+        .unwrap();
+    settle();
+    let next = list(Bucket::Next);
+    let next_header = header(Bucket::Next);
+    let view = next
+        .ancestor(gtk::ScrolledWindow::static_type())
+        .and_downcast::<gtk::ScrolledWindow>()
+        .unwrap();
+    view.vadjustment().set_value(0.0);
+    settle();
+    emit_motion(&next_header, 0.0);
+    assert!(
+        next_header.has_css_class("drop-into"),
+        "the end is out of sight"
+    );
+    assert!(!next.has_css_class("drop-end"));
+    emit_leave(&next_header);
+    let adjustment = view.vadjustment();
+    adjustment.set_value(adjustment.upper() - adjustment.page_size());
+    settle();
+    emit_motion(&next_header, 0.0);
+    assert!(next.has_css_class("drop-end"), "in sight, the line shows");
+    emit_leave(&next_header);
+
+    // A promise holds only while its line can be seen. Scrolled out of
+    // sight under the pointer, the line's row takes the promise with it, and
+    // a drop let go of then is refused.
+    adjustment.set_value(0.0);
+    settle();
+    let row_top = |row: &gtk::ListBoxRow| f64::from(row.compute_bounds(&next).unwrap().y());
+    let third = next.row_at_index(2).unwrap();
+    let third_top = row_top(&third) + 2.0;
+    emit_motion(&next, third_top);
+    assert!(third.has_css_class("drop-before"));
+    adjustment.set_value(adjustment.upper() - adjustment.page_size());
+    settle();
+    assert!(
+        !third.has_css_class("drop-before"),
+        "scrolled away, withdrawn"
+    );
+    assert!(!drop_target_of(&next).emit_by_name::<bool>(
+        "drop",
+        &[&glib::BoxedValue(mover.to_value()), &0.0f64, &third_top]
+    ));
+    // And none is made for a line that would be drawn out of sight.
+    no_promise_past_the_edge(&next, 10);
+
+    // Changing the page forgets what was promised on the one left, however
+    // the page changed — here as the switcher changes it — and a drop let go
+    // of now is refused.
+    // Scrolled to the top, so that hiding the page moves no scrolling, which
+    // would withdraw the promise on its own.
+    adjustment.set_value(0.0);
+    settle();
+    emit_motion(&next_header, 0.0);
+    let header_marked = || next_header.has_css_class("drop-into") || next.has_css_class("drop-end");
+    assert!(header_marked());
+    main_of(&ui)
+        .stack()
+        .set_visible_child_name(Page::Queue.name());
+    settle();
+    assert!(!header_marked(), "the mark went with the page");
+    // The Queue page's column is padded inside its scrolling, which the
+    // reckoning of what is in sight must not lose.
+    no_promise_past_the_edge(&list_of(&ui, Page::Queue, Bucket::Next), 10);
+
+    // A promise forgotten under a pointer held still is not made again until
+    // it moves — not by GTK reporting it where it was, as Wayland does, nor
+    // by a change of status asking the target again meanwhile.
+    let queued = list_of(&ui, Page::Queue, Bucket::Next);
+    let view = queued
+        .ancestor(gtk::ScrolledWindow::static_type())
+        .and_downcast::<gtk::ScrolledWindow>()
+        .unwrap();
+    view.vadjustment().set_value(0.0);
+    settle();
+    let row = queued.row_at_index(1).unwrap();
+    let at = f64::from(row.compute_bounds(&queued).unwrap().y()) + 2.0;
+    emit_motion(&queued, at);
+    assert!(row.has_css_class("drop-before"));
+    service
+        .update(|s| s.add("resting", Bucket::Later, None))
+        .unwrap();
+    settle();
+    let marked = || {
+        descendants(&queued)
+            .iter()
+            .any(|w| w.has_css_class("drop-before"))
+    };
+    let over = drop_target_of(&queued).emit_by_name::<gdk::DragAction>("motion", &[&0.0f64, &at]);
+    assert!(over.is_empty() && !marked(), "reported where it rested");
+    ui.update_sync_status();
+    assert!(!marked(), "nor asked again by a change of status");
+    emit_motion(&queued, at + 3.0);
+    assert!(marked(), "moved, it promises again");
+    drop_target_of(&queued).emit_by_name::<()>("leave", &[]);
+    assert!(!drop_target_of(&next_header).emit_by_name::<bool>(
+        "drop",
+        &[&glib::BoxedValue(mover.to_value()), &0.0f64, &0.0f64]
+    ));
+
+    main_of(&ui).window.destroy();
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -869,7 +1153,7 @@ fn entries_add_to_now_while_it_is_empty() {
         settle();
     };
 
-    let entry = ui.entry.borrow().clone().unwrap();
+    let entry = main_of(&ui).entry.clone();
     enter(&entry, "first");
     assert_eq!(titles(Bucket::Now), ["first"]);
     enter(&entry, "second");
@@ -880,11 +1164,11 @@ fn entries_add_to_now_while_it_is_empty() {
 
     // Now emptied by hand: the quick add window fills it the same way.
     let first = service.store().current().unwrap().id;
-    ui.update(|s| s.remove(first)).unwrap();
+    ui.request(|s| s.remove(first)).done().unwrap();
     assert!(service.store().current().is_none());
     ui.quick_add_dialog();
     settle();
-    let quick = ui.quick.borrow().as_ref().unwrap().1.clone();
+    let quick = ui.quick.get().unwrap().entry.clone();
     enter(&quick, "fourth @side");
     assert!(service.store().current().is_none(), "a marker is kept");
     ui.quick_add_dialog();
@@ -893,7 +1177,782 @@ fn entries_add_to_now_while_it_is_empty() {
     assert_eq!(titles(Bucket::Now), ["fifth"]);
     assert_eq!(titles(Bucket::Side), ["fourth"]);
 
-    ui.win.borrow().as_ref().unwrap().destroy();
-    ui.quick.borrow().as_ref().unwrap().0.destroy();
+    main_of(&ui).window.destroy();
+    ui.quick.get().unwrap().window.destroy();
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A change sent to the sync server is decided later, and its receipt comes
+/// as an event and again in every status after. No server runs here, so the
+/// window is handed the waits and receipts a shared queue would produce.
+fn receipts_settle_what_the_window_sent() {
+    use qf_core::sync::{Id, ReceiptOutcome, Rejection, Settlement};
+    let dir = std::env::temp_dir().join(format!("qf-receipts-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (service, _) = crate::service::Service::open_in(&dir).unwrap();
+    service
+        .update(|s| {
+            s.add("current", Bucket::Now, None);
+            s.add("queued", Bucket::Next, None);
+        })
+        .unwrap();
+    let app = adw::Application::builder()
+        .application_id("org.queuefocus.ReceiptTest")
+        .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(None::<&gtk::gio::Cancellable>).unwrap();
+    let ui = Ui::new(app, service.clone());
+    ui.show(Page::Queue);
+    settle();
+    let window = main_of(&ui).window.clone();
+    let alerted = |heading: &str| has_label(&window, heading);
+    let received = |command: Id, outcome: ReceiptOutcome| {
+        ui.settle(&Settlement { command, outcome }, None);
+        settle();
+    };
+    let refused = || ReceiptOutcome::Rejected {
+        reason: Rejection::Conflict,
+    };
+
+    // Rebuilding replaces the rows, and the controls registered with them go
+    // too: a long-lived service does not collect one per row per change.
+    let registered = ui.focus_control_count();
+    for _ in 0..3 {
+        ui.rebuild();
+    }
+    assert_eq!(ui.focus_control_count(), registered);
+
+    // An entry whose task was sent stays locked until the receipt. Then it is
+    // cleared and given the keyboard back, which the lock took from it.
+    let entry = main_of(&ui).entry.clone();
+    entry.set_text("shared add !now");
+    entry.grab_focus();
+    settle();
+    let command = Id::new_v4();
+    ui.wait(
+        command,
+        Waiter::Add {
+            entry: entry.clone(),
+            text: entry.text().into(),
+            focused: entry.state_flags().contains(gtk::StateFlags::FOCUS_WITHIN),
+        },
+    );
+    settle();
+    assert!(
+        GtkWindowExt::focus(&window).is_none(),
+        "the lock took the keyboard"
+    );
+    assert!(
+        !ui.submit(&entry, None),
+        "a locked entry does not send again"
+    );
+    received(command, ReceiptOutcome::Applied { revision: 1 });
+    assert!(entry.is_sensitive());
+    assert_eq!(entry.text(), "");
+    assert!(entry.state_flags().contains(gtk::StateFlags::FOCUS_WITHIN));
+    // The status repeats the receipt; it was told already.
+    entry.set_text("typed since");
+    received(command, ReceiptOutcome::Applied { revision: 1 });
+    assert_eq!(entry.text(), "typed since");
+
+    // A refused change made with a button or a key is told once.
+    let command = Id::new_v4();
+    ui.wait(command, Waiter::Change);
+    received(command, refused());
+    assert!(alerted("Shared change was not applied"));
+    close_alert(&window);
+    received(command, refused());
+    assert!(window.visible_dialog().is_none(), "told once");
+    // A receipt for a change sent from elsewhere is not this window's to tell.
+    received(Id::new_v4(), refused());
+    assert!(window.visible_dialog().is_none());
+    // What came with it still is: a warning about saving it, as before
+    // receipts carried their warnings.
+    ui.settle(
+        &Settlement {
+            command: Id::new_v4(),
+            outcome: ReceiptOutcome::Applied { revision: 1 },
+        },
+        Some("The receipt was saved, but not durably."),
+    );
+    settle();
+    assert!(alerted("Queue Focus needs attention"));
+    close_alert(&window);
+
+    // A refused add keeps its draft, and the entry has the keyboard back by
+    // the time the alert closes: a key typed then edits the draft rather than
+    // reaching the window, where `d` would complete the current task.
+    entry.set_text("refused add !now");
+    entry.grab_focus();
+    settle();
+    let command = Id::new_v4();
+    ui.wait(
+        command,
+        Waiter::Add {
+            entry: entry.clone(),
+            text: entry.text().into(),
+            focused: true,
+        },
+    );
+    received(command, refused());
+    assert!(alerted("Shared task was not added"));
+    assert_eq!(entry.text(), "refused add !now");
+    close_alert(&window);
+    assert!(entry.state_flags().contains(gtk::StateFlags::FOCUS_WITHIN));
+
+    // With both windows open, a refusal of what the quick add window sent is
+    // told over it rather than over the main window, and goes with it.
+    ui.quick_add_dialog();
+    settle();
+    let quick = ui.quick.get().unwrap().entry.clone();
+    quick.set_text("both open !now");
+    let command = Id::new_v4();
+    ui.wait(
+        command,
+        Waiter::Add {
+            entry: quick.clone(),
+            text: quick.text().into(),
+            focused: false,
+        },
+    );
+    received(command, refused());
+    assert!(
+        window.visible_dialog().is_none(),
+        "not over the main window"
+    );
+    assert_eq!(visible_toplevels(), 3, "both windows, and the alert");
+    ui.quick.get().unwrap().window.close();
+    settle();
+    assert_eq!(visible_toplevels(), 1, "the alert went with its window");
+
+    // So is an add refused at once, before anything is sent: here, one that
+    // cannot be saved.
+    std::fs::remove_file(dir.join("tasks.json")).unwrap();
+    std::fs::create_dir(dir.join("tasks.json")).unwrap();
+    ui.quick_add_dialog();
+    settle();
+    quick.set_text("cannot be saved");
+    quick.emit_by_name::<()>("activate", &[]);
+    settle();
+    assert!(
+        window.visible_dialog().is_none(),
+        "not over the main window"
+    );
+    assert_eq!(visible_toplevels(), 3, "both windows, and the alert");
+    ui.quick.get().unwrap().window.close();
+    settle();
+    assert_eq!(visible_toplevels(), 1);
+    std::fs::remove_dir(dir.join("tasks.json")).unwrap();
+
+    // A refusal that comes while no window shows waits for the next one, and
+    // the quick add window keeps its draft for another try.
+    ui.quick_add_dialog();
+    settle();
+    let quick = ui.quick.get().unwrap().entry.clone();
+    quick.set_text("draft !now");
+    let command = Id::new_v4();
+    ui.wait(
+        command,
+        Waiter::Add {
+            entry: quick.clone(),
+            text: quick.text().into(),
+            focused: false,
+        },
+    );
+    ui.hide();
+    received(command, refused());
+    assert_eq!(quick.text(), "draft !now");
+    assert!(quick.is_sensitive());
+    assert_eq!(
+        ui.untold.borrow().len(),
+        1,
+        "kept for a window to show it in"
+    );
+    ui.quick_add_dialog();
+    settle();
+    assert!(ui.untold.borrow().is_empty(), "told once a window shows");
+    // A plain window cannot hold the alert, so it is a window of its own, and
+    // hiding the quick add window must not leave it behind on the desktop.
+    assert!(
+        visible_toplevels() > 1,
+        "the quick add window and its alert"
+    );
+    ui.hide();
+    settle();
+    assert_eq!(visible_toplevels(), 0, "the alert went with the window");
+
+    window.destroy();
+    ui.quick.get().unwrap().window.destroy();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// How many windows are on the desktop, alerts over a plain window included.
+fn visible_toplevels() -> usize {
+    gtk::Window::list_toplevels()
+        .into_iter()
+        .filter(|w| w.is_visible())
+        .count()
+}
+
+/// The item of an open menu that says `label`.
+fn menu_item_in(popover: &gtk::Popover, label: &str) -> gtk::Button {
+    descendants(popover)
+        .into_iter()
+        .filter_map(|w| w.downcast::<gtk::Button>().ok())
+        .find(|b| has_label(b, label))
+        .unwrap_or_else(|| panic!("no {label} item"))
+}
+
+/// The menu a task's widget carries.
+fn menu_in(root: &impl IsA<gtk::Widget>) -> gtk::MenuButton {
+    descendants(root)
+        .into_iter()
+        .find_map(|w| w.downcast::<gtk::MenuButton>().ok())
+        .expect("a menu")
+}
+
+/// Over the lower half of the row a list's view cuts through at its bottom
+/// edge, a drop would land before the next row, whose line lies just past the
+/// edge — four pixels, less than any padding a careless reckoning could lose
+/// — out of sight: no move is offered and nothing is marked.
+fn no_promise_past_the_edge(list: &gtk::ListBox, row: i32) {
+    let view = list
+        .ancestor(gtk::ScrolledWindow::static_type())
+        .and_downcast::<gtk::ScrolledWindow>()
+        .unwrap();
+    let viewport = view.child().unwrap();
+    let adjustment = view.vadjustment();
+    let page = adjustment.page_size();
+    let bounds = |i: i32| list.row_at_index(i).unwrap().compute_bounds(list).unwrap();
+    let (cut, next) = (bounds(row), bounds(row + 1));
+    let next_top = f64::from(next.y());
+    let pointer = next_top - 10.0;
+    assert!(
+        pointer > f64::from(cut.y() + cut.height() / 2.0),
+        "the pointer is over the cut row's lower half"
+    );
+    let shown = |y: f64| {
+        f64::from(
+            list.compute_point(&viewport, &gtk::graphene::Point::new(0.0, y as f32))
+                .unwrap()
+                .y(),
+        )
+    };
+    // Scroll so the next row's line lies four pixels past the bottom edge.
+    adjustment.set_value(adjustment.value() + shown(next_top) - (page + 4.0));
+    settle();
+    assert!(shown(next_top) > page, "the line lies past the edge");
+    assert!(
+        shown(pointer) < page,
+        "the pointer is over what can be seen"
+    );
+    let over = drop_target_of(list).emit_by_name::<gdk::DragAction>("motion", &[&0.0f64, &pointer]);
+    assert!(over.is_empty(), "the line would be out of sight");
+    assert!(
+        !list.has_css_class("drop-end")
+            && descendants(list)
+                .iter()
+                .all(|w| !w.has_css_class("drop-before")),
+        "and nothing is marked"
+    );
+    drop_target_of(list).emit_by_name::<()>("leave", &[]);
+}
+
+/// Close the alert the window is showing, as its button would.
+fn close_alert(window: &adw::ApplicationWindow) {
+    window
+        .visible_dialog()
+        .expect("an alert is showing")
+        .force_close();
+    settle();
+}
+
+/// Every task carries a menu, built when it opens: a rebuild makes one button
+/// a task, not a popover of nine, and the menu offers what can be done then.
+fn menus_are_built_when_they_open() {
+    let dir = std::env::temp_dir().join(format!("qf-menus-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (service, _) = crate::service::Service::open_in(&dir).unwrap();
+    let queued = service
+        .update(|s| {
+            s.add("current", Bucket::Now, None);
+            s.add("queued", Bucket::Next, None)
+        })
+        .unwrap()
+        .value;
+    let app = adw::Application::builder()
+        .application_id("org.queuefocus.MenuTest")
+        .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(None::<&gtk::gio::Cancellable>).unwrap();
+    let ui = Ui::new(app, service.clone());
+    ui.show(Page::Queue);
+    settle();
+    let row = ui.row_for(queued).unwrap();
+    let menu = menu_in(&row);
+    assert!(menu.popover().is_none(), "nothing is built until it opens");
+    menu.popup();
+    settle();
+    let popover = menu.popover().expect("built as it opened");
+    // "Make current" follows the sync status for as long as the menu is open.
+    let make_current = menu_item_in(&popover, "Make current");
+    assert!(make_current.is_sensitive());
+    ui.set_focus_controls_enabled(false);
+    assert!(!make_current.is_sensitive());
+    ui.set_focus_controls_enabled(true);
+    assert!(make_current.is_sensitive());
+    assert!(has_label(&popover, "Move to Later"));
+    assert!(
+        !has_label(&popover, "Move to Next"),
+        "it is in Next already"
+    );
+    menu.popdown();
+    settle();
+    // Each opening registers its item again; the ones gone with the menus
+    // they were in are not kept.
+    let registered = ui.focus_control_count();
+    for _ in 0..5 {
+        menu.popup();
+        settle();
+        menu.popdown();
+        settle();
+    }
+    assert!(ui.focus_control_count() <= registered + 2);
+    // The current task is current already. Completing, moving or deleting it
+    // changes Now, and is held back with Done; its tag and title are not.
+    let hero_menu = menu_in(&hero_of(&ui, Page::Queue));
+    hero_menu.popup();
+    settle();
+    let popover = hero_menu.popover().unwrap();
+    assert!(!has_label(&popover, "Make current"));
+    ui.set_focus_controls_enabled(false);
+    for held in [
+        "Done",
+        "Move to Next",
+        "Move to Later",
+        "Move to Side",
+        "Delete",
+    ] {
+        assert!(!menu_item_in(&popover, held).is_sensitive(), "{held}");
+    }
+    for free in ["Cycle tag", "Rename…"] {
+        assert!(menu_item_in(&popover, free).is_sensitive(), "{free}");
+    }
+    ui.set_focus_controls_enabled(true);
+    assert!(menu_item_in(&popover, "Done").is_sensitive());
+    // An item runs once its popover has closed.
+    menu_item_in(&popover, "Done").emit_clicked();
+    settle();
+    assert!(!popover.is_visible());
+    assert_eq!(service.store().current().unwrap().id, queued);
+
+    // A rename that changes nothing takes its editor down all the same.
+    ui.begin_rename(queued);
+    settle();
+    let editor = find_class(&hero_of(&ui, Page::Queue), "rename-entry")
+        .and_downcast::<gtk::Entry>()
+        .expect("the title is an editor");
+    editor.emit_by_name::<()>("activate", &[]);
+    settle();
+    assert!(ui.rename.borrow().is_none());
+    assert!(editor.root().is_none(), "the editor is gone");
+    assert!(find_class(&hero_of(&ui, Page::Queue), "current-title").is_some());
+
+    let editor_in_hero =
+        || find_class(&hero_of(&ui, Page::Queue), "rename-entry").and_downcast::<gtk::Entry>();
+    // Another client's change can redraw the rows while a title is typed:
+    // the rename goes on in the editor that replaces the old one, with what
+    // was typed and the keyboard.
+    ui.begin_rename(queued);
+    settle();
+    editor_in_hero().unwrap().set_text("half typed");
+    ui.rebuild();
+    settle();
+    assert!(ui.rename.borrow().is_some(), "the rename goes on");
+    let editor = editor_in_hero().expect("a new editor");
+    assert_eq!(editor.text(), "half typed");
+    assert!(editor.state_flags().contains(gtk::StateFlags::FOCUS_WITHIN));
+    // And between Enter and the request it sends, a redraw cannot take the
+    // rename back. The title changes, and the keyboard stays on the task.
+    editor.set_text("renamed");
+    editor.emit_by_name::<()>("activate", &[]);
+    ui.rebuild();
+    assert!(
+        editor_in_hero().is_none(),
+        "Enter ended the rename: the redraw draws the title, not an editor"
+    );
+    settle();
+    assert_eq!(service.store().get(queued).unwrap().title, "renamed");
+    assert!(ui.rename.borrow().is_none());
+    assert!(editor_in_hero().is_none());
+    assert_eq!(ui.focused_row().as_ref().and_then(row_id), Some(queued));
+
+    // The last drawing is let go of outside the borrow that replaces it: a
+    // widget finalized with it may read what replaced it.
+    let timer = find_class(&hero_of(&ui, Page::Queue), "timer").unwrap();
+    let read = Rc::new(Cell::new(None));
+    let (seen, weak) = (read.clone(), Rc::downgrade(&ui));
+    let _ = timer.add_weak_ref_notify_local(move || {
+        seen.set(weak.upgrade().map(|ui| ui.rendered.try_borrow().is_ok()));
+    });
+    drop(timer);
+    ui.rebuild();
+    settle();
+    assert_eq!(read.get(), Some(true), "finalized, and could read");
+
+    // A task added from the quick add window while it shows an alert leaves
+    // the window, emptied, for the alert to be read: a warning about that
+    // very add would otherwise go with it unread.
+    ui.hide();
+    ui.quick_add_dialog();
+    settle();
+    ui.tell("Something to read", "The quick add window shows this.");
+    settle();
+    let quick = ui.quick.get().unwrap();
+    assert!(quick.alerting());
+    quick.entry.set_text("added while alerting");
+    quick.entry.emit_by_name::<()>("activate", &[]);
+    settle();
+    assert!(service
+        .store()
+        .tasks
+        .iter()
+        .any(|t| t.title == "added while alerting"));
+    assert!(quick.window.is_visible(), "it stays for the alert");
+    assert_eq!(quick.entry.text(), "", "the added draft goes");
+    assert!(quick.alerting());
+    ui.hide();
+    settle();
+    assert!(!quick.alerting());
+    assert_eq!(visible_toplevels(), 0);
+    quick.window.destroy();
+
+    main_of(&ui).window.destroy();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A sync server on a free local port, run in process as qf-sync's tests run
+/// one, with this device's queue made the shared one.
+struct SyncServer {
+    dir: std::path::PathBuf,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl SyncServer {
+    /// Start a server and set the device directory `device` up as the first
+    /// device, its queue seeded with `tasks`.
+    fn start(tasks: &qf_core::Store) -> (SyncServer, std::path::PathBuf) {
+        use qf_sync_server::Database;
+        let dir = std::env::temp_dir().join(format!("qf-shared-{}", Id::new_v4()));
+        let mut database = Database::create(&dir.join("server/queue.db")).unwrap();
+        let enrolled = database.enroll("GNOME").unwrap();
+        let http = Database::open(&dir.join("server/queue.db")).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                    axum::serve(listener, qf_sync_server::router(http))
+                        .with_graceful_shutdown(async {
+                            let _ = stopped.await;
+                        })
+                        .await
+                        .unwrap();
+                });
+        });
+        let device = dir.join("device");
+        qf_core::save(&device.join("tasks.json"), tasks).unwrap();
+        let config = qf_sync::Config {
+            version: qf_core::sync::PROTOCOL_VERSION,
+            device: enrolled.device,
+            token: enrolled.token,
+            url: format!("http://{address}"),
+            allow_loopback_http: true,
+        };
+        qf_sync::setup::setup(&device, config, qf_sync::setup::Mode::Initialize).unwrap();
+        let server = SyncServer {
+            dir,
+            stop: Some(stop),
+            thread: Some(thread),
+        };
+        (server, device)
+    }
+}
+
+impl Drop for SyncServer {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// The window against a real shared queue. A drop into Now and an add to it
+/// are sent, not done: GTK is told the drop was taken, the entry is locked,
+/// and nothing moves until the server's receipt, which settles each once.
+fn a_shared_queue_takes_drops_and_adds_the_server_decides() {
+    let mut seed = qf_core::Store::new();
+    seed.add("current", Bucket::Now, None);
+    let queued = seed.add("queued", Bucket::Next, None);
+    let other = seed.add("other", Bucket::Next, None);
+    let (server, device) = SyncServer::start(&seed);
+    let (service, _) = crate::service::Service::open_in(&device).unwrap();
+    let app = adw::Application::builder()
+        .application_id("org.queuefocus.SharedTest")
+        .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(None::<&gtk::gio::Cancellable>).unwrap();
+    let ui = Ui::new(app, service.clone());
+    ui.show(Page::Queue);
+    settle();
+    let window = main_of(&ui).window.clone();
+    // The service's own second does not run here: each turn of this loop is
+    // one, exchanging with the server through the worker.
+    let until = |what: &str, done: &dyn Fn() -> bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !done() {
+            assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+            service.request(|_| ());
+            let context = glib::MainContext::default();
+            while context.pending() {
+                context.iteration(false);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    };
+    let current = || service.store().current().map(|t| t.title.clone());
+    let focus_available = || {
+        service
+            .engine()
+            .sync_status()
+            .is_some_and(|s| s.focus_available)
+    };
+    until("a fresh view of the server", &focus_available);
+
+    // Dropped on the banner, a task is sent to take over. The drop is taken —
+    // GTK animates nothing back — and the queue waits for the server.
+    // Another task's menu is open the while, offering to make it current.
+    let menu = menu_in(&ui.row_for(other).unwrap());
+    menu.popup();
+    settle();
+    let make_current = menu_item_in(&menu.popover().unwrap(), "Make current");
+    assert!(make_current.is_sensitive());
+    let hero = hero_of(&ui, Page::Queue);
+    emit_motion(&hero, 0.0);
+    assert!(drop_target_of(&hero).emit_by_name::<bool>(
+        "drop",
+        &[&glib::BoxedValue(queued.to_value()), &0.0f64, &0.0f64]
+    ));
+    assert_eq!(current().as_deref(), Some("current"), "nothing moves yet");
+    assert_eq!(ui.waits.borrow().len(), 1);
+    // One change to Now at a time: the open menu stops offering another,
+    // and the current task's, opened now, offers none.
+    assert!(!make_current.is_sensitive());
+    menu.popdown();
+    let hero_menu = menu_in(&hero);
+    hero_menu.popup();
+    settle();
+    let popover = hero_menu.popover().unwrap();
+    assert!(!menu_item_in(&popover, "Done").is_sensitive());
+    assert!(menu_item_in(&popover, "Cycle tag").is_sensitive());
+    hero_menu.popdown();
+    // Nor does the panel promise or take another drop, sending nothing and
+    // telling no refusal; a drop between queues is a queue edit, and is
+    // taken at once.
+    let hero_target = drop_target_of(&hero);
+    for signal in ["enter", "motion"] {
+        let over = hero_target.emit_by_name::<gdk::DragAction>(signal, &[&0.0f64, &0.0f64]);
+        assert!(over.is_empty(), "{signal}: the pointer says it cannot land");
+    }
+    assert!(!hero.has_css_class("drop-into"));
+    assert!(!hero_target.emit_by_name::<bool>(
+        "drop",
+        &[&glib::BoxedValue(other.to_value()), &0.0f64, &0.0f64]
+    ));
+    assert_eq!(ui.waits.borrow().len(), 1, "nothing more was sent");
+    assert!(window.visible_dialog().is_none(), "nor refused");
+    let side = section_count(&ui, Page::Queue, Bucket::Side)
+        .parent()
+        .unwrap();
+    emit_motion(&side, 0.0);
+    assert!(drop_target_of(&side).emit_by_name::<bool>(
+        "drop",
+        &[&glib::BoxedValue(other.to_value()), &0.0f64, &0.0f64]
+    ));
+    assert_eq!(service.store().get(other).unwrap().bucket, Bucket::Side);
+    until("the promotion's receipt", &|| {
+        current().as_deref() == Some("queued")
+    });
+    until("the receipt settled", &|| ui.waits.borrow().len() == 0);
+
+    // A receipt can be in the status before its wait begins. The wait reads
+    // the status at once, so the entry it locks is given straight back.
+    let early = service
+        .engine()
+        .sync_status()
+        .and_then(|s| s.last_focus_settlement.clone())
+        .expect("the status keeps the last receipt")
+        .command;
+    let entry = main_of(&ui).entry.clone();
+    entry.set_text("early");
+    ui.wait(
+        early,
+        Waiter::Add {
+            entry: entry.clone(),
+            text: "early".into(),
+            focused: false,
+        },
+    );
+    assert!(
+        entry.is_sensitive(),
+        "a receipt in hand does not leave it locked"
+    );
+
+    assert_eq!(ui.waits.borrow().len(), 0);
+    assert_eq!(entry.text(), "", "an applied add clears what it sent");
+    assert!(
+        window.visible_dialog().is_none(),
+        "an applied change is not told"
+    );
+
+    // A drag held still over the panel stops promising it can land there as
+    // soon as a change to Now is on its way, without waiting for the pointer.
+    until("a fresh view", &focus_available);
+    // The pointer comes in and is held still: entering promises as moving does.
+    let hero_target = drop_target_of(&hero);
+    let entered = hero_target.emit_by_name::<gdk::DragAction>("enter", &[&0.0f64, &0.0f64]);
+    assert_eq!(entered, gdk::DragAction::MOVE);
+    assert!(hero.has_css_class("drop-into"));
+    ui.request(|s| s.toggle_pause());
+    assert!(
+        !hero.has_css_class("drop-into"),
+        "the promise is taken back"
+    );
+    until("the pause's receipt", &|| ui.waits.borrow().len() == 0);
+    // The receipt paused the task and so rebuilt the rows: what a pointer
+    // held still is over may have moved, so nothing is promised until it
+    // moves; then it is, the view fresh again.
+    assert!(!hero.has_css_class("drop-into"));
+    until("a fresh view after the pause", &focus_available);
+    emit_motion(&hero, 0.0);
+    assert!(!hero.has_css_class("drop-into"), "where it rested, not yet");
+    emit_motion(&hero, 4.0);
+    assert!(hero.has_css_class("drop-into"), "moved, it is");
+    hero_target.emit_by_name::<()>("leave", &[]);
+    assert!(!hero.has_css_class("drop-into"));
+
+    // A receipt that comes with a warning about saving it is told over the
+    // window that sent its command, even with the main window open, and
+    // before that window, its task added, would go. The event tells it: the
+    // status, which changes a moment before in the same exchange and names
+    // the same command, settles nothing then.
+    ui.quick_add_dialog();
+    settle();
+    let quick = ui.quick.get().unwrap();
+    let last = service
+        .engine()
+        .sync_status()
+        .and_then(|s| s.last_focus_settlement.clone())
+        .unwrap();
+    quick.entry.set_text("warned");
+    ui.waits.borrow_mut().wait(
+        last.command,
+        Waiter::Add {
+            entry: quick.entry.clone(),
+            text: "warned".into(),
+            focused: false,
+        },
+    );
+    lock(&quick.entry);
+    service.announce(
+        crate::service::Changes {
+            tasks: false,
+            settings: false,
+            status: true,
+        },
+        qf_sync::WorkerUpdate {
+            settlement: Some(last),
+            warning: Some("The receipt was saved, but not durably.".into()),
+        },
+    );
+    settle();
+    assert!(
+        window.visible_dialog().is_none(),
+        "not over the main window"
+    );
+    assert!(quick.alerting(), "over the quick add window");
+    assert!(quick.window.is_visible(), "which stays for it");
+    assert_eq!(quick.entry.text(), "", "its task added");
+    assert_eq!(ui.waits.borrow().len(), 0);
+    quick.window.close();
+    settle();
+    assert_eq!(visible_toplevels(), 1);
+
+    // A receipt whose event never came is found in the status as it
+    // changes, and settled once the exchange that changed it is done.
+    let last = service
+        .engine()
+        .sync_status()
+        .and_then(|s| s.last_focus_settlement.clone())
+        .unwrap();
+    entry.set_text("missed");
+    ui.waits.borrow_mut().wait(
+        last.command,
+        Waiter::Add {
+            entry: entry.clone(),
+            text: "missed".into(),
+            focused: false,
+        },
+    );
+    lock(&entry);
+    service.announce(
+        crate::service::Changes {
+            tasks: false,
+            settings: false,
+            status: true,
+        },
+        qf_sync::WorkerUpdate::default(),
+    );
+    assert!(
+        !entry.is_sensitive(),
+        "settled after the exchange, not in it"
+    );
+    settle();
+    assert!(entry.is_sensitive());
+    assert_eq!(entry.text(), "");
+    assert_eq!(ui.waits.borrow().len(), 0);
+
+    // An add to Now locks its entry until the receipt, then clears it and
+    // gives it the keyboard back.
+    until("a fresh view again", &focus_available);
+    entry.set_text("shared add !now");
+    entry.grab_focus();
+    settle();
+    entry.emit_by_name::<()>("activate", &[]);
+    assert!(!entry.is_sensitive(), "locked while the server decides");
+    assert_eq!(entry.text(), "shared add !now");
+    until("the add's receipt", &|| {
+        current().as_deref() == Some("shared add")
+    });
+    until("the entry given back", &|| entry.is_sensitive());
+    assert_eq!(entry.text(), "");
+    assert!(entry.state_flags().contains(gtk::StateFlags::FOCUS_WITHIN));
+    assert!(window.visible_dialog().is_none());
+
+    window.destroy();
+    drop(ui);
+    drop(service);
+    drop(server);
 }

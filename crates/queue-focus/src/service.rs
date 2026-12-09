@@ -25,7 +25,8 @@ type Listener = Rc<dyn Fn()>;
 type Problem = Rc<dyn Fn(&str)>;
 /// Puts one flash on the bus.
 type Emitter = Rc<dyn Fn(&FlashEvent)>;
-type Settled = Rc<dyn Fn(&Settlement)>;
+/// Told a receipt, and what the exchange that brought it had to say.
+type Settled = Rc<dyn Fn(&Settlement, Option<&str>)>;
 
 pub struct Service {
     engine: RefCell<Engine>,
@@ -38,6 +39,8 @@ pub struct Service {
     settings_changed: RefCell<Vec<Listener>>,
     /// Told about a failure to write the settings, once per outage.
     problems: RefCell<Vec<Problem>>,
+    /// Told after each second's tick.
+    ticked: RefCell<Vec<Listener>>,
     emit: RefCell<Option<Emitter>>,
 }
 
@@ -66,6 +69,7 @@ impl Service {
             changed: RefCell::new(Vec::new()),
             settings_changed: RefCell::new(Vec::new()),
             problems: RefCell::new(Vec::new()),
+            ticked: RefCell::new(Vec::new()),
             emit: RefCell::new(None),
         });
         Ok((service, warning))
@@ -114,7 +118,7 @@ impl Service {
     /// Run one engine request, then tell the listeners what it changed. The
     /// engine is released first, so a listener can read it.
     pub fn request<R>(&self, f: impl FnOnce(&mut Engine) -> R) -> R {
-        let (result, tasks_changed, settings_changed, status_changed, update) = {
+        let (result, changes, update) = {
             let mut engine = self.engine.borrow_mut();
             let revision = engine.revision();
             let status_revision = engine.sync_status_revision();
@@ -125,31 +129,47 @@ impl Service {
                 host.wake();
             }
             let update = host.pump(&mut engine);
-            (
-                result,
-                engine.revision() != revision,
-                *engine.settings() != settings,
-                engine.sync_status_revision() != status_revision,
-                update,
-            )
+            let changes = Changes {
+                tasks: engine.revision() != revision,
+                settings: *engine.settings() != settings,
+                status: engine.sync_status_revision() != status_revision,
+            };
+            (result, changes, update)
         };
-        if tasks_changed {
+        self.announce(changes, update);
+        result
+    }
+
+    /// Tell the listeners what a request came to. A warning that came with
+    /// a receipt belongs to it, and goes to the receipt's listeners with it:
+    /// the window that sent the command tells it over itself, before it
+    /// acts on the receipt. Any other warning is told first, so a listener
+    /// about to act on what the exchange did knows there is one to show.
+    pub(crate) fn announce(&self, changes: Changes, update: qf_sync::WorkerUpdate) {
+        let qf_sync::WorkerUpdate {
+            settlement,
+            warning,
+        } = update;
+        let (receipt, warning) = match settlement {
+            Some(settlement) => (Some((settlement, warning)), None),
+            None => (None, warning),
+        };
+        self.report(warning);
+        if changes.tasks {
             notify(&self.changed);
         }
-        if settings_changed {
+        if changes.settings {
             notify(&self.settings_changed);
         }
-        if status_changed {
+        if changes.status {
             notify(&self.status_changed);
         }
-        self.report(update.warning);
-        if let Some(settlement) = update.settlement {
+        if let Some((settlement, warning)) = receipt {
             let listeners = self.settled.borrow().clone();
             for listener in listeners {
-                listener(&settlement);
+                listener(&settlement, warning.as_deref());
             }
         }
-        result
     }
 
     /// Apply any change to the queue and save it.
@@ -194,6 +214,7 @@ impl Service {
             .tick(now, local_time(now), random());
         self.report(tick.settings_problem);
         self.draw(tick.flash);
+        notify(&self.ticked);
     }
 
     // ---- listening -----------------------------------------------------
@@ -202,7 +223,7 @@ impl Service {
         self.status_changed.borrow_mut().push(Rc::new(f));
     }
 
-    pub fn on_settled(&self, f: impl Fn(&Settlement) + 'static) {
+    pub fn on_settled(&self, f: impl Fn(&Settlement, Option<&str>) + 'static) {
         self.settled.borrow_mut().push(Rc::new(f));
     }
 
@@ -216,6 +237,12 @@ impl Service {
 
     pub fn on_problem(&self, f: impl Fn(&str) + 'static) {
         self.problems.borrow_mut().push(Rc::new(f));
+    }
+
+    /// Told once a second, after the engine's tick: the one clock the
+    /// windows' clocks move by.
+    pub fn on_tick(&self, f: impl Fn() + 'static) {
+        self.ticked.borrow_mut().push(Rc::new(f));
     }
 
     /// Installed by `dbus::export`. Emission is a request to draw, not an
@@ -248,6 +275,13 @@ impl Service {
             f(&message);
         }
     }
+}
+
+/// What one request changed.
+pub(crate) struct Changes {
+    pub(crate) tasks: bool,
+    pub(crate) settings: bool,
+    pub(crate) status: bool,
 }
 
 fn notify(listeners: &RefCell<Vec<Listener>>) {
@@ -408,6 +442,57 @@ mod tests {
         assert_eq!(settings.get(), 2);
         assert_eq!(changes.get(), 0);
 
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// What an exchange with the sync server said is told before what it
+    /// did, and a warning that came with a receipt goes with the receipt, to
+    /// whoever sent its command, rather than to everyone.
+    #[test]
+    fn an_exchange_s_warning_is_told_first_or_with_its_receipt() {
+        use qf_core::sync::{Id, ReceiptOutcome, Settlement};
+        let dir = temp_dir("announce");
+        let service = service(&dir);
+        let heard = Rc::new(RefCell::new(Vec::new()));
+        let log = |name: &'static str| {
+            let heard = heard.clone();
+            move || heard.borrow_mut().push(name.to_string())
+        };
+        service.on_change(log("tasks"));
+        service.on_status_change(log("status"));
+        let receipts = heard.clone();
+        service.on_settled(move |_, warning| {
+            receipts
+                .borrow_mut()
+                .push(format!("settled {}", warning.unwrap_or("-")));
+        });
+        let warned = log("warning");
+        service.on_problem(move |_| warned());
+        let changes = || Changes {
+            tasks: true,
+            settings: false,
+            status: true,
+        };
+        service.announce(
+            changes(),
+            qf_sync::WorkerUpdate {
+                settlement: None,
+                warning: Some("not durably".into()),
+            },
+        );
+        assert_eq!(*heard.borrow(), ["warning", "tasks", "status"]);
+        heard.borrow_mut().clear();
+        service.announce(
+            changes(),
+            qf_sync::WorkerUpdate {
+                settlement: Some(Settlement {
+                    command: Id::new_v4(),
+                    outcome: ReceiptOutcome::Applied { revision: 1 },
+                }),
+                warning: Some("not durably".into()),
+            },
+        );
+        assert_eq!(*heard.borrow(), ["tasks", "status", "settled not durably"]);
         fs::remove_dir_all(dir).unwrap();
     }
 

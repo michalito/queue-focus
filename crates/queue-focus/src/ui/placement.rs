@@ -76,7 +76,7 @@ pub(super) enum Destination {
 impl Destination {
     /// Ask the engine for the move. `true` once the task is in its place;
     /// a stale row is refused rather than turned into another place.
-    pub fn apply_engine(
+    pub fn apply(
         self,
         engine: &mut qf_core::Engine,
         id: u64,
@@ -87,27 +87,62 @@ impl Destination {
             Self::List { bucket, before } => engine.move_before(id, bucket, before),
         }
     }
-
-    #[cfg(test)]
-    pub fn apply(self, store: &mut Store, id: u64) -> bool {
-        match self {
-            Self::Current => store.promote(id),
-            Self::Append(bucket) => store.move_to(id, bucket, None),
-            // A stale row is refused rather than turned into another place.
-            Self::List { bucket, before } => store.move_before(id, bucket, before),
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use qf_core::{Engine, EngineError, Submitted};
+    use std::path::PathBuf;
 
-    fn in_bucket(store: &Store, bucket: Bucket) -> Vec<u64> {
-        store.in_bucket(bucket).map(|t| t.id).collect()
+    /// An engine on a task file of its own, holding `tasks` in order.
+    struct Queue {
+        dir: PathBuf,
+        engine: Engine,
     }
-    fn drop_before(store: &mut Store, id: u64, bucket: Bucket, before: Option<u64>) -> bool {
-        Destination::List { bucket, before }.apply(store, id)
+
+    impl Queue {
+        fn new(name: &str) -> Queue {
+            let dir = std::env::temp_dir().join(format!(
+                "qf-placement-{name}-{}-{}",
+                std::process::id(),
+                qf_core::sync::Id::new_v4()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let (engine, _) = Engine::open(&dir, || 0).unwrap();
+            Queue { dir, engine }
+        }
+
+        fn add(&mut self, title: &str, bucket: Bucket) -> u64 {
+            self.engine
+                .update(|s| s.add(title, bucket, None))
+                .unwrap()
+                .value
+        }
+
+        fn ids(&self, bucket: Bucket) -> Vec<u64> {
+            self.engine
+                .store()
+                .in_bucket(bucket)
+                .map(|t| t.id)
+                .collect()
+        }
+
+        /// Drop `id` on `destination` the way the windows do. `Ok(moved)`
+        /// for a drop that was taken or turned down; an error for one naming
+        /// a task that is not there.
+        fn drop_on(&mut self, destination: Destination, id: u64) -> Result<bool, EngineError> {
+            match destination.apply(&mut self.engine, id)? {
+                Submitted::Applied(outcome) => Ok(outcome.value),
+                Submitted::Pending(_) => panic!("a standalone queue sends nothing"),
+            }
+        }
+    }
+
+    impl Drop for Queue {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
     }
 
     #[test]
@@ -146,42 +181,57 @@ mod tests {
                 before: None,
             },
         ] {
-            let mut store = Store::new();
-            let current = store.add("current", Bucket::Now, None);
-            let next = store.add("next", Bucket::Next, None);
-            let side = store.add("side", Bucket::Side, None);
-            assert!(destination.apply(&mut store, side));
-            assert_eq!(in_bucket(&store, Bucket::Now), [side]);
-            assert_eq!(in_bucket(&store, Bucket::Next), [current, next]);
+            let mut queue = Queue::new("into-now");
+            let current = queue.add("current", Bucket::Now);
+            let next = queue.add("next", Bucket::Next);
+            let side = queue.add("side", Bucket::Side);
+            assert!(queue.drop_on(destination, side).unwrap());
+            assert_eq!(queue.ids(Bucket::Now), [side]);
+            assert_eq!(queue.ids(Bucket::Next), [current, next]);
             assert_eq!(
-                Placement::new(&store).visible(Page::Queue, false),
+                Placement::new(queue.engine.store()).visible(Page::Queue, false),
                 [side, current, next]
             );
             // The current task dropped on its own panel stays where it is.
-            assert!(destination.apply(&mut store, side));
-            assert_eq!(in_bucket(&store, Bucket::Now), [side]);
+            assert!(queue.drop_on(destination, side).unwrap());
+            assert_eq!(queue.ids(Bucket::Now), [side]);
         }
         // The current task can be dragged out, which empties the hero.
-        let mut store = Store::new();
-        let current = store.add("current", Bucket::Now, None);
-        let next = store.add("next", Bucket::Next, None);
-        assert!(drop_before(&mut store, current, Bucket::Next, Some(next)));
-        assert!(store.current().is_none());
-        assert_eq!(in_bucket(&store, Bucket::Next), [current, next]);
+        let mut queue = Queue::new("out-of-now");
+        let current = queue.add("current", Bucket::Now);
+        let next = queue.add("next", Bucket::Next);
+        let out = Destination::List {
+            bucket: Bucket::Next,
+            before: Some(next),
+        };
+        assert!(queue.drop_on(out, current).unwrap());
+        assert!(queue.engine.store().current().is_none());
+        assert_eq!(queue.ids(Bucket::Next), [current, next]);
     }
 
+    /// A row that has gone or moved since it was drawn turns the drop down,
+    /// and the task stays put; a task that has gone is refused outright.
     #[test]
     fn missing_or_stale_anchors_are_rejected_without_moving_the_source() {
-        let mut store = Store::new();
-        let current = store.add("current", Bucket::Now, None);
-        let source = store.add("source", Bucket::Later, None);
+        let mut queue = Queue::new("stale");
+        let current = queue.add("current", Bucket::Now);
+        let source = queue.add("source", Bucket::Later);
         // The current task is the hero's, not a row of Next; 999 is nobody's.
         for anchor in [current, 999] {
-            assert!(!drop_before(&mut store, source, Bucket::Next, Some(anchor)));
-            assert_eq!(store.get(source).unwrap().bucket, Bucket::Later);
+            let stale = Destination::List {
+                bucket: Bucket::Next,
+                before: Some(anchor),
+            };
+            assert!(!queue.drop_on(stale, source).unwrap());
+            assert_eq!(queue.ids(Bucket::Later), [source]);
         }
-        assert!(!Destination::Append(Bucket::Later).apply(&mut store, 999));
-        assert!(!Destination::Current.apply(&mut store, 999));
+        for destination in [Destination::Append(Bucket::Later), Destination::Current] {
+            assert!(matches!(
+                queue.drop_on(destination, 999),
+                Err(EngineError::InvalidArgument(_))
+            ));
+        }
+        assert_eq!(queue.ids(Bucket::Now), [current]);
     }
 
     #[test]

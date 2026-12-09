@@ -110,7 +110,7 @@ impl QfApplication {
         }
         if let Some(warning) = warning {
             eprintln!("queue-focus: {warning}");
-            ui.queue_settings_problem("Could not load your settings", &warning);
+            ui.tell("Could not load your settings", &warning);
         }
         let pending = std::mem::take(&mut *self.imp().pending.borrow_mut());
         for call in pending {
