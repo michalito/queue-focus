@@ -406,7 +406,7 @@ impl Ui {
         let store = self.service.store().clone();
         self.drop_stale_rename(&store);
         // A rebuild can come in the middle of a drag, from another client.
-        super::dnd::unmark();
+        super::dnd::laid_out_again();
 
         let placement = Placement::new(&store);
         let mut rendered = Rendered::default();
@@ -539,6 +539,9 @@ impl Ui {
             return;
         };
         let later = &main.tasks.later;
+        if later.revealer.reveals_child() != open {
+            super::dnd::laid_out_again();
+        }
         later.revealer.set_reveal_child(open);
         later.caret.set_icon_name(Some(if open {
             "pan-down-symbolic"

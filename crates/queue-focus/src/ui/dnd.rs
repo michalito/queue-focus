@@ -49,10 +49,16 @@ impl Ui {
             Highlight::Before,
             takes,
             move |id, target, y| {
-                let before = target
-                    .downcast_ref::<gtk::ListBox>()
-                    .and_then(|l| anchor_at(l, y))
-                    .and_then(|r| row_id(&r));
+                let Some(list) = target.downcast_ref::<gtk::ListBox>() else {
+                    return false;
+                };
+                // Rows a rebuild has just put here have no place yet, so no
+                // row is under the pointer, and that is not the end of the
+                // list. Refused: GTK hands the drag back, to be dropped again.
+                if !laid_out(list) {
+                    return false;
+                }
+                let before = anchor_at(list, y).and_then(|r| row_id(&r));
                 this.request(|s| Destination::List { bucket, before }.apply(s, id))
                     .accepted()
             },
@@ -190,9 +196,10 @@ pub(super) fn unmark() {
 }
 
 impl Highlight {
-    /// Whether where this mark goes depends on where the rows are laid out.
-    fn follows_rows(&self) -> bool {
-        matches!(self, Highlight::Before)
+    /// Whether where this mark goes depends on how the rows are laid out: a
+    /// line before a row, or after the last.
+    fn follows_layout(&self) -> bool {
+        matches!(self, Highlight::Before | Highlight::End(_))
     }
 
     /// The list this highlight draws in, if it draws in one. `Before` never
@@ -202,9 +209,12 @@ impl Highlight {
         match self {
             Highlight::Ring | Highlight::Hero(_) => None,
             Highlight::Before => target.downcast_ref::<gtk::ListBox>().cloned(),
-            // An empty list is zero pixels tall, so a line drawn on it would
-            // not show at all.
-            Highlight::End(list) => list.upgrade().filter(|l| l.first_child().is_some()),
+            // A line drawn on an empty list, zero pixels tall, or on one the
+            // collapsed Later shelf hides, would not show: the target rings
+            // instead.
+            Highlight::End(list) => list
+                .upgrade()
+                .filter(|l| l.first_child().is_some() && l.is_drawable()),
         }
     }
 
@@ -221,6 +231,10 @@ impl Highlight {
             return;
         };
         if matches!(self, Highlight::Before) {
+            // Rows not yet laid out have no place to draw a line by.
+            if !laid_out(&list) {
+                return;
+            }
             if let Some(row) = anchor_at(&list, y) {
                 // Over the row it came from there is nothing to promise: the
                 // drop is a no-op, so it gets the fade and no line.
@@ -233,6 +247,12 @@ impl Highlight {
         // Anywhere else on a bucket: the task lands at the end.
         mark(&list, "drop-end");
     }
+}
+
+/// Whether every row in `list` has its place: one a rebuild has just put
+/// there has none until GTK lays the list out.
+fn laid_out(list: &gtk::ListBox) -> bool {
+    list.first_child().is_none_or(|row| row.height() > 0)
 }
 
 /// The row a drop at `y` would land in front of: the one under the pointer
@@ -251,21 +271,25 @@ fn anchor_at(list: &gtk::ListBox, y: f64) -> Option<gtk::ListBoxRow> {
 
 /// How a target answers a drag over it at a height: by marking where the task
 /// would land and offering a move, or by marking nothing and offering none.
-/// `Moved` when the pointer moved or came in; `Asked` when it is asked again
-/// with the pointer held still.
-type Answer = Rc<dyn Fn(&gtk::DropTarget, f64, Asking) -> gdk::DragAction>;
+type Answer = Rc<dyn Fn(&gtk::DropTarget, f64, Layout) -> gdk::DragAction>;
 
+/// Whether the layout under the pointer is the one it last saw.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Asking {
-    Moved,
-    Asked,
+enum Layout {
+    /// The pointer moved, or nothing has been laid out again since it did.
+    AsSeen,
+    /// The rows have been rebuilt, or the Later shelf opened or closed, since:
+    /// what is under the pointer now is not known until it moves.
+    Changed,
 }
 
-/// The target a drag is over, where, and how it answers.
+/// The target a drag is over, where, how it answers, and the layout it was
+/// over then.
 struct Hover {
     target: glib::WeakRef<gtk::DropTarget>,
     y: f64,
     answer: Answer,
+    layout: u64,
 }
 
 thread_local! {
@@ -273,6 +297,19 @@ thread_local! {
     /// is held still — sync going stale, or coming back — and GTK asks again
     /// only when the pointer moves, so a change of status asks for it.
     static HOVER: RefCell<Option<Hover>> = const { RefCell::new(None) };
+    /// How many times the windows have been laid out afresh.
+    static LAYOUT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The rows have been rebuilt, or the Later shelf opened or closed: what a
+/// pointer held still is over may have moved.
+pub(super) fn laid_out_again() {
+    LAYOUT.with(|l| l.set(l.get().wrapping_add(1)));
+    unmark();
+}
+
+fn layout() -> u64 {
+    LAYOUT.with(std::cell::Cell::get)
 }
 
 fn set_hover(hover: Option<Hover>) {
@@ -297,24 +334,30 @@ fn leave_hover(target: &gtk::DropTarget) -> bool {
 }
 
 /// Ask the target a drag is over to answer again with the pointer held still,
-/// and tell the drag, so the pointer's look follows either way. A mark that
-/// does not hang on where the rows are comes back with a yes; a line between
-/// rows waits for the pointer to move, since a rebuild that came with the
-/// change has put rows there that GTK has yet to lay out.
+/// and tell the drag, so the pointer's look follows either way. With nothing
+/// laid out again since the pointer moved, that is as if it had moved where
+/// it is, and every mark comes back. Otherwise only the marks that do not
+/// hang on the layout do: a line waits for the pointer to move over what is
+/// there now.
 pub(super) fn recheck_hover() {
     let hover = HOVER.with(|h| {
         h.borrow()
             .as_ref()
-            .map(|h| (h.target.upgrade(), h.y, h.answer.clone()))
+            .map(|h| (h.target.upgrade(), h.y, h.answer.clone(), h.layout))
     });
-    let Some((target, y, answer)) = hover else {
+    let Some((target, y, answer, seen)) = hover else {
         return;
     };
     let Some(target) = target else {
         set_hover(None);
         return;
     };
-    let action = answer(&target, y, Asking::Asked);
+    let layout = if seen == layout() {
+        Layout::AsSeen
+    } else {
+        Layout::Changed
+    };
+    let action = answer(&target, y, layout);
     if let Some(drop) = target.current_drop() {
         drop.status(action, action);
     }
@@ -335,14 +378,14 @@ fn drop_target(
     let takes = Rc::new(takes);
     let answer: Answer = {
         let takes = takes.clone();
-        Rc::new(move |t: &gtk::DropTarget, y: f64, asking: Asking| {
+        Rc::new(move |t: &gtk::DropTarget, y: f64, layout: Layout| {
             let dragged = t.value().and_then(|v| v.get::<u64>().ok());
             if !takes(dragged) {
                 // Nothing to promise: no mark, and a pointer that says so.
                 unmark();
                 return gdk::DragAction::empty();
             }
-            if asking == Asking::Moved || !highlight.follows_rows() {
+            if layout == Layout::AsSeen || !highlight.follows_layout() {
                 if let Some(w) = t.widget() {
                     highlight.show(&w, y, dragged);
                 }
@@ -357,8 +400,9 @@ fn drop_target(
             target: t.downgrade(),
             y,
             answer: answer.clone(),
+            layout: layout(),
         }));
-        answer(t, y, Asking::Moved)
+        answer(t, y, Layout::AsSeen)
     };
     let over = Rc::new(over);
     let entering = over.clone();

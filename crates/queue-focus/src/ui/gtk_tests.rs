@@ -414,9 +414,24 @@ fn placement_drops_and_focus() {
         .done()
         .unwrap();
     assert_eq!(ui.focused_row().as_ref().and_then(row_id), Some(next));
+    // While the shelf is shut its rows cannot be seen, so a line after them
+    // would not show: dragged over, its header rings instead.
+    let later_header = section_count(&ui, Page::Queue, Bucket::Later)
+        .parent()
+        .and_then(|head| head.parent())
+        .unwrap();
+    let later_list = list_of(Page::Queue, Bucket::Later);
+    emit_motion(&later_header, 0.0);
+    assert!(later_header.has_css_class("drop-into"));
+    assert!(!later_list.has_css_class("drop-end"));
+    emit_leave(&later_header);
     ui.set_later_open(true);
     settle();
     assert_eq!(rendered_ids(), [current, side, next, later, queued]);
+    emit_motion(&later_header, 0.0);
+    assert!(later_list.has_css_class("drop-end"), "open, the line shows");
+    assert!(!later_header.has_css_class("drop-into"));
+    emit_leave(&later_header);
 
     // Dropping on the queue's banner takes over as the current task, and the
     // task it replaces steps back to the front of Next.
@@ -879,10 +894,48 @@ fn drag_feedback() {
                 .any(|w| w.has_css_class("drop-before"))
     };
     assert!(!marked(&next), "no line drawn on rows not yet laid out");
+    // Nor is a drop let go of then taken as one at the end of the list: no
+    // row is under the pointer only because none has its place yet.
+    let before: Vec<u64> = service
+        .store()
+        .in_bucket(Bucket::Next)
+        .map(|t| t.id)
+        .collect();
+    assert!(!drop_target_of(&next).emit_by_name::<bool>(
+        "drop",
+        &[&glib::BoxedValue(moving.to_value()), &0.0f64, &head_top]
+    ));
+    let after: Vec<u64> = service
+        .store()
+        .in_bucket(Bucket::Next)
+        .map(|t| t.id)
+        .collect();
+    assert_eq!(after, before, "refused, not appended");
     settle();
     emit_motion(&next, head_top);
     let head = next.row_at_index(0).unwrap();
     assert!(head.has_css_class("drop-before"), "the next move draws it");
+    // Asked again with nothing laid out since the pointer moved — sync coming
+    // back, say — the line comes back where the pointer still is.
+    unmark();
+    ui.update_sync_status();
+    assert!(
+        head.has_css_class("drop-before"),
+        "the same layout, the same line"
+    );
+    emit_leave(&next);
+    // After a rebuild, even once laid out, what a pointer held still is over
+    // may have moved — rows grown into the space under the last one — so the
+    // line after them waits for the pointer as well.
+    emit_motion(&space, 0.0);
+    assert!(next.has_css_class("drop-end"));
+    service
+        .update(|s| s.add("grows", Bucket::Next, None))
+        .unwrap();
+    settle();
+    ui.update_sync_status();
+    assert!(!next.has_css_class("drop-end"), "it waits for the pointer");
+    emit_leave(&space);
     let head_id = row_id(&head).unwrap();
     emit_drop(&next, moving, head_top);
     let order: Vec<u64> = service
