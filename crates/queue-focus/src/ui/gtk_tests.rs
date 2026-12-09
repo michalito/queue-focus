@@ -240,17 +240,18 @@ fn offers_tooltip(title: &gtk::Label) -> bool {
     title.emit_by_name::<bool>("query-tooltip", &[&0i32, &0i32, &false, &tooltip])
 }
 
+/// A picture of what `widget` draws, at its own size: its border box, from
+/// the box's top left. A widget's `width()` and `height()` are its content's,
+/// which a border or padding makes smaller, and a picture taken at those
+/// would be squeezed to fit.
 fn widget_picture(widget: &impl IsA<gtk::Widget>) -> gdk::Texture {
     let widget = widget.as_ref();
+    let paintable = gtk::WidgetPaintable::new(Some(widget));
+    let (width, height) = (paintable.intrinsic_width(), paintable.intrinsic_height());
     let snapshot = gtk::Snapshot::new();
-    gtk::WidgetPaintable::new(Some(widget)).snapshot(
-        &snapshot,
-        widget.width() as f64,
-        widget.height() as f64,
-    );
+    paintable.snapshot(&snapshot, width as f64, height as f64);
     // Keep widget coordinates fixed: shadow/gradient drawing bounds can change.
-    let viewport =
-        gtk::graphene::Rect::new(0.0, 0.0, widget.width() as f32, widget.height() as f32);
+    let viewport = gtk::graphene::Rect::new(0.0, 0.0, width as f32, height as f32);
     widget
         .native()
         .unwrap()
@@ -329,8 +330,11 @@ fn board_lines_are_inset(window: &adw::ApplicationWindow, list: &gtk::ListBox) {
 
 /// Each insertion line in `list` is painted in the very band the drag reckons
 /// it in when it asks whether the line is in sight: under the hairline above
-/// a Board row, and at the foot of the list.
+/// a Board row, in the gap above a Side card, and at the foot of the list,
+/// clear of the last row.
 fn lines_are_painted_where_reckoned(list: &gtk::ListBox) {
+    // Pictures start at the list's border box, the band where its content does.
+    let origin = list.compute_bounds(list).unwrap().y();
     let marks: Vec<(gtk::Widget, &str)> = (0..2)
         .map(|i| (list.row_at_index(i).unwrap().upcast(), "drop-before"))
         .chain([(list.clone().upcast(), "drop-end")])
@@ -348,7 +352,7 @@ fn lines_are_painted_where_reckoned(list: &gtk::ListBox) {
             .filter(|&y| before[at(y)] != after[at(y)])
             .collect();
         let (top, bottom) = reckoned_band(&widget, class, list.upcast_ref()).unwrap();
-        let reckoned: Vec<usize> = (top as usize..bottom as usize).collect();
+        let reckoned: Vec<usize> = ((top - origin) as usize..(bottom - origin) as usize).collect();
         assert_eq!(painted, reckoned, "{class} on {}", widget.type_());
     }
 }
@@ -918,6 +922,22 @@ fn drag_feedback() {
     board_lines_are_inset(&window, &next);
     lines_are_painted_where_reckoned(&next);
     lines_are_painted_where_reckoned(&list(Bucket::Later));
+    let sides = service
+        .update(|s| {
+            [
+                s.add("aside", Bucket::Side, None),
+                s.add("beside", Bucket::Side, None),
+            ]
+        })
+        .unwrap()
+        .into_parts()
+        .0;
+    settle();
+    lines_are_painted_where_reckoned(&list(Bucket::Side));
+    service
+        .update(|s| sides.iter().for_each(|id| _ = s.remove(*id)))
+        .unwrap();
+    settle();
     save_picture(&window, "board");
     let (first, second) = (next.row_at_index(0).unwrap(), next.row_at_index(1).unwrap());
     let band = |row: &gtk::ListBoxRow| {

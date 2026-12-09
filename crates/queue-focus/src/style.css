@@ -350,10 +350,11 @@ popover.task-menu > contents {
 }
 
 /* Side: free-standing cards, tinted a touch by the current task's tag. The 1px
-   keeps their rings off the scroller's edge, and the extra at the top leaves
-   room for an insertion line above the first card. */
+   keeps their rings off the scroller's edge, and the extra at the top and
+   bottom leaves room for an insertion line above the first card and below
+   the last one's ring. */
 .side-cards {
-  padding: 5px 1px 1px 1px;
+  padding: 5px 1px 3px 1px;
 }
 .side-cards > row {
   border-radius: 12px;
