@@ -202,15 +202,6 @@ impl Ui {
                 ui.sync_settings();
             }
         });
-        let weak = Rc::downgrade(&ui);
-        service.on_problem(move |message| {
-            if let Some(ui) = weak.upgrade() {
-                // The service usually runs with no window at all, and the
-                // store only complains once per outage. Keep the message until
-                // there is somewhere to show it.
-                ui.tell("Queue Focus needs attention", message);
-            }
-        });
         // The clocks move with the service's second, while anyone can see them.
         let weak = Rc::downgrade(&ui);
         service.on_tick(move || {
@@ -259,7 +250,8 @@ impl Ui {
     /// Show an alert in the window the user is looking at, or keep it until
     /// a window is shown: the service usually runs with none, and what it
     /// has to say is said once. The caller has already written it to stderr.
-    pub fn tell(&self, heading: &str, message: &str) {
+    /// Whether it was shown now.
+    pub fn tell(&self, heading: &str, message: &str) -> bool {
         {
             let mut untold = self.untold.borrow_mut();
             match untold.iter_mut().find(|(h, _)| h == heading) {
@@ -267,7 +259,7 @@ impl Ui {
                 None => untold.push((heading.into(), message.into())),
             }
         }
-        self.show_untold();
+        self.show_untold()
     }
 
     // ---- the windows ---------------------------------------------------
@@ -308,15 +300,17 @@ impl Ui {
         active.or(quick).or(main)
     }
 
-    /// Show the alerts that came while nobody was looking.
-    fn show_untold(&self) {
+    /// Show the alerts that came while nobody was looking, if a window
+    /// shows. Whether one did.
+    fn show_untold(&self) -> bool {
         let Some(window) = self.visible_window() else {
-            return;
+            return false;
         };
         let untold = std::mem::take(&mut *self.untold.borrow_mut());
         for (heading, message) in untold {
             self.present_alert(&window, &heading, &message);
         }
+        true
     }
 
     /// An alert over `window`. One over the quick add window is a window of
@@ -449,7 +443,9 @@ impl Ui {
         eprintln!("queue-focus: {heading}: {body}");
         match window.filter(|w| w.is_visible()) {
             Some(window) => self.present_alert(window, heading, body),
-            None => self.tell(heading, body),
+            None => {
+                self.tell(heading, body);
+            }
         }
     }
 

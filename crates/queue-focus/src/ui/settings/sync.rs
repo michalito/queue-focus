@@ -162,14 +162,16 @@ impl Ui {
                     };
                     let destination = parent.join(format!("Queue Focus Recovery {}", Id::new_v4()));
                     match this.service.export_sync(&destination) {
-                        Ok(()) => this.tell(
-                            "Recovery copy exported",
-                            &format!(
-                                "Saved to {}. The active installation is unchanged. Pending \
-                                 and rejected changes are recorded separately.",
-                                destination.display()
-                            ),
-                        ),
+                        Ok(()) => {
+                            this.tell(
+                                "Recovery copy exported",
+                                &format!(
+                                    "Saved to {}. The active installation is unchanged. \
+                                     Pending and rejected changes are recorded separately.",
+                                    destination.display()
+                                ),
+                            );
+                        }
                         Err(error) => {
                             this.alert("Could not export recovery copy", &error.to_string())
                         }

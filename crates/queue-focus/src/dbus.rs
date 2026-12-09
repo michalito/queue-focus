@@ -143,6 +143,13 @@ pub fn announce_stopping(conn: &gio::DBusConnection) {
     }
 }
 
+/// Tell clients something the service has to say about saving: a change
+/// that committed short of durable storage, or a problem no window was
+/// showing to say.
+pub fn warn(conn: &gio::DBusConnection, message: &str) {
+    emit(conn, "DurabilityWarning", Some(&(message,).to_variant()));
+}
+
 fn emit(conn: &gio::DBusConnection, signal: &str, args: Option<&glib::Variant>) {
     if conn.is_closed() {
         return;
@@ -294,11 +301,7 @@ fn reply<R>(
             let (value, warning) = outcome.into_parts();
             inv.return_value(to_reply(value).as_ref());
             if let Some(warning) = warning {
-                emit(
-                    conn,
-                    "DurabilityWarning",
-                    Some(&(warning.to_string(),).to_variant()),
-                );
+                warn(conn, &warning.to_string());
             }
         }
         Err(e) => reply_error(inv, e),

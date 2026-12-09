@@ -194,18 +194,27 @@ with tempfile.TemporaryDirectory(prefix="qf-sync-native-") as temporary:
 
         # A save that commits short of durable storage is told once, by
         # whoever was handed it, however often the service retries meanwhile:
-        # every request and every second.
+        # every request and every second. With no window shown, it goes on the
+        # bus too, for the top bar.
+        signals = root / "signals-a.log"
+        launch(["stdbuf", "-oL", "gdbus", "monitor", "--session", "--dest", NAME], env=a["env"],
+               stdout=signals.open("w"), stderr=subprocess.DEVNULL)
+
         def told(device):
             """How many times the service has told of a failed directory sync."""
             return device["log_path"].read_text().count("Input/output error")
 
-        def outage(device, cause, label):
-            before = told(device)
+        def on_bus():
+            return signals.read_text().count(".DurabilityWarning")
+
+        def outage(device, cause, label, bus=1):
+            before, bus_before = told(device), on_bus()
             device["marker"].touch()
             cause()
             wait_for(lambda: state(device)["sync"]["state"] == "durability", f"{label} short of storage")
             time.sleep(3)
             assert told(device) == before + 1, (label, told(device) - before)
+            assert on_bus() == bus_before + bus, (label, "on the bus", on_bus() - bus_before)
             device["marker"].unlink()
             wait_for(lambda: state(device)["sync"]["state"] == "online", f"{label} made crash-safe")
             assert told(device) == before + 1, (label, "told again once cured")
@@ -227,6 +236,12 @@ with tempfile.TemporaryDirectory(prefix="qf-sync-native-") as temporary:
         outage(a, lambda: call(a, "Promote", str(short), pending=True), "a change to Now")
         wait_for(lambda: state(a)["current"] and state(a)["current"]["title"] == "Short of storage",
                  "the change to Now applied once crash-safe")
+        # With a window shown, it is told there, and not on the bus as well.
+        run([BIN / "queue-focus", "show"], a["env"])
+        outage(a, lambda: call(a, "TogglePause", pending=True), "a pause with a window shown", bus=0)
+        wait_for(lambda: state(a)["current"]["paused_at"] is not None and state(a)["sync"]["pending"] == 0,
+                 "the pause applied once crash-safe")
+        run([BIN / "queue-focus", "hide"], a["env"])
         # Short of storage when the service starts: nobody was handed it, and
         # the service tells it.
         def restart():

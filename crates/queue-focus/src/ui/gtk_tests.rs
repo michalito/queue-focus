@@ -57,6 +57,13 @@ fn emit_leave(widget: &impl IsA<gtk::Widget>) {
     drop_target_of(widget).emit_by_name::<()>("leave", &[]);
 }
 
+/// The windows' `Ui`, told what the service has to say as the app has it.
+fn ui_for(app: adw::Application, service: &crate::service::SharedService) -> Rc<Ui> {
+    let ui = Ui::new(app, service.clone());
+    crate::app::listen_for_problems(service, &ui, None);
+    ui
+}
+
 /// GTK may only be initialised from one thread, so the whole of this module is
 /// one test: everything it drives needs a real window.
 #[test]
@@ -361,7 +368,7 @@ fn placement_drops_and_focus() {
         .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
         .build();
     app.register(None::<&gtk::gio::Cancellable>).unwrap();
-    let ui = Ui::new(app, service.clone());
+    let ui = ui_for(app, &service);
     ui.show(Page::Queue);
     settle();
     // Inspect GTK's actual row order, independently of Placement::visible.
@@ -514,7 +521,7 @@ fn hero_dressing() {
         .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
         .build();
     app.register(None::<&gtk::gio::Cancellable>).unwrap();
-    let ui = Ui::new(app, service.clone());
+    let ui = ui_for(app, &service);
     ui.show(Page::Board);
     settle();
     let (band, card) = (hero_of(&ui, Page::Queue), hero_of(&ui, Page::Board));
@@ -642,7 +649,7 @@ fn drag_feedback() {
         .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
         .build();
     app.register(None::<&gtk::gio::Cancellable>).unwrap();
-    let ui = Ui::new(app, service.clone());
+    let ui = ui_for(app, &service);
     ui.show(Page::Board);
     settle();
 
@@ -1140,7 +1147,7 @@ fn entries_add_to_now_while_it_is_empty() {
         .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
         .build();
     app.register(None::<&gtk::gio::Cancellable>).unwrap();
-    let ui = Ui::new(app, service.clone());
+    let ui = ui_for(app, &service);
     ui.show(Page::Queue);
     settle();
     let titles = |bucket: Bucket| -> Vec<String> {
@@ -1201,7 +1208,7 @@ fn receipts_settle_what_the_window_sent() {
         .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
         .build();
     app.register(None::<&gtk::gio::Cancellable>).unwrap();
-    let ui = Ui::new(app, service.clone());
+    let ui = ui_for(app, &service);
     ui.show(Page::Queue);
     settle();
     let window = main_of(&ui).window.clone();
@@ -1492,7 +1499,7 @@ fn menus_are_built_when_they_open() {
         .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
         .build();
     app.register(None::<&gtk::gio::Cancellable>).unwrap();
-    let ui = Ui::new(app, service.clone());
+    let ui = ui_for(app, &service);
     ui.show(Page::Queue);
     settle();
     let row = ui.row_for(queued).unwrap();
@@ -1721,7 +1728,7 @@ fn a_shared_queue_takes_drops_and_adds_the_server_decides() {
         .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
         .build();
     app.register(None::<&gtk::gio::Cancellable>).unwrap();
-    let ui = Ui::new(app, service.clone());
+    let ui = ui_for(app, &service);
     ui.show(Page::Queue);
     settle();
     let window = main_of(&ui).window.clone();
