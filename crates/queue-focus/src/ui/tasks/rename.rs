@@ -1,15 +1,15 @@
 //! Renaming a task in place: an entry stands in for its title until Enter
 //! commits or Escape abandons. The edit lives here rather than in the widget,
 //! so a rebuild triggered by another client does not lose what was typed.
-use super::tasks::Rendered;
-use super::{Page, Ui};
+use super::Rendered;
+use crate::ui::{Page, Ui};
 use adw::prelude::*;
 use gtk::{gdk, glib};
 use qf_core::{Bucket, Store, MAX_TITLE_CHARS};
 use std::rc::Rc;
 
 /// The task being renamed, and the text typed so far.
-pub(super) struct Rename {
+pub(in crate::ui) struct Rename {
     id: u64,
     text: String,
     /// Set until the editor first has the keyboard, so the old title is
@@ -18,7 +18,7 @@ pub(super) struct Rename {
 }
 
 impl Ui {
-    pub(super) fn begin_rename(self: &Rc<Self>, id: u64) {
+    pub(in crate::ui) fn begin_rename(self: &Rc<Self>, id: u64) {
         let Some((title, bucket)) = self
             .service
             .store()
@@ -141,7 +141,7 @@ impl Ui {
 
     /// Abandon the rename, and put the title back once GTK is done with the
     /// editor. A rebuild tearing the editor down is not the user leaving it.
-    pub(super) fn cancel_rename(self: &Rc<Self>) {
+    pub(in crate::ui) fn cancel_rename(self: &Rc<Self>) {
         if self.rebuilding.get() || self.rename.borrow_mut().take().is_none() {
             return;
         }

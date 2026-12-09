@@ -6,14 +6,22 @@
 //! card holding Side and Next, and a Later shelf pinned to the bottom. The
 //! board is four quadrants. Now holds the one current task, which lives in
 //! each page's hero, so it is never a list.
+//!
+//! What a rebuild draws is built by `hero`, `rows` and `rename`, which alone
+//! with this module see what it drew.
+mod hero;
+mod rename;
+mod rows;
+
 use super::dnd::Highlight;
 use super::placement::{Focus, Placement};
-use super::rows::RowStyle;
 use super::widgets::{clickable, placeholder_label, row_id, section_header};
 use super::{Page, Ui};
 use adw::prelude::*;
 use gtk::glib;
 use qf_core::{long_elapsed, Bucket, Tag};
+pub(super) use rename::Rename;
+pub(super) use rows::RowStyle;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -64,12 +72,12 @@ pub(super) struct Rendered {
     /// The tasks as they were placed.
     placement: Placement,
     /// Every label showing the current task's elapsed time.
-    pub(super) timers: Vec<gtk::Label>,
+    timers: Vec<gtk::Label>,
     /// The controls that change Now or its timer, which a shared queue only
     /// offers while it can send such a change.
-    pub(super) focus_controls: Vec<gtk::Widget>,
+    focus_controls: Vec<gtk::Widget>,
     /// The entry standing in for the title being renamed.
-    pub(super) rename_entry: Option<gtk::Entry>,
+    rename_entry: Option<gtk::Entry>,
 }
 
 impl TaskPages {
@@ -455,9 +463,25 @@ impl Ui {
 
     /// Register a control that changes Now or its timer, as available as the
     /// sync status says it is.
-    pub(super) fn focus_control(&self, rendered: &mut Rendered, widget: &impl IsA<gtk::Widget>) {
+    fn focus_control(&self, rendered: &mut Rendered, widget: &impl IsA<gtk::Widget>) {
         widget.set_sensitive(self.focus_available());
         rendered.focus_controls.push(widget.clone().upcast());
+    }
+
+    /// Offer the controls that change Now or its timer, or hold them back.
+    /// They are collected first, so nothing is borrowed while GTK runs
+    /// their handlers.
+    pub(super) fn set_focus_controls_enabled(&self, enabled: bool) {
+        let controls = self.rendered.borrow().focus_controls.clone();
+        for control in controls {
+            control.set_sensitive(enabled);
+        }
+    }
+
+    /// How many such controls the last rebuild registered.
+    #[cfg(test)]
+    pub(super) fn focus_control_count(&self) -> usize {
+        self.rendered.borrow().focus_controls.len()
     }
 
     /// Move every clock showing the current task's elapsed time on.

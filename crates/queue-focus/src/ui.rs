@@ -10,8 +10,8 @@
 //!
 //! - `window`: the main window's frame, and moving between its pages.
 //! - `tasks`: the Queue and Board pages, rebuilt on every change, and the
-//!   keyboard's way around them; `hero`, `rows` and `rename` build what they
-//!   hold, and `placement` says where each task goes.
+//!   keyboard's way around them; its `hero`, `rows` and `rename` build what
+//!   they hold, and `placement` says where each task goes.
 //! - `keys`: what each key does.
 //! - `add`: the entries that add tasks, and the quick add window.
 //! - `settings`: the Settings page.
@@ -37,11 +37,8 @@ mod add;
 mod dnd;
 #[cfg(test)]
 mod gtk_tests;
-mod hero;
 mod keys;
 mod placement;
-mod rename;
-mod rows;
 mod settings;
 mod styles;
 mod tasks;
@@ -50,8 +47,7 @@ mod widgets;
 mod window;
 
 use add::{lock, unlock, QuickWindow};
-use rename::Rename;
-use tasks::Rendered;
+use tasks::{Rename, Rendered};
 use waits::{Waiter, Waits};
 use window::MainWindow;
 
@@ -469,11 +465,7 @@ impl Ui {
             label.set_visible(summary.is_some());
             label.set_text(summary.unwrap_or(""));
         }
-        let enabled = self.focus_available();
-        let controls = self.rendered.borrow().focus_controls.clone();
-        for control in controls {
-            control.set_sensitive(enabled);
-        }
+        self.set_focus_controls_enabled(self.focus_available());
         // The settlement event can be missed; the status keeps the last one.
         if let Some(settlement) = status.and_then(|s| s.last_focus_settlement) {
             self.settle(&settlement);

@@ -2,10 +2,10 @@
 //! it as a full-width band under the header bar; the board as a card in its
 //! own quadrant, with the word "Done" spelt out and a tag chip standing by
 //! even when there is no tag to show.
-use super::dnd::{task_drag_source, Highlight};
-use super::tasks::Rendered;
-use super::widgets::{chip_label, clickable, icon_button, placeholder_label, tooltip_when_cut};
-use super::{Page, Ui};
+use super::Rendered;
+use crate::ui::dnd::{task_drag_source, Highlight};
+use crate::ui::widgets::{chip_label, clickable, icon_button, placeholder_label, tooltip_when_cut};
+use crate::ui::{Page, Ui};
 use adw::prelude::*;
 use gtk::pango;
 use qf_core::{Bucket, Tag, Task};

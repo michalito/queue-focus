@@ -1,7 +1,6 @@
 //! Run with `make test-ui`: a real GTK window on a private X display.
 use super::dnd::{pick_up, put_down, still_picture, unmark, Highlight};
-use super::rows::RowStyle;
-use super::tasks::TaskPage;
+use super::tasks::{RowStyle, TaskPage};
 use super::widgets::row_id;
 use super::*;
 use gtk::{gdk, pango};
@@ -931,11 +930,11 @@ fn receipts_settle_what_the_window_sent() {
 
     // Rebuilding replaces the rows, and the controls registered with them go
     // too: a long-lived service does not collect one per row per change.
-    let registered = ui.rendered.borrow().focus_controls.len();
+    let registered = ui.focus_control_count();
     for _ in 0..3 {
         ui.rebuild();
     }
-    assert_eq!(ui.rendered.borrow().focus_controls.len(), registered);
+    assert_eq!(ui.focus_control_count(), registered);
 
     // An entry whose task was sent stays locked until the receipt. Then it is
     // cleared and given the keyboard back, which the lock took from it.

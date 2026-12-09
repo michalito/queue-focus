@@ -1,11 +1,11 @@
 //! A task's row in a bucket's list, and the menu every task carries.
-use super::dnd::task_drag_source;
-use super::placement::ORDER;
-use super::tasks::Rendered;
-use super::widgets::{
+use super::Rendered;
+use crate::ui::dnd::task_drag_source;
+use crate::ui::placement::ORDER;
+use crate::ui::widgets::{
     chip_label, clickable, icon_button, menu_item, menu_separator, tooltip_when_cut,
 };
-use super::{Page, Ui};
+use crate::ui::{Page, Ui};
 use adw::prelude::*;
 use gtk::pango;
 use qf_core::{Bucket, Task};
@@ -16,7 +16,7 @@ use std::rc::Rc;
 /// stack of free-standing cards, Next a card of hairline-separated rows, and
 /// Later a bare column of dim single lines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum RowStyle {
+pub(in crate::ui) enum RowStyle {
     /// Queue page: title, a "make current" button, and the menu.
     Queue,
     /// Queue page's Later shelf: dim, with a "→ next" shortcut.
@@ -67,7 +67,7 @@ impl RowStyle {
 
     /// The class its list carries. Rows are dressed through it — `row` is
     /// GTK's own node name for a GtkListBoxRow — so they need none of their own.
-    pub(super) fn css(self) -> &'static str {
+    pub(in crate::ui) fn css(self) -> &'static str {
         match self {
             RowStyle::Queue => "queue-rows",
             RowStyle::Later => "later-rows",
