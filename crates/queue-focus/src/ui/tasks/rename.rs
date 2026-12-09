@@ -97,18 +97,20 @@ impl Ui {
         });
         let this = self.clone();
         entry.connect_activate(move |e| {
-            let (text, editor) = (e.text().to_string(), e.downgrade());
+            // Enter ends the rename here and now, so that a rebuild before
+            // the request runs draws the title rather than another editor,
+            // and nothing that happens meanwhile can take the edit back.
+            if this.rename.borrow_mut().take_if(|r| r.id == id).is_none() {
+                return;
+            }
+            let text = e.text().to_string();
             let this = this.clone();
             glib::idle_add_local_once(move || {
-                let renamed = this.rename.borrow_mut().take_if(|r| r.id == id);
-                if renamed.is_none() {
-                    return;
-                }
                 this.request(|s| s.rename(id, &text));
                 // A rename that changed the title rebuilt the rows. One that
                 // was refused, or changed nothing, left the editor standing,
                 // and nothing else will take it down: put the title back.
-                if editor.upgrade().is_some_and(|e| e.root().is_some()) {
+                if this.rename_editor_standing() {
                     this.rebuild();
                 }
             });
@@ -123,7 +125,7 @@ impl Ui {
             _ => glib::Propagation::Proceed,
         });
         entry.add_controller(keys);
-        let this = self.clone();
+        let (this, editor) = (self.clone(), entry.downgrade());
         let focus = gtk::EventControllerFocus::new();
         focus.connect_leave(move |_| {
             // Focus also leaves when the whole window is deactivated. Switching
@@ -132,7 +134,10 @@ impl Ui {
                 .main
                 .get()
                 .is_some_and(|m| m.window.is_active() && m.window.is_visible());
-            if window_active {
+            // Nor may an editor a rebuild has replaced, which can hear that
+            // it lost the keyboard only after its successor has it.
+            let current = editor.upgrade().is_some_and(|e| this.is_rename_editor(&e));
+            if window_active && current {
                 this.cancel_rename();
             }
         });
@@ -140,6 +145,20 @@ impl Ui {
 
         rendered.rename_entry = Some(entry.clone());
         entry
+    }
+
+    /// Whether the last rebuild drew an editor that still stands in a window.
+    fn rename_editor_standing(&self) -> bool {
+        self.rendered
+            .borrow()
+            .rename_entry
+            .as_ref()
+            .is_some_and(|e| e.root().is_some())
+    }
+
+    /// Whether `entry` is the editor the last rebuild drew.
+    fn is_rename_editor(&self, entry: &gtk::Entry) -> bool {
+        self.rendered.borrow().rename_entry.as_ref() == Some(entry)
     }
 
     /// Abandon the rename, and put the title back once GTK is done with the

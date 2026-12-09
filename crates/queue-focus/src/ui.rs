@@ -441,7 +441,8 @@ impl Ui {
                     self.alert_over(window.as_ref(), "Shared task was not added", &reason);
                 } else if entry.text() == text {
                     entry.set_text("");
-                    if let Some(quick) = self.quick.get().filter(|q| q.entry == entry) {
+                    let quick = self.quick.get().filter(|q| q.entry == entry);
+                    if let Some(quick) = quick.filter(|q| !q.alerting()) {
                         quick.hide();
                     }
                 }

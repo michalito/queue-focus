@@ -35,8 +35,8 @@ impl Ui {
         bucket: Bucket,
         highlight: Highlight,
     ) {
-        let this = self.clone();
-        widget.add_controller(drop_target(highlight, move |id, _, _| {
+        let (this, takes) = (self.clone(), self.takes_drop(false));
+        widget.add_controller(drop_target(highlight, takes, move |id, _, _| {
             this.request(|s| Destination::Append(bucket).apply(s, id))
                 .accepted()
         }));
@@ -44,15 +44,19 @@ impl Ui {
 
     /// Drop on a list → wherever the insertion line was promising.
     pub(super) fn list_drop(self: &Rc<Self>, list: &gtk::ListBox, bucket: Bucket) {
-        let this = self.clone();
-        list.add_controller(drop_target(Highlight::Before, move |id, target, y| {
-            let before = target
-                .downcast_ref::<gtk::ListBox>()
-                .and_then(|l| anchor_at(l, y))
-                .and_then(|r| row_id(&r));
-            this.request(|s| Destination::List { bucket, before }.apply(s, id))
-                .accepted()
-        }));
+        let (this, takes) = (self.clone(), self.takes_drop(false));
+        list.add_controller(drop_target(
+            Highlight::Before,
+            takes,
+            move |id, target, y| {
+                let before = target
+                    .downcast_ref::<gtk::ListBox>()
+                    .and_then(|l| anchor_at(l, y))
+                    .and_then(|r| row_id(&r));
+                this.request(|s| Destination::List { bucket, before }.apply(s, id))
+                    .accepted()
+            },
+        ));
     }
 
     /// Dropping on the current task's panel, or on what stands for it, makes
@@ -63,11 +67,23 @@ impl Ui {
         widget: &impl IsA<gtk::Widget>,
         highlight: Highlight,
     ) {
-        let this = self.clone();
-        widget.add_controller(drop_target(highlight, move |id, _, _| {
+        let (this, takes) = (self.clone(), self.takes_drop(true));
+        widget.add_controller(drop_target(highlight, takes, move |id, _, _| {
             this.request(|s| Destination::Current.apply(s, id))
                 .accepted()
         }));
+    }
+
+    /// Whether a target takes a drop of the task dragged, known or not. A
+    /// drop that changes Now — onto the current task's panel, or the current
+    /// task dragged out of it — is offered only while a shared queue can
+    /// send such a change, like every other control that changes Now.
+    fn takes_drop(self: &Rc<Self>, into_now: bool) -> impl Fn(Option<u64>) -> bool + 'static {
+        let this = self.clone();
+        move |dragged| {
+            this.focus_available()
+                || !into_now && dragged.is_some_and(|id| Some(id) != this.current_id())
+        }
     }
 }
 
@@ -221,19 +237,28 @@ fn anchor_at(list: &gtk::ListBox, y: f64) -> Option<gtk::ListBoxRow> {
     row.next_sibling().and_downcast::<gtk::ListBoxRow>()
 }
 
-/// A drop target accepting a dragged task id; `f(id, target_widget, y)` returns
-/// whether the drop was taken.
+/// A drop target accepting a dragged task id. `takes(id)` says whether a
+/// drop would be taken now, the id unknown until the drag has carried it in;
+/// `f(id, target_widget, y)` makes the drop and answers whether it was taken.
 fn drop_target(
     highlight: Highlight,
+    takes: impl Fn(Option<u64>) -> bool + 'static,
     f: impl Fn(u64, gtk::Widget, f64) -> bool + 'static,
 ) -> gtk::DropTarget {
     let target = gtk::DropTarget::new(u64::static_type(), gdk::DragAction::MOVE);
     // Read the id while the pointer is still moving, so the feedback can tell
-    // which row the drag came from.
+    // which row the drag came from, and whether it can land here at all.
     target.set_preload(true);
+    let takes = Rc::new(takes);
+    let takes_motion = takes.clone();
     target.connect_motion(move |t, _x, y| {
+        let dragged = t.value().and_then(|v| v.get::<u64>().ok());
+        if !takes_motion(dragged) {
+            // Nothing to promise: no mark, and a pointer that says so.
+            unmark();
+            return gdk::DragAction::empty();
+        }
         if let Some(w) = t.widget() {
-            let dragged = t.value().and_then(|v| v.get::<u64>().ok());
             highlight.show(&w, y, dragged);
         }
         gdk::DragAction::MOVE
@@ -244,7 +269,7 @@ fn drop_target(
             (Ok(id), Some(w)) => {
                 // A drop emits no leave of its own.
                 unmark();
-                f(id, w, y)
+                takes(Some(id)) && f(id, w, y)
             }
             _ => false,
         },

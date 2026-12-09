@@ -31,6 +31,24 @@ impl QuickWindow {
         }
     }
 
+    /// Whether it shows an alert the user has yet to answer.
+    pub(super) fn alerting(&self) -> bool {
+        self.alerts
+            .borrow()
+            .iter()
+            .filter_map(glib::WeakRef::upgrade)
+            .any(|alert| alert.root().is_some())
+    }
+
+    /// Its task is added, so it goes: unless it shows an alert, which would
+    /// go with it unread. A warning about that very add is one. It stays,
+    /// emptied, for the user to read and close.
+    pub(super) fn finish(&self, ui: &Rc<Ui>) {
+        if !self.alerting() {
+            ui.hide();
+        }
+    }
+
     /// Keep an alert shown over it, to close with it.
     pub(super) fn keep(&self, alert: &adw::AlertDialog) {
         let mut alerts = self.alerts.borrow_mut();
@@ -54,7 +72,15 @@ impl Ui {
 
     fn build_quick(self: &Rc<Self>) -> QuickWindow {
         // A task added from here is all it was opened for, and Escape leaves.
-        let entry = self.add_entry(&["quick-entry"], |ui| ui.hide(), |ui, _| ui.hide());
+        let entry = self.add_entry(
+            &["quick-entry"],
+            |ui| {
+                if let Some(quick) = ui.quick.get() {
+                    quick.finish(ui);
+                }
+            },
+            |ui, _| ui.hide(),
+        );
         entry.set_width_chars(48);
         let content = gtk::Box::new(gtk::Orientation::Vertical, 4);
         content.append(&entry);

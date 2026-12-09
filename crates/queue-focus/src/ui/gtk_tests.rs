@@ -1213,6 +1213,35 @@ fn menus_are_built_when_they_open() {
     assert!(editor.root().is_none(), "the editor is gone");
     assert!(find_class(&hero_of(&ui, Page::Queue), "current-title").is_some());
 
+    let editor_in_hero =
+        || find_class(&hero_of(&ui, Page::Queue), "rename-entry").and_downcast::<gtk::Entry>();
+    // Another client's change can redraw the rows while a title is typed:
+    // the rename goes on in the editor that replaces the old one, with what
+    // was typed and the keyboard.
+    ui.begin_rename(queued);
+    settle();
+    editor_in_hero().unwrap().set_text("half typed");
+    ui.rebuild();
+    settle();
+    assert!(ui.rename.borrow().is_some(), "the rename goes on");
+    let editor = editor_in_hero().expect("a new editor");
+    assert_eq!(editor.text(), "half typed");
+    assert!(editor.state_flags().contains(gtk::StateFlags::FOCUS_WITHIN));
+    // And between Enter and the request it sends, a redraw cannot take the
+    // rename back. The title changes, and the keyboard stays on the task.
+    editor.set_text("renamed");
+    editor.emit_by_name::<()>("activate", &[]);
+    ui.rebuild();
+    assert!(
+        editor_in_hero().is_none(),
+        "Enter ended the rename: the redraw draws the title, not an editor"
+    );
+    settle();
+    assert_eq!(service.store().get(queued).unwrap().title, "renamed");
+    assert!(ui.rename.borrow().is_none());
+    assert!(editor_in_hero().is_none());
+    assert_eq!(ui.focused_row().as_ref().and_then(row_id), Some(queued));
+
     // The last drawing is let go of outside the borrow that replaces it: a
     // widget finalized with it may read what replaced it.
     let timer = find_class(&hero_of(&ui, Page::Queue), "timer").unwrap();
@@ -1225,6 +1254,33 @@ fn menus_are_built_when_they_open() {
     ui.rebuild();
     settle();
     assert_eq!(read.get(), Some(true), "finalized, and could read");
+
+    // A task added from the quick add window while it shows an alert leaves
+    // the window, emptied, for the alert to be read: a warning about that
+    // very add would otherwise go with it unread.
+    ui.hide();
+    ui.quick_add_dialog();
+    settle();
+    ui.tell("Something to read", "The quick add window shows this.");
+    settle();
+    let quick = ui.quick.get().unwrap();
+    assert!(quick.alerting());
+    quick.entry.set_text("added while alerting");
+    quick.entry.emit_by_name::<()>("activate", &[]);
+    settle();
+    assert!(service
+        .store()
+        .tasks
+        .iter()
+        .any(|t| t.title == "added while alerting"));
+    assert!(quick.window.is_visible(), "it stays for the alert");
+    assert_eq!(quick.entry.text(), "", "the added draft goes");
+    assert!(quick.alerting());
+    ui.hide();
+    settle();
+    assert!(!quick.alerting());
+    assert_eq!(visible_toplevels(), 0);
+    quick.window.destroy();
 
     main_of(&ui).window.destroy();
     std::fs::remove_dir_all(dir).unwrap();
@@ -1366,6 +1422,27 @@ fn a_shared_queue_takes_drops_and_adds_the_server_decides() {
     assert!(!menu_item_in(&popover, "Done").is_sensitive());
     assert!(menu_item_in(&popover, "Cycle tag").is_sensitive());
     hero_menu.popdown();
+    // Nor does the panel promise or take another drop, sending nothing and
+    // telling no refusal; a drop between queues is a queue edit, and is
+    // taken at once.
+    let hero_target = drop_target_of(&hero);
+    let over = hero_target.emit_by_name::<gdk::DragAction>("motion", &[&0.0f64, &0.0f64]);
+    assert!(over.is_empty(), "the pointer says it cannot land");
+    assert!(!hero.has_css_class("drop-into"));
+    assert!(!hero_target.emit_by_name::<bool>(
+        "drop",
+        &[&glib::BoxedValue(other.to_value()), &0.0f64, &0.0f64]
+    ));
+    assert_eq!(ui.waits.borrow().len(), 1, "nothing more was sent");
+    assert!(window.visible_dialog().is_none(), "nor refused");
+    let side = section_count(&ui, Page::Queue, Bucket::Side)
+        .parent()
+        .unwrap();
+    assert!(drop_target_of(&side).emit_by_name::<bool>(
+        "drop",
+        &[&glib::BoxedValue(other.to_value()), &0.0f64, &0.0f64]
+    ));
+    assert_eq!(service.store().get(other).unwrap().bucket, Bucket::Side);
     until("the promotion's receipt", &|| {
         current().as_deref() == Some("queued")
     });
