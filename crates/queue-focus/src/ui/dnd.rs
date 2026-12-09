@@ -8,9 +8,11 @@
 //! that move and no other: with nothing marked the pointer offers no move,
 //! and a drop is refused. The layout can shift under a pointer held still —
 //! the sync line wrapping, the window resized — and a line moves with its row,
-//! so the drop still lands where the line shows. What rebuilds the rows, or
-//! opens the Later shelf, forgets the promise, until the pointer moves over
-//! what is there now.
+//! so the drop still lands where the line shows. A promise holds only while
+//! its line is in sight: one scrolled or clipped out of view is withdrawn,
+//! and none is made for a line that would be drawn there. What rebuilds the
+//! rows, opens the Later shelf or changes the page forgets the promise, and
+//! the pointer has to move before it makes another.
 use super::placement::Destination;
 use super::widgets::row_id;
 use super::Ui;
@@ -108,7 +110,11 @@ impl Ui {
                     // line worked out afresh from where the pointer last moved,
                     // which the layout may have reflowed under since.
                     if shown.is_some() {
-                        return shown;
+                        if marks_in_view() {
+                            return shown;
+                        }
+                        unmark();
+                        return None;
                     }
                     let widget = t.widget()?;
                     highlight.show(&widget, y, dragged).map(&to)
@@ -117,19 +123,28 @@ impl Ui {
         };
         // The pointer coming in and moving over: GTK would offer a move on
         // entering whatever the target takes, so both ask.
-        let over = Rc::new(move |t: &gtk::DropTarget, y: f64| {
-            let promise = answer(t, y, None);
+        let over = Rc::new(move |t: &gtk::DropTarget, x: f64, y: f64| {
+            let at = on_screen(t, x, y);
+            // A promise forgotten under a pointer held still is not made again
+            // until it moves: GTK can report it where it was — Wayland does,
+            // on being told there is no move — and it has not moved.
+            let promise = if still_resting(at) {
+                None
+            } else {
+                answer(t, y, None)
+            };
             set_hover(Some(Hover {
                 target: t.downgrade(),
                 y,
+                at,
                 answer: answer.clone(),
                 promise,
             }));
             offer(promise)
         });
         let entering = over.clone();
-        target.connect_enter(move |t, _x, y| entering(t, y));
-        target.connect_motion(move |t, _x, y| over(t, y));
+        target.connect_enter(move |t, x, y| entering(t, x, y));
+        target.connect_motion(move |t, x, y| over(t, x, y));
         target.connect_leave(|t| {
             if leave_hover(t).is_some() {
                 unmark();
@@ -137,8 +152,9 @@ impl Ui {
         });
         let this = self.clone();
         target.connect_drop(move |t, value, _x, _y| {
-            // A drop emits no leave of its own.
-            let promise = leave_hover(t).flatten();
+            // A drop emits no leave of its own. What it was promised holds
+            // only if its line is still where the user can see it.
+            let promise = leave_hover(t).flatten().filter(|_| marks_in_view());
             unmark();
             let (Ok(id), Some(destination)) = (value.get::<u64>(), promise) else {
                 return false;
@@ -200,6 +216,7 @@ pub(super) fn put_down(widget: &gtk::Widget) {
 /// Whatever ended the drag, nothing it was pointing at is promised any more.
 fn end_drag() {
     set_hover(None);
+    RESTING.with(|r| r.set(None));
     unmark();
 }
 
@@ -273,9 +290,9 @@ impl Highlight {
             // A line drawn on an empty list, zero pixels tall, or on one the
             // collapsed Later shelf hides, would not show: the target rings
             // instead.
-            Highlight::End(list) => list
-                .upgrade()
-                .filter(|l| l.first_child().is_some() && l.is_drawable() && end_in_view(l)),
+            Highlight::End(list) => list.upgrade().filter(|l| {
+                l.first_child().is_some() && line_in_view(l.upcast_ref(), LineAt::Bottom)
+            }),
         }
     }
 
@@ -304,25 +321,95 @@ impl Highlight {
                 if Some(id) == dragged {
                     return None;
                 }
+                // A line nobody can see promises a place nobody is shown.
+                if !line_in_view(row.upcast_ref(), LineAt::Top) {
+                    return None;
+                }
                 mark(&row, "drop-before");
                 return Some(Mark::Before(id));
             }
         }
-        // Anywhere else on a bucket: the task lands at the end.
+        // Anywhere else on a bucket: the task lands at the end, if its line
+        // can be seen there.
+        if !line_in_view(list.upcast_ref(), LineAt::Bottom) {
+            return None;
+        }
         mark(&list, "drop-end");
         Some(Mark::End)
     }
 }
 
-/// Whether the end of `list` is where its scrolled window shows it: a line
-/// after rows scrolled out of view would not be seen.
-fn end_in_view(list: &gtk::ListBox) -> bool {
-    let Some(view) = list.ancestor(gtk::ScrolledWindow::static_type()) else {
+/// Which edge of a widget its line is painted along: the top of a row, the
+/// bottom of a list. The stylesheet paints it two pixels thick, inside.
+#[derive(Clone, Copy)]
+enum LineAt {
+    Top,
+    Bottom,
+}
+
+/// The thickness of a line, as the stylesheet paints it.
+const LINE: f32 = 2.0;
+
+/// Whether the line along `widget`'s edge is wholly where the user can see
+/// it: drawn, and inside the view of the scrolled window it scrolls in. Its
+/// place is reckoned within what scrolls, against how far that is scrolled,
+/// so a scroll counts the moment it is made, before GTK lays anything out.
+fn line_in_view(widget: &gtk::Widget, at: LineAt) -> bool {
+    if !widget.is_drawable() {
+        return false;
+    }
+    let Some(view) = widget
+        .ancestor(gtk::ScrolledWindow::static_type())
+        .and_downcast::<gtk::ScrolledWindow>()
+    else {
         return true;
     };
-    let end = gtk::graphene::Point::new(0.0, list.height() as f32);
-    list.compute_point(&view, &end)
-        .is_some_and(|p| p.y() >= 0.0 && p.y() <= view.height() as f32)
+    // What scrolls: the child GTK wraps in a viewport, or the child itself.
+    let Some(content) = view.child().map(|child| {
+        child
+            .downcast_ref::<gtk::Viewport>()
+            .and_then(gtk::Viewport::child)
+            .unwrap_or(child)
+    }) else {
+        return false;
+    };
+    let height = widget.height() as f32;
+    let (top, bottom) = match at {
+        LineAt::Top => (0.0, LINE),
+        LineAt::Bottom => (height - LINE, height),
+    };
+    let scrolled = view.vadjustment();
+    let (offset, page) = (scrolled.value(), scrolled.page_size());
+    let shown = |y: f32| {
+        widget
+            .compute_point(&content, &gtk::graphene::Point::new(0.0, y))
+            .map(|p| f64::from(p.y()) - offset)
+    };
+    match (shown(top), shown(bottom)) {
+        (Some(top), Some(bottom)) => top >= 0.0 && bottom <= page,
+        _ => false,
+    }
+}
+
+/// Whether every line marked now is still in sight; a ring always is, while
+/// what it rings is drawn.
+fn marks_in_view() -> bool {
+    MARKED.with(|marked| {
+        marked.borrow().iter().all(|(widget, class)| match *class {
+            "drop-before" => line_in_view(widget, LineAt::Top),
+            "drop-end" => line_in_view(widget, LineAt::Bottom),
+            _ => widget.is_drawable(),
+        })
+    })
+}
+
+/// Where a point over a drop target is on screen, in its window's
+/// coordinates, which scrolling and reflowing beneath it leave alone.
+fn on_screen(target: &gtk::DropTarget, x: f64, y: f64) -> Option<(f64, f64)> {
+    let widget = target.widget()?;
+    let root = widget.root()?;
+    let point = widget.compute_point(&root, &gtk::graphene::Point::new(x as f32, y as f32))?;
+    Some((f64::from(point.x()), f64::from(point.y())))
 }
 
 /// Whether every row in `list` has its place: one a rebuild has just put
@@ -363,6 +450,8 @@ fn offer(promise: Option<Destination>) -> gdk::DragAction {
 struct Hover {
     target: glib::WeakRef<gtk::DropTarget>,
     y: f64,
+    /// Where the pointer was on screen, in its window's coordinates.
+    at: Option<(f64, f64)>,
     answer: Answer,
     promise: Option<Destination>,
 }
@@ -372,6 +461,8 @@ thread_local! {
     /// is held still — sync going stale, or coming back — and GTK asks again
     /// only when the pointer moves, so a change of status asks for it.
     static HOVER: RefCell<Option<Hover>> = const { RefCell::new(None) };
+    /// Where the pointer was when its promise was forgotten, until it moves.
+    static RESTING: std::cell::Cell<Option<(f64, f64)>> = const { std::cell::Cell::new(None) };
 }
 
 fn set_hover(hover: Option<Hover>) {
@@ -384,13 +475,39 @@ fn set_hover(hover: Option<Hover>) {
 pub(super) fn forget_hover() {
     let hover = HOVER.with(|h| h.borrow_mut().take());
     unmark();
+    let Some(hover) = hover else {
+        return;
+    };
+    // Until the pointer moves from here, nothing is promised again.
+    RESTING.with(|r| r.set(hover.at));
     // GTK keeps offering the move it was last told until the pointer moves.
-    let drop = hover
-        .and_then(|h| h.target.upgrade())
-        .and_then(|t| t.current_drop());
-    if let Some(drop) = drop {
+    if let Some(drop) = hover.target.upgrade().and_then(|t| t.current_drop()) {
         drop.status(gdk::DragAction::empty(), gdk::DragAction::empty());
     }
+}
+
+/// A list scrolled under a drag: a promise whose line is still in sight
+/// stands, and one scrolled out of it is forgotten.
+pub(super) fn scrolled() {
+    let promised = HOVER.with(|h| h.borrow().as_ref().is_some_and(|h| h.promise.is_some()));
+    if promised && !marks_in_view() {
+        forget_hover();
+    }
+}
+
+/// Whether the pointer is still where a promise was forgotten under it. Once
+/// it has moved, it is no longer resting, and can promise again.
+fn still_resting(at: Option<(f64, f64)>) -> bool {
+    RESTING.with(|r| {
+        let resting = match (r.get(), at) {
+            (Some((x, y)), Some((ax, ay))) => (x - ax).abs() < 1.0 && (y - ay).abs() < 1.0,
+            _ => false,
+        };
+        if !resting {
+            r.set(None);
+        }
+        resting
+    })
 }
 
 /// Forget the hover if `target` has it, and give back what it promised. A

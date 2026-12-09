@@ -896,8 +896,16 @@ fn drag_feedback() {
                 .any(|w| w.has_css_class("drop-before"))
     };
     assert!(!marked(&next), "no line drawn on rows not yet laid out");
-    // And a pointer moving over them then is offered no move: with nothing
-    // marked, nothing is promised.
+    // The rebuild forgot the promise under a pointer held still, and GTK can
+    // report the pointer where it was — Wayland does, on being told there is
+    // no move. It has not moved, so nothing is promised again.
+    let over =
+        drop_target_of(&next).emit_by_name::<gdk::DragAction>("motion", &[&0.0f64, &head_top]);
+    assert!(over.is_empty(), "the pointer has not moved");
+    assert!(!marked(&next));
+    // Moved, but over rows that have no place yet, it is offered no move
+    // either: with nothing marked, nothing is promised.
+    let head_top = head_top + 2.0;
     let over =
         drop_target_of(&next).emit_by_name::<gdk::DragAction>("motion", &[&0.0f64, &head_top]);
     assert!(over.is_empty(), "no mark, no move");
@@ -1036,12 +1044,69 @@ fn drag_feedback() {
     settle();
     emit_motion(&next_header, 0.0);
     assert!(next.has_css_class("drop-end"), "in sight, the line shows");
+    emit_leave(&next_header);
+
+    // A promise holds only while its line can be seen. Scrolled out of
+    // sight under the pointer, the line's row takes the promise with it, and
+    // a drop let go of then is refused.
+    adjustment.set_value(0.0);
+    settle();
+    let row_top = |row: &gtk::ListBoxRow| f64::from(row.compute_bounds(&next).unwrap().y());
+    let third = next.row_at_index(2).unwrap();
+    let third_top = row_top(&third) + 2.0;
+    emit_motion(&next, third_top);
+    assert!(third.has_css_class("drop-before"));
+    adjustment.set_value(adjustment.upper() - adjustment.page_size());
+    settle();
+    assert!(
+        !third.has_css_class("drop-before"),
+        "scrolled away, withdrawn"
+    );
+    assert!(!drop_target_of(&next).emit_by_name::<bool>(
+        "drop",
+        &[&glib::BoxedValue(mover.to_value()), &0.0f64, &third_top]
+    ));
+    // And none is made for a line that would be drawn out of sight: over the
+    // lower half of the row the view's bottom edge cuts through, the line
+    // would go before the next row, below the edge.
+    let page = adjustment.page_size();
+    let cut = next.row_at_index(10).unwrap();
+    let (cut_top, cut_height) = (row_top(&cut), f64::from(cut.height()));
+    let below_middle = cut_top + cut_height / 2.0 + 2.0;
+    let list_top = next
+        .compute_point(&view, &gtk::graphene::Point::new(0.0, 0.0))
+        .map(|p| f64::from(p.y()))
+        .unwrap()
+        + adjustment.value();
+    adjustment.set_value(list_top + below_middle + 4.0 - page);
+    settle();
+    let in_sight = next
+        .compute_point(&view, &gtk::graphene::Point::new(0.0, below_middle as f32))
+        .unwrap();
+    assert!(
+        f64::from(in_sight.y()) < page,
+        "the pointer is over what can be seen"
+    );
+    let over =
+        drop_target_of(&next).emit_by_name::<gdk::DragAction>("motion", &[&0.0f64, &below_middle]);
+    assert!(over.is_empty(), "the line would be out of sight");
+    assert!(!marked(&next));
 
     // Changing the page forgets what was promised on the one left, however
-    // the page changed: the mark goes, and a drop let go of now is refused.
-    ui.set_page(Page::Queue);
+    // the page changed — here as the switcher changes it — and a drop let go
+    // of now is refused.
+    // Scrolled to the top, so that hiding the page moves no scrolling, which
+    // would withdraw the promise on its own.
+    adjustment.set_value(0.0);
     settle();
-    assert!(!next.has_css_class("drop-end"));
+    emit_motion(&next_header, 0.0);
+    let header_marked = || next_header.has_css_class("drop-into") || next.has_css_class("drop-end");
+    assert!(header_marked());
+    main_of(&ui)
+        .stack()
+        .set_visible_child_name(Page::Queue.name());
+    settle();
+    assert!(!header_marked(), "the mark went with the page");
     assert!(!drop_target_of(&next_header).emit_by_name::<bool>(
         "drop",
         &[&glib::BoxedValue(mover.to_value()), &0.0f64, &0.0f64]
@@ -1724,7 +1789,9 @@ fn a_shared_queue_takes_drops_and_adds_the_server_decides() {
     assert!(!hero.has_css_class("drop-into"));
     until("a fresh view after the pause", &focus_available);
     emit_motion(&hero, 0.0);
-    assert!(hero.has_css_class("drop-into"));
+    assert!(!hero.has_css_class("drop-into"), "where it rested, not yet");
+    emit_motion(&hero, 4.0);
+    assert!(hero.has_css_class("drop-into"), "moved, it is");
     hero_target.emit_by_name::<()>("leave", &[]);
     assert!(!hero.has_css_class("drop-into"));
 

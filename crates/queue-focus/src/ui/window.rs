@@ -37,6 +37,14 @@ struct Header {
     gear: gtk::Button,
 }
 
+impl MainWindow {
+    /// The page stack, for a test to change the page as the switcher does.
+    #[cfg(test)]
+    pub(super) fn stack(&self) -> &adw::ViewStack {
+        &self.stack
+    }
+}
+
 impl Ui {
     pub(super) fn build_main(self: &Rc<Self>) -> MainWindow {
         let window = adw::ApplicationWindow::builder()
