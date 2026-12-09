@@ -494,6 +494,7 @@ impl Ui {
             label.set_text(summary.unwrap_or(""));
         }
         self.set_focus_controls_enabled(self.focus_available());
+        dnd::recheck_hover();
         // The settlement event can be missed; the status keeps the last one.
         if let Some(settlement) = status.and_then(|s| s.last_focus_settlement) {
             self.settle(&settlement);

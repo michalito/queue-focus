@@ -1426,8 +1426,10 @@ fn a_shared_queue_takes_drops_and_adds_the_server_decides() {
     // telling no refusal; a drop between queues is a queue edit, and is
     // taken at once.
     let hero_target = drop_target_of(&hero);
-    let over = hero_target.emit_by_name::<gdk::DragAction>("motion", &[&0.0f64, &0.0f64]);
-    assert!(over.is_empty(), "the pointer says it cannot land");
+    for signal in ["enter", "motion"] {
+        let over = hero_target.emit_by_name::<gdk::DragAction>(signal, &[&0.0f64, &0.0f64]);
+        assert!(over.is_empty(), "{signal}: the pointer says it cannot land");
+    }
     assert!(!hero.has_css_class("drop-into"));
     assert!(!hero_target.emit_by_name::<bool>(
         "drop",
@@ -1470,12 +1472,29 @@ fn a_shared_queue_takes_drops_and_adds_the_server_decides() {
         entry.is_sensitive(),
         "a receipt in hand does not leave it locked"
     );
+
     assert_eq!(ui.waits.borrow().len(), 0);
     assert_eq!(entry.text(), "", "an applied add clears what it sent");
     assert!(
         window.visible_dialog().is_none(),
         "an applied change is not told"
     );
+
+    // A drag held still over the panel stops promising it can land there as
+    // soon as a change to Now is on its way, without waiting for the pointer.
+    until("a fresh view", &focus_available);
+    // The pointer comes in and is held still: entering promises as moving does.
+    let hero_target = drop_target_of(&hero);
+    let entered = hero_target.emit_by_name::<gdk::DragAction>("enter", &[&0.0f64, &0.0f64]);
+    assert_eq!(entered, gdk::DragAction::MOVE);
+    assert!(hero.has_css_class("drop-into"));
+    ui.request(|s| s.toggle_pause());
+    assert!(
+        !hero.has_css_class("drop-into"),
+        "the promise is taken back"
+    );
+    hero_target.emit_by_name::<()>("leave", &[]);
+    until("the pause's receipt", &|| ui.waits.borrow().len() == 0);
 
     // An add to Now locks its entry until the receipt, then clears it and
     // gives it the keyboard back.

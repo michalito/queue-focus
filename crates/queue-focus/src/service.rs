@@ -117,7 +117,7 @@ impl Service {
     /// Run one engine request, then tell the listeners what it changed. The
     /// engine is released first, so a listener can read it.
     pub fn request<R>(&self, f: impl FnOnce(&mut Engine) -> R) -> R {
-        let (result, tasks_changed, settings_changed, status_changed, update) = {
+        let (result, changes, update) = {
             let mut engine = self.engine.borrow_mut();
             let revision = engine.revision();
             let status_revision = engine.sync_status_revision();
@@ -128,31 +128,38 @@ impl Service {
                 host.wake();
             }
             let update = host.pump(&mut engine);
-            (
-                result,
-                engine.revision() != revision,
-                *engine.settings() != settings,
-                engine.sync_status_revision() != status_revision,
-                update,
-            )
+            let changes = Changes {
+                tasks: engine.revision() != revision,
+                settings: *engine.settings() != settings,
+                status: engine.sync_status_revision() != status_revision,
+            };
+            (result, changes, update)
         };
-        if tasks_changed {
+        self.announce(changes, update);
+        result
+    }
+
+    /// Tell the listeners what a request came to. What the exchange with the
+    /// sync server had to say is told first: a listener about to act on what
+    /// it did — a window closing once its task is confirmed, say — then knows
+    /// there is a warning to show first.
+    fn announce(&self, changes: Changes, update: qf_sync::WorkerUpdate) {
+        self.report(update.warning);
+        if changes.tasks {
             notify(&self.changed);
         }
-        if settings_changed {
+        if changes.settings {
             notify(&self.settings_changed);
         }
-        if status_changed {
+        if changes.status {
             notify(&self.status_changed);
         }
-        self.report(update.warning);
         if let Some(settlement) = update.settlement {
             let listeners = self.settled.borrow().clone();
             for listener in listeners {
                 listener(&settlement);
             }
         }
-        result
     }
 
     /// Apply any change to the queue and save it.
@@ -258,6 +265,13 @@ impl Service {
             f(&message);
         }
     }
+}
+
+/// What one request changed.
+struct Changes {
+    tasks: bool,
+    settings: bool,
+    status: bool,
 }
 
 fn notify(listeners: &RefCell<Vec<Listener>>) {
@@ -418,6 +432,43 @@ mod tests {
         assert_eq!(settings.get(), 2);
         assert_eq!(changes.get(), 0);
 
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// What an exchange with the sync server said is told before what it
+    /// did: a window that closes once its task is confirmed must know first
+    /// that a warning about saving that very receipt is waiting to be shown.
+    #[test]
+    fn a_warning_from_the_server_exchange_is_told_before_what_it_changed() {
+        use qf_core::sync::{Id, ReceiptOutcome, Settlement};
+        let dir = temp_dir("announce");
+        let service = service(&dir);
+        let heard = Rc::new(RefCell::new(Vec::new()));
+        let log = |name: &'static str| {
+            let heard = heard.clone();
+            move || heard.borrow_mut().push(name)
+        };
+        service.on_change(log("tasks"));
+        service.on_status_change(log("status"));
+        let settled = log("settled");
+        service.on_settled(move |_| settled());
+        let warned = log("warning");
+        service.on_problem(move |_| warned());
+        service.announce(
+            Changes {
+                tasks: true,
+                settings: false,
+                status: true,
+            },
+            qf_sync::WorkerUpdate {
+                settlement: Some(Settlement {
+                    command: Id::new_v4(),
+                    outcome: ReceiptOutcome::Applied { revision: 1 },
+                }),
+                warning: Some("the receipt was saved, but not durably".into()),
+            },
+        );
+        assert_eq!(*heard.borrow(), ["warning", "tasks", "status", "settled"]);
         fs::remove_dir_all(dir).unwrap();
     }
 
