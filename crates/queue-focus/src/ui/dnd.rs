@@ -102,10 +102,11 @@ pub(super) fn task_drag_source() -> gtk::DragSource {
             source.set_icon(Some(&pick_up(&widget)), 0, 0);
         }
     });
-    drag.connect_drag_end(|source, _, _| {
-        if let Some(widget) = source.widget() {
-            put_down(&widget);
-        }
+    drag.connect_drag_end(|source, _, _| match source.widget() {
+        Some(widget) => put_down(&widget),
+        // A rebuild may have taken the row away mid-drag; what the drag left
+        // behind still goes.
+        None => end_drag(),
     });
     drag
 }
@@ -130,6 +131,11 @@ pub(super) fn pick_up(widget: &gtk::Widget) -> gdk::Paintable {
 /// neither, and a line left pointing nowhere would outlive the drag.
 pub(super) fn put_down(widget: &gtk::Widget) {
     widget.remove_css_class("dragging");
+    end_drag();
+}
+
+/// Whatever ended the drag, nothing it was pointing at is promised any more.
+fn end_drag() {
     set_hover(None);
     unmark();
 }
@@ -238,31 +244,61 @@ fn anchor_at(list: &gtk::ListBox, y: f64) -> Option<gtk::ListBoxRow> {
     row.next_sibling().and_downcast::<gtk::ListBoxRow>()
 }
 
-/// What a target takes, given the task dragged: `None` until the drag has
-/// carried the id in.
-type Takes = Rc<dyn Fn(Option<u64>) -> bool>;
+/// How a target answers a drag over it at a height: by marking where the task
+/// would land and offering a move, or by marking nothing and offering none.
+type Answer = Rc<dyn Fn(&gtk::DropTarget, f64) -> gdk::DragAction>;
 
-thread_local! {
-    /// The target the drag is over, by what it takes, and the task dragged.
-    /// What it takes can change while the pointer is held still — sync going
-    /// stale — and the promise its mark makes has to go then, not at the
-    /// pointer's next move.
-    static HOVER: RefCell<Option<(Takes, Option<u64>)>> = const { RefCell::new(None) };
+/// The target a drag is over, where, and how it answers.
+struct Hover {
+    target: glib::WeakRef<gtk::DropTarget>,
+    y: f64,
+    answer: Answer,
 }
 
-fn set_hover(hover: Option<(Takes, Option<u64>)>) {
+thread_local! {
+    /// The target the drag is over. Its answer can change while the pointer
+    /// is held still — sync going stale, or coming back — and GTK asks again
+    /// only when the pointer moves, so a change of status asks for it.
+    static HOVER: RefCell<Option<Hover>> = const { RefCell::new(None) };
+}
+
+fn set_hover(hover: Option<Hover>) {
     HOVER.with(|h| *h.borrow_mut() = hover);
 }
 
-/// Ask the target the drag is over again whether it takes the drag, and take
-/// its mark away if it no longer does. The drop would be refused anyway; the
-/// pointer's own look follows at its next move.
-pub(super) fn recheck_hover() {
-    let hover = HOVER.with(|h| h.borrow().clone());
-    if let Some((takes, dragged)) = hover {
-        if !takes(dragged) {
-            unmark();
+/// Forget the hover if it is over `target`. A target's leave or drop must not
+/// forget another's: the pointer can be over a new one by then.
+fn leave_hover(target: &gtk::DropTarget) {
+    HOVER.with(|h| {
+        let mut hover = h.borrow_mut();
+        if hover
+            .as_ref()
+            .is_some_and(|h| h.target.upgrade().as_ref() == Some(target))
+        {
+            *hover = None;
         }
+    });
+}
+
+/// Ask the target a drag is over to answer again, as if the pointer had
+/// moved, and tell the drag: its mark and the pointer's look follow, either
+/// way.
+pub(super) fn recheck_hover() {
+    let hover = HOVER.with(|h| {
+        h.borrow()
+            .as_ref()
+            .map(|h| (h.target.upgrade(), h.y, h.answer.clone()))
+    });
+    let Some((target, y, answer)) = hover else {
+        return;
+    };
+    let Some(target) = target else {
+        set_hover(None);
+        return;
+    };
+    let action = answer(&target, y);
+    if let Some(drop) = target.current_drop() {
+        drop.status(action, action);
     }
 }
 
@@ -278,39 +314,45 @@ fn drop_target(
     // Read the id while the pointer is still moving, so the feedback can tell
     // which row the drag came from, and whether it can land here at all.
     target.set_preload(true);
-    let takes: Takes = Rc::new(takes);
-    // The pointer coming in and moving over: GTK would offer a move on
-    // entering whatever the target takes, so both ask.
-    let over = {
+    let takes = Rc::new(takes);
+    let answer: Answer = {
         let takes = takes.clone();
-        move |t: &gtk::DropTarget, y: f64| {
+        Rc::new(move |t: &gtk::DropTarget, y: f64| {
             let dragged = t.value().and_then(|v| v.get::<u64>().ok());
             if !takes(dragged) {
                 // Nothing to promise: no mark, and a pointer that says so.
-                set_hover(None);
                 unmark();
                 return gdk::DragAction::empty();
             }
-            set_hover(Some((takes.clone(), dragged)));
             if let Some(w) = t.widget() {
                 highlight.show(&w, y, dragged);
             }
             gdk::DragAction::MOVE
-        }
+        })
+    };
+    // The pointer coming in and moving over: GTK would offer a move on
+    // entering whatever the target takes, so both ask.
+    let over = move |t: &gtk::DropTarget, y: f64| {
+        set_hover(Some(Hover {
+            target: t.downgrade(),
+            y,
+            answer: answer.clone(),
+        }));
+        answer(t, y)
     };
     let over = Rc::new(over);
     let entering = over.clone();
     target.connect_enter(move |t, _x, y| entering(t, y));
     target.connect_motion(move |t, _x, y| over(t, y));
-    target.connect_leave(|_| {
-        set_hover(None);
+    target.connect_leave(|t| {
+        leave_hover(t);
         unmark();
     });
     target.connect_drop(
         move |t, value, _x, y| match (value.get::<u64>(), t.widget()) {
             (Ok(id), Some(w)) => {
                 // A drop emits no leave of its own.
-                set_hover(None);
+                leave_hover(t);
                 unmark();
                 takes(Some(id)) && f(id, w, y)
             }

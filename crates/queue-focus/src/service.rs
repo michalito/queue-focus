@@ -25,7 +25,8 @@ type Listener = Rc<dyn Fn()>;
 type Problem = Rc<dyn Fn(&str)>;
 /// Puts one flash on the bus.
 type Emitter = Rc<dyn Fn(&FlashEvent)>;
-type Settled = Rc<dyn Fn(&Settlement)>;
+/// Told a receipt, and what the exchange that brought it had to say.
+type Settled = Rc<dyn Fn(&Settlement, Option<&str>)>;
 
 pub struct Service {
     engine: RefCell<Engine>,
@@ -139,12 +140,21 @@ impl Service {
         result
     }
 
-    /// Tell the listeners what a request came to. What the exchange with the
-    /// sync server had to say is told first: a listener about to act on what
-    /// it did — a window closing once its task is confirmed, say — then knows
-    /// there is a warning to show first.
-    fn announce(&self, changes: Changes, update: qf_sync::WorkerUpdate) {
-        self.report(update.warning);
+    /// Tell the listeners what a request came to. A warning that came with
+    /// a receipt belongs to it, and goes to the receipt's listeners with it:
+    /// the window that sent the command tells it over itself, before it
+    /// acts on the receipt. Any other warning is told first, so a listener
+    /// about to act on what the exchange did knows there is one to show.
+    pub(crate) fn announce(&self, changes: Changes, update: qf_sync::WorkerUpdate) {
+        let qf_sync::WorkerUpdate {
+            settlement,
+            warning,
+        } = update;
+        let (receipt, warning) = match settlement {
+            Some(settlement) => (Some((settlement, warning)), None),
+            None => (None, warning),
+        };
+        self.report(warning);
         if changes.tasks {
             notify(&self.changed);
         }
@@ -154,10 +164,10 @@ impl Service {
         if changes.status {
             notify(&self.status_changed);
         }
-        if let Some(settlement) = update.settlement {
+        if let Some((settlement, warning)) = receipt {
             let listeners = self.settled.borrow().clone();
             for listener in listeners {
-                listener(&settlement);
+                listener(&settlement, warning.as_deref());
             }
         }
     }
@@ -213,7 +223,7 @@ impl Service {
         self.status_changed.borrow_mut().push(Rc::new(f));
     }
 
-    pub fn on_settled(&self, f: impl Fn(&Settlement) + 'static) {
+    pub fn on_settled(&self, f: impl Fn(&Settlement, Option<&str>) + 'static) {
         self.settled.borrow_mut().push(Rc::new(f));
     }
 
@@ -268,10 +278,10 @@ impl Service {
 }
 
 /// What one request changed.
-struct Changes {
-    tasks: bool,
-    settings: bool,
-    status: bool,
+pub(crate) struct Changes {
+    pub(crate) tasks: bool,
+    pub(crate) settings: bool,
+    pub(crate) status: bool,
 }
 
 fn notify(listeners: &RefCell<Vec<Listener>>) {
@@ -436,39 +446,53 @@ mod tests {
     }
 
     /// What an exchange with the sync server said is told before what it
-    /// did: a window that closes once its task is confirmed must know first
-    /// that a warning about saving that very receipt is waiting to be shown.
+    /// did, and a warning that came with a receipt goes with the receipt, to
+    /// whoever sent its command, rather than to everyone.
     #[test]
-    fn a_warning_from_the_server_exchange_is_told_before_what_it_changed() {
+    fn an_exchange_s_warning_is_told_first_or_with_its_receipt() {
         use qf_core::sync::{Id, ReceiptOutcome, Settlement};
         let dir = temp_dir("announce");
         let service = service(&dir);
         let heard = Rc::new(RefCell::new(Vec::new()));
         let log = |name: &'static str| {
             let heard = heard.clone();
-            move || heard.borrow_mut().push(name)
+            move || heard.borrow_mut().push(name.to_string())
         };
         service.on_change(log("tasks"));
         service.on_status_change(log("status"));
-        let settled = log("settled");
-        service.on_settled(move |_| settled());
+        let receipts = heard.clone();
+        service.on_settled(move |_, warning| {
+            receipts
+                .borrow_mut()
+                .push(format!("settled {}", warning.unwrap_or("-")));
+        });
         let warned = log("warning");
         service.on_problem(move |_| warned());
+        let changes = || Changes {
+            tasks: true,
+            settings: false,
+            status: true,
+        };
         service.announce(
-            Changes {
-                tasks: true,
-                settings: false,
-                status: true,
+            changes(),
+            qf_sync::WorkerUpdate {
+                settlement: None,
+                warning: Some("not durably".into()),
             },
+        );
+        assert_eq!(*heard.borrow(), ["warning", "tasks", "status"]);
+        heard.borrow_mut().clear();
+        service.announce(
+            changes(),
             qf_sync::WorkerUpdate {
                 settlement: Some(Settlement {
                     command: Id::new_v4(),
                     outcome: ReceiptOutcome::Applied { revision: 1 },
                 }),
-                warning: Some("the receipt was saved, but not durably".into()),
+                warning: Some("not durably".into()),
             },
         );
-        assert_eq!(*heard.borrow(), ["warning", "tasks", "status", "settled"]);
+        assert_eq!(*heard.borrow(), ["tasks", "status", "settled not durably"]);
         fs::remove_dir_all(dir).unwrap();
     }
 

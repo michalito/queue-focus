@@ -173,9 +173,9 @@ impl Ui {
             }
         });
         let weak = Rc::downgrade(&ui);
-        service.on_settled(move |settlement| {
+        service.on_settled(move |settlement, warning| {
             if let Some(ui) = weak.upgrade() {
-                ui.settle(settlement);
+                ui.settle(settlement, warning);
             }
         });
         // A setting changed here, or from another client over D-Bus: put the
@@ -196,10 +196,12 @@ impl Ui {
                 ui.tell("Queue Focus needs attention", message);
             }
         });
-        // The clocks move with the service's second, while anyone can see them.
+        // The clocks move with the service's second, while anyone can see
+        // them; and a receipt whose event was missed is found in the status.
         let weak = Rc::downgrade(&ui);
         service.on_tick(move || {
             if let Some(ui) = weak.upgrade() {
+                ui.settle_from_status();
                 if ui.main.get().is_some_and(|m| m.window.is_visible()) {
                     ui.tick();
                 }
@@ -345,7 +347,7 @@ impl Ui {
     }
 
     /// Wait on a command this window sent; an entry that sent it is locked
-    /// until its receipt. The status is read again at once, which settles a
+    /// until its receipt. The status is read at once, which settles a
     /// receipt that came before the wait began.
     fn wait(&self, command: Id, waiter: Waiter<gtk::Entry>) {
         if let Waiter::Add { entry, .. } = &waiter {
@@ -353,6 +355,23 @@ impl Ui {
         }
         self.waits.borrow_mut().wait(command, waiter);
         self.update_sync_status();
+        self.settle_from_status();
+    }
+
+    /// Settle what the status's last receipt names. Receipts come as events,
+    /// with what the exchange that brought them had to say; the status keeps
+    /// the last one, and nothing else, for a wait that began after its event
+    /// or missed it. So it is read only then, never while an event may be on
+    /// its way: the status changes in the same exchange, a moment before.
+    fn settle_from_status(&self) {
+        let settlement = self
+            .service
+            .engine()
+            .sync_status()
+            .and_then(|s| s.last_focus_settlement.clone());
+        if let Some(settlement) = settlement {
+            self.settle(&settlement, None);
+        }
     }
 
     /// Mark a task done. Only completing the current task pulls the head of
@@ -412,11 +431,18 @@ impl Ui {
     }
 
     /// Tell what the server decided about a change this window sent, the
-    /// first time either way says so. A refusal is told. An entry it locked
-    /// is given back first, so the alert hands the keyboard back to it: then
-    /// cleared when its task was added and it still holds what was sent.
-    fn settle(&self, settlement: &Settlement) {
+    /// first time either way says so, and what came with the receipt. A
+    /// refusal is told. An entry it locked is given back first, so an alert
+    /// hands the keyboard back to it: then cleared when its task was added
+    /// and it still holds what was sent. A warning goes over the window that
+    /// sent the change, before that window, its task added, can go.
+    fn settle(&self, settlement: &Settlement, warning: Option<&str>) {
+        const WARNING: &str = "Queue Focus needs attention";
         let Some(waiter) = self.waits.borrow_mut().settle(settlement) else {
+            // Not this window's change; what came with it is still told.
+            if let Some(warning) = warning {
+                self.alert(WARNING, warning);
+            }
             return;
         };
         let refusal = match &settlement.outcome {
@@ -425,6 +451,9 @@ impl Ui {
         };
         match waiter {
             Waiter::Change => {
+                if let Some(warning) = warning {
+                    self.alert(WARNING, warning);
+                }
                 if let Some(reason) = refusal {
                     self.alert("Shared change was not applied", &reason);
                 }
@@ -435,9 +464,12 @@ impl Ui {
                 focused,
             } => {
                 unlock(&entry, focused);
+                // Over the window it was typed in, not whichever shows.
+                let window = entry.root().and_downcast::<gtk::Window>();
+                if let Some(warning) = warning {
+                    self.alert_over(window.as_ref(), WARNING, warning);
+                }
                 if let Some(reason) = refusal {
-                    // Over the window it was typed in, not whichever shows.
-                    let window = entry.root().and_downcast::<gtk::Window>();
                     self.alert_over(window.as_ref(), "Shared task was not added", &reason);
                 } else if entry.text() == text {
                     entry.set_text("");
@@ -495,10 +527,6 @@ impl Ui {
         }
         self.set_focus_controls_enabled(self.focus_available());
         dnd::recheck_hover();
-        // The settlement event can be missed; the status keeps the last one.
-        if let Some(settlement) = status.and_then(|s| s.last_focus_settlement) {
-            self.settle(&settlement);
-        }
     }
 }
 

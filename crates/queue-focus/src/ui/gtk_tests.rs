@@ -921,7 +921,7 @@ fn receipts_settle_what_the_window_sent() {
     let window = main_of(&ui).window.clone();
     let alerted = |heading: &str| has_label(&window, heading);
     let received = |command: Id, outcome: ReceiptOutcome| {
-        ui.settle(&Settlement { command, outcome });
+        ui.settle(&Settlement { command, outcome }, None);
         settle();
     };
     let refused = || ReceiptOutcome::Rejected {
@@ -1493,8 +1493,61 @@ fn a_shared_queue_takes_drops_and_adds_the_server_decides() {
         !hero.has_css_class("drop-into"),
         "the promise is taken back"
     );
-    hero_target.emit_by_name::<()>("leave", &[]);
     until("the pause's receipt", &|| ui.waits.borrow().len() == 0);
+    // And once the change has gone through and the view is fresh, it can be
+    // promised again, still without the pointer moving.
+    until("the promise made again", &|| {
+        hero.has_css_class("drop-into")
+    });
+    hero_target.emit_by_name::<()>("leave", &[]);
+    assert!(!hero.has_css_class("drop-into"));
+
+    // A receipt that comes with a warning about saving it is told over the
+    // window that sent its command, even with the main window open, and
+    // before that window, its task added, would go. The event tells it: the
+    // status, which changes a moment before in the same exchange and names
+    // the same command, settles nothing then.
+    ui.quick_add_dialog();
+    settle();
+    let quick = ui.quick.get().unwrap();
+    let last = service
+        .engine()
+        .sync_status()
+        .and_then(|s| s.last_focus_settlement.clone())
+        .unwrap();
+    quick.entry.set_text("warned");
+    ui.waits.borrow_mut().wait(
+        last.command,
+        Waiter::Add {
+            entry: quick.entry.clone(),
+            text: "warned".into(),
+            focused: false,
+        },
+    );
+    lock(&quick.entry);
+    service.announce(
+        crate::service::Changes {
+            tasks: false,
+            settings: false,
+            status: true,
+        },
+        qf_sync::WorkerUpdate {
+            settlement: Some(last),
+            warning: Some("The receipt was saved, but not durably.".into()),
+        },
+    );
+    settle();
+    assert!(
+        window.visible_dialog().is_none(),
+        "not over the main window"
+    );
+    assert!(quick.alerting(), "over the quick add window");
+    assert!(quick.window.is_visible(), "which stays for it");
+    assert_eq!(quick.entry.text(), "", "its task added");
+    assert_eq!(ui.waits.borrow().len(), 0);
+    quick.window.close();
+    settle();
+    assert_eq!(visible_toplevels(), 1);
 
     // An add to Now locks its entry until the receipt, then clears it and
     // gives it the keyboard back.
