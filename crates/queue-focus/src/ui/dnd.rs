@@ -266,18 +266,21 @@ fn set_hover(hover: Option<Hover>) {
     HOVER.with(|h| *h.borrow_mut() = hover);
 }
 
-/// Forget the hover if it is over `target`. A target's leave or drop must not
-/// forget another's: the pointer can be over a new one by then.
-fn leave_hover(target: &gtk::DropTarget) {
+/// Forget the hover if it is over `target`, and answer whether the mark is
+/// `target`'s to take away. A target's leave must not undo another's: the
+/// pointer can be over a new one, and its mark drawn, by then.
+fn leave_hover(target: &gtk::DropTarget) -> bool {
     HOVER.with(|h| {
         let mut hover = h.borrow_mut();
-        if hover
-            .as_ref()
-            .is_some_and(|h| h.target.upgrade().as_ref() == Some(target))
-        {
+        let owner = match hover.as_ref() {
+            None => true,
+            Some(h) => h.target.upgrade().as_ref() == Some(target),
+        };
+        if owner {
             *hover = None;
         }
-    });
+        owner
+    })
 }
 
 /// Ask the target a drag is over to answer again, as if the pointer had
@@ -345,8 +348,9 @@ fn drop_target(
     target.connect_enter(move |t, _x, y| entering(t, y));
     target.connect_motion(move |t, _x, y| over(t, y));
     target.connect_leave(|t| {
-        leave_hover(t);
-        unmark();
+        if leave_hover(t) {
+            unmark();
+        }
     });
     target.connect_drop(
         move |t, value, _x, y| match (value.get::<u64>(), t.widget()) {

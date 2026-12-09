@@ -168,8 +168,23 @@ impl Ui {
         });
         let weak = Rc::downgrade(&ui);
         service.on_status_change(move || {
-            if let Some(ui) = weak.upgrade() {
-                ui.update_sync_status();
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
+            ui.update_sync_status();
+            // The settlement event can be missed; the status keeps the last
+            // receipt. One this window waits on is taken now, before a later
+            // one can replace it, and settled once this dispatch is done: a
+            // receipt that comes as an event in the same exchange, with what
+            // that exchange had to say, settles first, and this then finds
+            // nothing waiting.
+            if let Some(settlement) = ui.status_receipt() {
+                let weak = weak.clone();
+                glib::idle_add_local_once(move || {
+                    if let Some(ui) = weak.upgrade() {
+                        ui.settle(&settlement, None);
+                    }
+                });
             }
         });
         let weak = Rc::downgrade(&ui);
@@ -196,12 +211,10 @@ impl Ui {
                 ui.tell("Queue Focus needs attention", message);
             }
         });
-        // The clocks move with the service's second, while anyone can see
-        // them; and a receipt whose event was missed is found in the status.
+        // The clocks move with the service's second, while anyone can see them.
         let weak = Rc::downgrade(&ui);
         service.on_tick(move || {
             if let Some(ui) = weak.upgrade() {
-                ui.settle_from_status();
                 if ui.main.get().is_some_and(|m| m.window.is_visible()) {
                     ui.tick();
                 }
@@ -355,23 +368,26 @@ impl Ui {
         }
         self.waits.borrow_mut().wait(command, waiter);
         self.update_sync_status();
-        self.settle_from_status();
+        // Its event has gone by already, so nothing else will settle it.
+        if let Some(settlement) = self.status_receipt() {
+            self.settle(&settlement, None);
+        }
     }
 
-    /// Settle what the status's last receipt names. Receipts come as events,
-    /// with what the exchange that brought them had to say; the status keeps
-    /// the last one, and nothing else, for a wait that began after its event
-    /// or missed it. So it is read only then, never while an event may be on
-    /// its way: the status changes in the same exchange, a moment before.
-    fn settle_from_status(&self) {
+    /// The receipt the status keeps, when this window waits on its command.
+    /// Receipts come as events, with what the exchange that brought them had
+    /// to say; the status keeps the last one, and nothing else, for a wait
+    /// that missed its event or began after it.
+    fn status_receipt(&self) -> Option<Settlement> {
         let settlement = self
             .service
             .engine()
             .sync_status()
-            .and_then(|s| s.last_focus_settlement.clone());
-        if let Some(settlement) = settlement {
-            self.settle(&settlement, None);
-        }
+            .and_then(|s| s.last_focus_settlement.clone())?;
+        self.waits
+            .borrow()
+            .waits_on(settlement.command)
+            .then_some(settlement)
     }
 
     /// Mark a task done. Only completing the current task pulls the head of

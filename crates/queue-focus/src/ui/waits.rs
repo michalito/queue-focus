@@ -48,6 +48,11 @@ impl<E: PartialEq> Waits<E> {
         self.waiting.len()
     }
 
+    /// Whether a receipt for `command` would settle anything.
+    pub fn waits_on(&self, command: Id) -> bool {
+        self.waiting.iter().any(|(c, _)| *c == command)
+    }
+
     /// Whether `entry` waits on a receipt, and so must not send again.
     pub fn holds(&self, entry: &E) -> bool {
         self.waiting

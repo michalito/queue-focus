@@ -653,6 +653,17 @@ fn drag_feedback() {
     assert!(!first.has_css_class("drop-before"));
     emit_leave(&now_header);
     assert!(!hero.has_css_class("drop-into"));
+    // A target's leave takes away only its own mark: the pointer can be over
+    // the next target, its mark drawn, before the last one hears it left.
+    emit_motion(&next, first_top);
+    assert!(first.has_css_class("drop-before"));
+    emit_leave(&now_header);
+    assert!(
+        first.has_css_class("drop-before"),
+        "not the heading's to take"
+    );
+    emit_leave(&next);
+    assert!(!first.has_css_class("drop-before"));
 
     // A row's top half means "in front of this one"; its bottom half means the
     // one after it. The line follows the pointer rather than piling up behind.
@@ -980,6 +991,18 @@ fn receipts_settle_what_the_window_sent() {
     // A receipt for a change sent from elsewhere is not this window's to tell.
     received(Id::new_v4(), refused());
     assert!(window.visible_dialog().is_none());
+    // What came with it still is: a warning about saving it, as before
+    // receipts carried their warnings.
+    ui.settle(
+        &Settlement {
+            command: Id::new_v4(),
+            outcome: ReceiptOutcome::Applied { revision: 1 },
+        },
+        Some("The receipt was saved, but not durably."),
+    );
+    settle();
+    assert!(alerted("Queue Focus needs attention"));
+    close_alert(&window);
 
     // A refused add keeps its draft, and the entry has the keyboard back by
     // the time the alert closes: a key typed then edits the draft rather than
@@ -1548,6 +1571,40 @@ fn a_shared_queue_takes_drops_and_adds_the_server_decides() {
     quick.window.close();
     settle();
     assert_eq!(visible_toplevels(), 1);
+
+    // A receipt whose event never came is found in the status as it
+    // changes, and settled once the exchange that changed it is done.
+    let last = service
+        .engine()
+        .sync_status()
+        .and_then(|s| s.last_focus_settlement.clone())
+        .unwrap();
+    entry.set_text("missed");
+    ui.waits.borrow_mut().wait(
+        last.command,
+        Waiter::Add {
+            entry: entry.clone(),
+            text: "missed".into(),
+            focused: false,
+        },
+    );
+    lock(&entry);
+    service.announce(
+        crate::service::Changes {
+            tasks: false,
+            settings: false,
+            status: true,
+        },
+        qf_sync::WorkerUpdate::default(),
+    );
+    assert!(
+        !entry.is_sensitive(),
+        "settled after the exchange, not in it"
+    );
+    settle();
+    assert!(entry.is_sensitive());
+    assert_eq!(entry.text(), "");
+    assert_eq!(ui.waits.borrow().len(), 0);
 
     // An add to Now locks its entry until the receipt, then clears it and
     // gives it the keyboard back.
