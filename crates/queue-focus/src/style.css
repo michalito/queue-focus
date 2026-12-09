@@ -178,6 +178,8 @@ popover.shortcuts-pop > contents {
 
 /* ---- rows ---------------------------------------------------------- */
 
+/* No padding: an insertion line is reckoned to be painted where a row's
+   content starts, inside any hairline above it (dnd::LineAt::Top). */
 .task-row {
   padding: 0;
 }

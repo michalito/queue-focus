@@ -1,5 +1,5 @@
 //! Run with `make test-ui`: a real GTK window on a private X display.
-use super::dnd::{pick_up, put_down, still_picture, unmark, Highlight};
+use super::dnd::{pick_up, put_down, reckoned_band, still_picture, unmark, Highlight};
 use super::tasks::{RowStyle, TaskPage};
 use super::widgets::row_id;
 use super::*;
@@ -292,6 +292,66 @@ fn board_lines_are_inset(window: &adw::ApplicationWindow, list: &gtk::ListBox) {
     }
     window.remove_css_class("tag-personal");
     settle();
+}
+
+/// Each insertion line in `list` is painted in the very band the drag reckons
+/// it in when it asks whether the line is in sight: under the hairline above
+/// a Board row, and at the foot of the list.
+fn lines_are_painted_where_reckoned(list: &gtk::ListBox) {
+    let marks: Vec<(gtk::Widget, &str)> = (0..2)
+        .map(|i| (list.row_at_index(i).unwrap().upcast(), "drop-before"))
+        .chain([(list.clone().upcast(), "drop-end")])
+        .collect();
+    for (widget, class) in marks {
+        let (before, width, height) = picture_pixels(list);
+        widget.add_css_class(class);
+        settle();
+        let (after, _, _) = picture_pixels(list);
+        widget.remove_css_class(class);
+        settle();
+        let x = width / 2;
+        let at = |y: usize| (y * width + x) * 4..(y * width + x) * 4 + 4;
+        let painted: Vec<usize> = (0..height)
+            .filter(|&y| before[at(y)] != after[at(y)])
+            .collect();
+        let (top, bottom) = reckoned_band(&widget, class, list.upcast_ref()).unwrap();
+        let reckoned: Vec<usize> = (top as usize..bottom as usize).collect();
+        assert_eq!(painted, reckoned, "{class} on {}", widget.type_());
+    }
+}
+
+/// A row scrolled up against its view's top edge — past it, by the hairline
+/// Board draws above the row — shows its whole line: a drag over it is
+/// promised the place.
+fn promise_at_the_top_edge(list: &gtk::ListBox, row: i32) {
+    let view = list
+        .ancestor(gtk::ScrolledWindow::static_type())
+        .and_downcast::<gtk::ScrolledWindow>()
+        .unwrap();
+    let viewport = view.child().unwrap();
+    let content = viewport
+        .downcast_ref::<gtk::Viewport>()
+        .and_then(gtk::Viewport::child)
+        .unwrap();
+    let adjustment = view.vadjustment();
+    adjustment.set_value(0.0);
+    settle();
+    let row = list.row_at_index(row).unwrap();
+    let origin = gtk::graphene::Point::zero();
+    let inside = row.compute_point(&content, &origin).unwrap().y();
+    let border = row.compute_bounds(&content).unwrap().y();
+    assert!(inside > border, "the row draws a hairline above its line");
+    adjustment.set_value(f64::from(inside));
+    settle();
+    assert!(
+        row.compute_bounds(&viewport).unwrap().y() < 0.0,
+        "the hairline is cut off"
+    );
+    let pointer = f64::from(row.compute_bounds(list).unwrap().y()) + 3.0;
+    let over = drop_target_of(list).emit_by_name::<gdk::DragAction>("motion", &[&0.0f64, &pointer]);
+    assert_eq!(over, gdk::DragAction::MOVE, "the line is in sight");
+    assert!(row.has_css_class("drop-before"));
+    emit_leave(list);
 }
 
 fn title_in(root: &impl IsA<gtk::Widget>, class: &str) -> gtk::Label {
@@ -652,6 +712,8 @@ fn drag_feedback() {
     let next = list(Bucket::Next);
     let window = main_of(&ui).window.clone();
     board_lines_are_inset(&window, &next);
+    lines_are_painted_where_reckoned(&next);
+    lines_are_painted_where_reckoned(&list(Bucket::Later));
     save_picture(&window, "board");
     let (first, second) = (next.row_at_index(0).unwrap(), next.row_at_index(1).unwrap());
     let band = |row: &gtk::ListBoxRow| {
@@ -1068,6 +1130,9 @@ fn drag_feedback() {
     ));
     // And none is made for a line that would be drawn out of sight.
     no_promise_past_the_edge(&next, 10);
+    // But a line in sight is promised, though the hairline above it is cut
+    // off.
+    promise_at_the_top_edge(&next, 10);
 
     // Changing the page forgets what was promised on the one left, however
     // the page changed — here as the switcher changes it — and a drop let go
@@ -1412,9 +1477,9 @@ fn menu_in(root: &impl IsA<gtk::Widget>) -> gtk::MenuButton {
 }
 
 /// Over the lower half of the row a list's view cuts through at its bottom
-/// edge, a drop would land before the next row, whose line lies just past the
-/// edge — four pixels, less than any padding a careless reckoning could lose
-/// — out of sight: no move is offered and nothing is marked.
+/// edge, a drop would land before the next row, whose line reaches past the
+/// edge — by one pixel, less than any border or padding a careless reckoning
+/// could lose — out of sight: no move is offered and nothing is marked.
 fn no_promise_past_the_edge(list: &gtk::ListBox, row: i32) {
     let view = list
         .ancestor(gtk::ScrolledWindow::static_type())
@@ -1426,6 +1491,14 @@ fn no_promise_past_the_edge(list: &gtk::ListBox, row: i32) {
     let bounds = |i: i32| list.row_at_index(i).unwrap().compute_bounds(list).unwrap();
     let (cut, next) = (bounds(row), bounds(row + 1));
     let next_top = f64::from(next.y());
+    // The line is painted where the row's content starts, under any hairline.
+    let line_top = f64::from(
+        list.row_at_index(row + 1)
+            .unwrap()
+            .compute_point(list, &gtk::graphene::Point::zero())
+            .unwrap()
+            .y(),
+    );
     let pointer = next_top - 10.0;
     assert!(
         pointer > f64::from(cut.y() + cut.height() / 2.0),
@@ -1438,10 +1511,14 @@ fn no_promise_past_the_edge(list: &gtk::ListBox, row: i32) {
                 .y(),
         )
     };
-    // Scroll so the next row's line lies four pixels past the bottom edge.
-    adjustment.set_value(adjustment.value() + shown(next_top) - (page + 4.0));
+    // Scroll so the next row's line reaches one pixel past the bottom edge.
+    adjustment.set_value(adjustment.value() + shown(line_top) - (page - 1.0));
     settle();
-    assert!(shown(next_top) > page, "the line lies past the edge");
+    assert_eq!(
+        shown(line_top) + 2.0,
+        page + 1.0,
+        "the line reaches a pixel past the edge"
+    );
     assert!(
         shown(pointer) < page,
         "the pointer is over what can be seen"
