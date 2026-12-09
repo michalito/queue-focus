@@ -61,6 +61,7 @@ fn real_widgets_drive_placement_drops_focus_and_drag_feedback() {
     drag_feedback();
     hero_dressing();
     entries_add_to_now_while_it_is_empty();
+    receipts_settle_what_the_window_sent();
 }
 
 /// Check the stylesheet with the real parser, then the actual widgets' colors:
@@ -393,7 +394,8 @@ fn placement_drops_and_focus() {
     emit_drop(&next_header, next, 0.0);
     assert_eq!(in_bucket(Bucket::Next), [queued, next]);
     ui.row_for(queued).unwrap().grab_focus();
-    ui.update(|s| s.move_to(queued, Bucket::Later, None))
+    ui.request(|s| s.move_to(queued, Bucket::Later, None))
+        .done()
         .unwrap();
     assert_eq!(ui.focused_row().as_ref().and_then(row_id), Some(next));
     ui.set_later_open(true);
@@ -445,13 +447,15 @@ fn placement_drops_and_focus() {
     assert_eq!(section(Page::Board, Bucket::Next).text(), "3");
     assert_eq!(section(Page::Board, Bucket::Side).text(), "0");
     // Moving the current task out leaves Now empty; nothing is pulled in.
-    ui.update(|s| s.move_to(side, Bucket::Side, None)).unwrap();
+    ui.request(|s| s.move_to(side, Bucket::Side, None))
+        .done()
+        .unwrap();
     settle();
     assert!(service.store().current().is_none());
     assert_eq!(section(Page::Board, Bucket::Now).text(), "0");
     assert_eq!(rendered_ids(), [side, queued, next, current, later]);
     ui.row_for(side).unwrap().grab_focus();
-    ui.update(|s| s.remove(side)).unwrap();
+    ui.request(|s| s.remove(side)).done().unwrap();
     assert_eq!(rendered_ids(), [queued, next, current, later]);
     // Side led the page, so focus falls to whatever took its place.
     assert_eq!(ui.focused_row().as_ref().and_then(row_id), Some(queued));
@@ -531,7 +535,9 @@ fn hero_dressing() {
     settle();
     assert!(offers_tooltip(&title_in(&band, "current-title")));
     ui.set_page(Page::Board);
-    ui.update(|s| s.rename(queued_id, "queued")).unwrap();
+    ui.request(|s| s.rename(queued_id, "queued"))
+        .done()
+        .unwrap();
     settle();
     let title = title_in(&card, "current-title");
     assert_eq!(title.text(), long_title);
@@ -550,7 +556,7 @@ fn hero_dressing() {
     let current = service.store().current().unwrap().id;
     assert_eq!(drag_payload(&card), Some(current));
     let queued = service.store().in_bucket(Bucket::Next).next().unwrap().id;
-    ui.update(|s| s.promote(queued)).unwrap();
+    ui.request(|s| s.promote(queued)).done().unwrap();
     settle();
     assert_eq!(drag_payload(&card), Some(queued));
     let side_header = ui
@@ -830,7 +836,7 @@ fn drag_feedback() {
     assert!(!hero.has_css_class("drop-into"));
 
     // With no current task the heading still rings the hero, and fills it.
-    ui.update(|s| s.remove(to_now)).unwrap();
+    ui.request(|s| s.remove(to_now)).done().unwrap();
     settle();
     assert!(row_id(&hero).is_none());
     emit_motion(&now_header, 0.0);
@@ -880,7 +886,7 @@ fn entries_add_to_now_while_it_is_empty() {
 
     // Now emptied by hand: the quick add window fills it the same way.
     let first = service.store().current().unwrap().id;
-    ui.update(|s| s.remove(first)).unwrap();
+    ui.request(|s| s.remove(first)).done().unwrap();
     assert!(service.store().current().is_none());
     ui.quick_add_dialog();
     settle();
@@ -894,6 +900,122 @@ fn entries_add_to_now_while_it_is_empty() {
     assert_eq!(titles(Bucket::Side), ["fourth"]);
 
     ui.win.borrow().as_ref().unwrap().destroy();
+    ui.quick.borrow().as_ref().unwrap().0.destroy();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A change sent to the sync server is decided later, and its receipt comes
+/// as an event and again in every status after. No server runs here, so the
+/// window is handed the waits and receipts a shared queue would produce.
+fn receipts_settle_what_the_window_sent() {
+    use qf_core::sync::{Id, ReceiptOutcome, Rejection, Settlement};
+    let dir = std::env::temp_dir().join(format!("qf-receipts-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (service, _) = crate::service::Service::open_in(&dir).unwrap();
+    service
+        .update(|s| {
+            s.add("current", Bucket::Now, None);
+            s.add("queued", Bucket::Next, None);
+        })
+        .unwrap();
+    let app = adw::Application::builder()
+        .application_id("org.queuefocus.ReceiptTest")
+        .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(None::<&gtk::gio::Cancellable>).unwrap();
+    let ui = Ui::new(app, service.clone());
+    ui.show(Page::Queue);
+    settle();
+    let window = ui.win.borrow().as_ref().unwrap().clone();
+    let alerted = |heading: &str| has_label(&window, heading);
+    let received = |command: Id, outcome: ReceiptOutcome| {
+        ui.settle(&Settlement { command, outcome });
+        settle();
+    };
+    let refused = || ReceiptOutcome::Rejected {
+        reason: Rejection::Conflict,
+    };
+
+    // Rebuilding replaces the rows, and the controls registered with them go
+    // too: a long-lived service does not collect one per row per change.
+    let registered = ui.focus_controls.borrow().len();
+    for _ in 0..3 {
+        ui.rebuild();
+    }
+    assert_eq!(ui.focus_controls.borrow().len(), registered);
+
+    // An entry whose task was sent stays locked until the receipt. Then it is
+    // cleared and given the keyboard back, which the lock took from it.
+    let entry = ui.entry.borrow().clone().unwrap();
+    entry.set_text("shared add !now");
+    entry.grab_focus();
+    settle();
+    let command = Id::new_v4();
+    ui.waits.borrow_mut().wait(
+        command,
+        Waiter::Add {
+            entry: entry.clone(),
+            text: entry.text().into(),
+            focused: entry.state_flags().contains(gtk::StateFlags::FOCUS_WITHIN),
+        },
+    );
+    lock(&entry);
+    settle();
+    assert!(
+        GtkWindowExt::focus(&window).is_none(),
+        "the lock took the keyboard"
+    );
+    assert!(
+        !ui.submit(&entry, None),
+        "a locked entry does not send again"
+    );
+    received(command, ReceiptOutcome::Applied { revision: 1 });
+    assert!(entry.is_sensitive());
+    assert_eq!(entry.text(), "");
+    assert!(entry.state_flags().contains(gtk::StateFlags::FOCUS_WITHIN));
+    // The status repeats the receipt; it was told already.
+    entry.set_text("typed since");
+    received(command, ReceiptOutcome::Applied { revision: 1 });
+    assert_eq!(entry.text(), "typed since");
+
+    // A refused change made with a button or a key is told once.
+    let command = Id::new_v4();
+    ui.waits.borrow_mut().wait(command, Waiter::Change);
+    received(command, refused());
+    assert!(alerted("Shared change was not applied"));
+    // A receipt for a change sent from elsewhere is not this window's to tell.
+    received(Id::new_v4(), refused());
+
+    // A refusal that comes while no window shows waits for the next one, and
+    // the quick add window keeps its draft for another try.
+    ui.quick_add_dialog();
+    settle();
+    let quick = ui.quick.borrow().as_ref().unwrap().1.clone();
+    quick.set_text("draft !now");
+    let command = Id::new_v4();
+    ui.waits.borrow_mut().wait(
+        command,
+        Waiter::Add {
+            entry: quick.clone(),
+            text: quick.text().into(),
+            focused: false,
+        },
+    );
+    lock(&quick);
+    ui.hide();
+    received(command, refused());
+    assert_eq!(quick.text(), "draft !now");
+    assert!(quick.is_sensitive());
+    assert_eq!(
+        ui.untold.borrow().len(),
+        1,
+        "kept for a window to show it in"
+    );
+    ui.quick_add_dialog();
+    settle();
+    assert!(ui.untold.borrow().is_empty(), "told once a window shows");
+
+    window.destroy();
     ui.quick.borrow().as_ref().unwrap().0.destroy();
     std::fs::remove_dir_all(dir).unwrap();
 }

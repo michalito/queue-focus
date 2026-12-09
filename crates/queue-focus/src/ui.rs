@@ -9,7 +9,7 @@
 use crate::service::SharedService;
 use adw::prelude::*;
 use gtk::{gdk, glib, pango};
-use qf_core::sync::{Id, ReceiptOutcome, Settlement};
+use qf_core::sync::{ReceiptOutcome, Settlement};
 use qf_core::{
     long_elapsed, Bucket, Engine, EngineError, FlashColor, Intensity, Settings, Submitted, Tag,
     Task, Theme, INTERVAL_MAX, INTERVAL_MIN, MAX_TITLE_CHARS,
@@ -22,7 +22,9 @@ mod gtk_tests;
 mod placement;
 mod styles;
 mod sync_settings;
+mod waits;
 use placement::{Destination, Focus, Placement, ORDER};
+use waits::{Waiter, Waits};
 
 const QUEUE_SIZE: (i32, i32) = (400, 640);
 const BOARD_SIZE: (i32, i32) = (1040, 640);
@@ -52,6 +54,34 @@ pub fn load_css() {
 
 /// Puts one stored setting into the control that shows it.
 type SettingsSync = Rc<dyn Fn(&Settings)>;
+
+/// What became of a request made in a window.
+enum Answer<R> {
+    /// Applied and saved: the queue shows it now.
+    Done(R),
+    /// Sent to the sync server, which decides; the window waits on it.
+    Sent,
+    /// Refused, or not saved. The user has been told why.
+    Refused,
+}
+
+impl<R> Answer<R> {
+    /// The value of a change that was applied.
+    fn done(self) -> Option<R> {
+        match self {
+            Answer::Done(value) => Some(value),
+            Answer::Sent | Answer::Refused => None,
+        }
+    }
+}
+
+impl Answer<bool> {
+    /// Whether a drop was taken: it moved the task, or it went to the server
+    /// to decide. Either way the drop is not handed back to GTK as failed.
+    fn accepted(self) -> bool {
+        matches!(self, Answer::Done(true) | Answer::Sent)
+    }
+}
 
 /// Force the window's colour scheme, or hand it back to the desktop.
 pub fn apply_theme(theme: Theme) {
@@ -210,8 +240,9 @@ pub struct Ui {
     syncing: Cell<bool>,
     /// The "next flash in …" line and the button beside it.
     countdown: RefCell<Option<(gtk::Label, gtk::Button)>>,
-    /// A settings failure waiting for a window to be shown in: heading, body.
-    pending_problem: RefCell<Option<(String, String)>>,
+    /// Alerts waiting for a window to be shown in: heading, body. The latest
+    /// of each heading is kept, in the order the headings first came.
+    untold: RefCell<Vec<(String, String)>>,
     lists: RefCell<Vec<BucketList>>,
     sections: RefCell<Vec<Section>>,
     rendered: RefCell<Placement>,
@@ -236,9 +267,10 @@ pub struct Ui {
     dirty: Cell<bool>,
     quick: RefCell<Option<(gtk::Window, gtk::Entry)>>,
     sync_labels: RefCell<Vec<glib::WeakRef<gtk::Label>>>,
-    /// Entries whose task waits for the server: the command, the entry, and
-    /// the text it held when sent. The entry stays disabled until it settles.
-    pending_adds: RefCell<Vec<(Id, gtk::Entry, String)>>,
+    /// The changes this window sent that wait for the sync server.
+    waits: RefCell<Waits<gtk::Entry>>,
+    /// The controls that change Now or its timer, which a shared queue only
+    /// offers while it can send such a change. Rebuilt with the rows.
     focus_controls: RefCell<Vec<glib::WeakRef<gtk::Widget>>>,
 }
 
@@ -256,7 +288,7 @@ impl Ui {
             settings_sync: RefCell::new(Vec::new()),
             syncing: Cell::new(false),
             countdown: RefCell::new(None),
-            pending_problem: RefCell::new(None),
+            untold: RefCell::new(Vec::new()),
             rendered: RefCell::new(Placement::default()),
             lists: RefCell::new(Vec::new()),
             sections: RefCell::new(Vec::new()),
@@ -272,7 +304,7 @@ impl Ui {
             dirty: Cell::new(false),
             quick: RefCell::new(None),
             sync_labels: RefCell::new(Vec::new()),
-            pending_adds: RefCell::new(Vec::new()),
+            waits: RefCell::new(Waits::default()),
             focus_controls: RefCell::new(Vec::new()),
         });
         let weak = Rc::downgrade(&ui);
@@ -290,7 +322,7 @@ impl Ui {
         let weak = Rc::downgrade(&ui);
         service.on_settled(move |settlement| {
             if let Some(ui) = weak.upgrade() {
-                ui.settle_add(settlement);
+                ui.settle(settlement);
             }
         });
         // A setting changed here, or from another client over D-Bus: put the
@@ -308,15 +340,16 @@ impl Ui {
                 // The service usually runs with no window at all, and the
                 // store only complains once per outage. Keep the message until
                 // there is somewhere to show it.
-                ui.queue_settings_problem("Queue Focus needs attention", message);
+                ui.tell("Queue Focus needs attention", message);
             }
         });
         let weak = Rc::downgrade(&ui);
-        glib::timeout_add_seconds_local(1, move || {
-            if let Some(ui) = weak.upgrade() {
+        glib::timeout_add_seconds_local(1, move || match weak.upgrade() {
+            Some(ui) => {
                 ui.tick();
+                glib::ControlFlow::Continue
             }
-            glib::ControlFlow::Continue
+            None => glib::ControlFlow::Break,
         });
         ui
     }
@@ -327,26 +360,34 @@ impl Ui {
         let win = self.window();
         self.set_page(page);
         win.present();
-        self.show_pending_problem();
+        self.show_untold();
     }
 
-    /// Keep a settings failure until there is a visible window for its alert.
-    /// The caller has already written the same failure to stderr.
-    pub fn queue_settings_problem(&self, heading: &str, message: &str) {
-        *self.pending_problem.borrow_mut() = Some((heading.into(), message.into()));
-        self.show_pending_problem();
-    }
-
-    /// Show a settings failure that happened while nobody was looking. It is
-    /// reported once, so it has to wait rather than be dropped.
-    fn show_pending_problem(&self) {
-        if self.visible_window().is_none() {
-            return;
+    /// Show an alert in the window the user is looking at, or keep it until
+    /// a window is shown: the service usually runs with none, and what it
+    /// has to say is said once. The caller has already written it to stderr.
+    pub fn tell(&self, heading: &str, message: &str) {
+        {
+            let mut untold = self.untold.borrow_mut();
+            match untold.iter_mut().find(|(h, _)| h == heading) {
+                Some((_, kept)) => *kept = message.into(),
+                None => untold.push((heading.into(), message.into())),
+            }
         }
-        let Some((heading, message)) = self.pending_problem.borrow_mut().take() else {
+        self.show_untold();
+    }
+
+    /// Show the alerts that came while nobody was looking.
+    fn show_untold(&self) {
+        let Some(win) = self.visible_window() else {
             return;
         };
-        self.show_alert(&heading, &message);
+        let untold = std::mem::take(&mut *self.untold.borrow_mut());
+        for (heading, message) in untold {
+            let dialog = adw::AlertDialog::new(Some(&heading), Some(&message));
+            dialog.add_response("ok", "OK");
+            dialog.present(Some(&win));
+        }
     }
 
     /// Hide if focused, otherwise bring the queue to the front.
@@ -373,63 +414,69 @@ impl Ui {
         }
     }
 
-    /// Run a request made in this window and report on it. Returns the value
-    /// of a change that was applied; `None` for one that was refused, or that
-    /// waits for the sync server.
-    fn update<R>(
+    /// Run a request made in this window and report on it. A change sent to
+    /// the sync server is waited on, so a refusal can be told when it comes.
+    fn request<R>(
         &self,
         f: impl FnOnce(&mut Engine) -> Result<Submitted<R>, EngineError>,
-    ) -> Option<R> {
-        self.report(self.service.request(f))
+    ) -> Answer<R> {
+        self.request_for(Waiter::Change, f)
+    }
+
+    /// As `request`, for a change that `waiter` waits on if it is sent.
+    fn request_for<R>(
+        &self,
+        waiter: Waiter<gtk::Entry>,
+        f: impl FnOnce(&mut Engine) -> Result<Submitted<R>, EngineError>,
+    ) -> Answer<R> {
+        let result = self.service.request(f);
+        if let Ok(Submitted::Pending(command)) = result {
+            self.waits.borrow_mut().wait(command, waiter);
+            // The sync line has already said so; the entries also lock.
+            self.update_sync_status();
+        }
+        self.report(result)
     }
 
     /// Mark a task done. Only completing the current task pulls the head of
     /// Next; either can be undone, from the top bar. A row that has already
     /// gone is not worth an alert.
     fn complete(&self, id: u64) {
-        match self.service.request(|e| e.complete(id)) {
-            Err(EngineError::InvalidArgument(_)) => {}
-            result => {
-                self.report(result);
-            }
+        if self.service.store().get(id).is_none() {
+            return;
         }
+        let _ = self.request(|e| e.complete(id));
     }
 
-    /// A failure to commit is an error the user must see; a change that
-    /// committed but may not be crash-safe is a warning. Both go to the
-    /// window the user is looking at, and always to stderr. A change sent to
-    /// the sync server is neither: the sync line says it is waiting.
-    fn report<R>(&self, result: Result<Submitted<R>, EngineError>) -> Option<R> {
+    /// A refusal or a failure to commit is an error the user must see; a
+    /// change that committed but may not be crash-safe is a warning. Both go
+    /// to the window the user is looking at, and always to stderr. A change
+    /// sent to the sync server is neither: the sync line says it is waiting.
+    fn report<R>(&self, result: Result<Submitted<R>, EngineError>) -> Answer<R> {
         match result {
             Ok(Submitted::Applied(outcome)) => {
                 let (value, warning) = outcome.into_parts();
                 if let Some(warning) = warning {
                     self.alert("Task change saved with a warning", &warning.to_string());
                 }
-                Some(value)
+                Answer::Done(value)
             }
-            Ok(Submitted::Pending(_)) => None,
-            Err(e) => {
-                self.alert("Could not safely save task changes", &e.to_string());
-                None
+            Ok(Submitted::Pending(_)) => Answer::Sent,
+            Err(EngineError::InvalidArgument(reason)) => {
+                self.alert("Could not change the task", &reason);
+                Answer::Refused
+            }
+            Err(EngineError::Persistence(error)) => {
+                self.alert("Could not safely save task changes", &error.to_string());
+                Answer::Refused
             }
         }
     }
 
+    /// Log a problem and tell the user about it.
     fn alert(&self, heading: &str, body: &str) {
         eprintln!("queue-focus: {heading}: {body}");
-        self.show_alert(heading, body);
-    }
-
-    /// The dialog on its own. Whoever has already logged the trouble uses this
-    /// so it is not written to the log twice.
-    fn show_alert(&self, heading: &str, body: &str) {
-        let Some(win) = self.visible_window() else {
-            return;
-        };
-        let dialog = adw::AlertDialog::new(Some(heading), Some(body));
-        dialog.add_response("ok", "OK");
-        dialog.present(Some(&win));
+        self.tell(heading, body);
     }
 
     /// A dialog presented on a hidden window is never seen: only offer visible ones.
@@ -454,7 +501,7 @@ impl Ui {
         if let Some((w, e)) = self.quick.borrow().as_ref() {
             w.present();
             e.grab_focus();
-            self.show_pending_problem();
+            self.show_untold();
             return;
         }
         let entry = gtk::Entry::builder()
@@ -505,7 +552,7 @@ impl Ui {
         *self.quick.borrow_mut() = Some((win.clone(), entry.clone()));
         win.present();
         entry.grab_focus();
-        self.show_pending_problem();
+        self.show_untold();
     }
 
     // ---- window construction ----------------------------------------
@@ -646,36 +693,31 @@ impl Ui {
 
     /// Add the entry's text (quick-add syntax): to `bucket`, or with none,
     /// where the engine puts such a task. Clears the entry on success. Text
-    /// with no title in it adds nothing, and is no error to show.
+    /// with no title in it adds nothing, and is no error to show. A task sent
+    /// to the sync server locks the entry until the server decides.
     fn submit(&self, e: &gtk::Entry, bucket: Option<Bucket>) -> bool {
-        if self
-            .pending_adds
-            .borrow()
-            .iter()
-            .any(|(_, entry, _)| entry == e)
-        {
+        if self.waits.borrow().holds(e) {
             return false;
         }
         let text = e.text().to_string();
         if qf_core::QuickAdd::parse(&text).is_none() {
             return false;
         }
-        match self.service.request(|engine| engine.add(&text, bucket)) {
-            Ok(Submitted::Pending(command)) => {
-                e.set_sensitive(false);
-                self.pending_adds
-                    .borrow_mut()
-                    .push((command, e.clone(), text));
-                self.update_sync_status();
+        let waiter = Waiter::Add {
+            entry: e.clone(),
+            text: text.clone(),
+            focused: e.state_flags().contains(gtk::StateFlags::FOCUS_WITHIN),
+        };
+        match self.request_for(waiter, |engine| engine.add(&text, bucket)) {
+            Answer::Done(_) => {
+                e.set_text("");
+                true
+            }
+            Answer::Sent => {
+                lock(e);
                 false
             }
-            result => {
-                let added = self.report(result).is_some();
-                if added {
-                    e.set_text("");
-                }
-                added
-            }
+            Answer::Refused => false,
         }
     }
 
@@ -731,39 +773,50 @@ impl Ui {
         });
         // The settlement event can be missed; the status keeps the last one.
         if let Some(settlement) = status.and_then(|s| s.last_focus_settlement) {
-            self.settle_add(&settlement);
+            self.settle(&settlement);
         }
     }
 
-    /// Give back an entry whose task the server has decided on: cleared when
-    /// it was added and still holds what was sent, kept when it was refused.
-    fn settle_add(&self, settlement: &Settlement) {
-        let mut matched = Vec::new();
-        self.pending_adds.borrow_mut().retain(|(id, entry, text)| {
-            if *id == settlement.command {
-                matched.push((entry.clone(), text.clone()));
-                false
-            } else {
-                true
-            }
-        });
-        for (entry, text) in matched {
-            entry.set_sensitive(true);
-            match &settlement.outcome {
-                ReceiptOutcome::Applied { .. } => {
-                    if entry.text().as_str() == text {
-                        entry.set_text("");
-                        if let Some((window, quick)) = self.quick.borrow().as_ref() {
-                            if *quick == entry {
-                                window.set_visible(false);
-                            }
-                        }
-                    }
+    /// Tell what the server decided about a change this window sent, the
+    /// first time either way says so. A refusal is told. An entry it locked
+    /// is given back: cleared when its task was added and it still holds
+    /// what was sent, and with the keyboard again if nothing took it since.
+    fn settle(&self, settlement: &Settlement) {
+        let Some(waiter) = self.waits.borrow_mut().settle(settlement) else {
+            return;
+        };
+        let refusal = match &settlement.outcome {
+            ReceiptOutcome::Applied { .. } => None,
+            ReceiptOutcome::Rejected { reason } => Some(reason.to_string()),
+        };
+        let (entry, text, focused) = match waiter {
+            Waiter::Change => {
+                if let Some(reason) = refusal {
+                    self.alert("Shared change was not applied", &reason);
                 }
-                ReceiptOutcome::Rejected { reason } => {
-                    self.alert("Shared task was not added", &reason.to_string());
+                return;
+            }
+            Waiter::Add {
+                entry,
+                text,
+                focused,
+            } => (entry, text, focused),
+        };
+        entry.set_sensitive(true);
+        if let Some(reason) = refusal {
+            self.alert("Shared task was not added", &reason);
+        } else if entry.text() == text {
+            entry.set_text("");
+            let quick = self.quick.borrow().clone();
+            if let Some((window, quick)) = quick {
+                if quick == entry {
+                    window.set_visible(false);
                 }
             }
+        }
+        let window = entry.root().and_downcast::<gtk::Window>();
+        if focused && window.is_some_and(|w| w.is_visible() && GtkWindowExt::focus(&w).is_none()) {
+            entry.grab_focus();
         }
     }
 
@@ -1009,8 +1062,8 @@ impl Ui {
             head_box.add_controller(drop_target(
                 Highlight::Hero(hero.downgrade()),
                 move |id, _, _| {
-                    this.update(|s| Destination::Current.apply_engine(s, id))
-                        .unwrap_or(false)
+                    this.request(|s| Destination::Current.apply_engine(s, id))
+                        .accepted()
                 },
             ));
             self.sections.borrow_mut().push(Section {
@@ -1655,7 +1708,7 @@ impl Ui {
         let this = self.clone();
         list.connect_row_activated(move |_, row| {
             if let Some(id) = row_id(row) {
-                this.update(|s| s.promote(id));
+                this.request(|s| s.promote(id));
             }
         });
 
@@ -1666,8 +1719,8 @@ impl Ui {
                 .downcast_ref::<gtk::ListBox>()
                 .and_then(|l| anchor_at(l, y))
                 .and_then(|r| row_id(&r));
-            this.update(|s| Destination::List { bucket, before }.apply_engine(s, id))
-                .unwrap_or(false)
+            this.request(|s| Destination::List { bucket, before }.apply_engine(s, id))
+                .accepted()
         }));
 
         self.lists.borrow_mut().push(BucketList {
@@ -1704,8 +1757,8 @@ impl Ui {
     ) {
         let this = self.clone();
         widget.add_controller(drop_target(highlight, move |id, _, _| {
-            this.update(|s| Destination::Append(bucket).apply_engine(s, id))
-                .unwrap_or(false)
+            this.request(|s| Destination::Append(bucket).apply_engine(s, id))
+                .accepted()
         }));
     }
 
@@ -1739,6 +1792,9 @@ impl Ui {
         }
         let current = store.current();
         self.timers.borrow_mut().clear();
+        self.focus_controls.borrow_mut().clear();
+        // A rebuild can come in the middle of a drag, from another client.
+        unmark();
         *self.rename_entry.borrow_mut() = None;
 
         let placement = Placement::new(&store);
@@ -1807,8 +1863,8 @@ impl Ui {
             .build();
         let this = self.clone();
         root.add_controller(drop_target(Highlight::Ring, move |id, _, _| {
-            this.update(|s| Destination::Current.apply_engine(s, id))
-                .unwrap_or(false)
+            this.request(|s| Destination::Current.apply_engine(s, id))
+                .accepted()
         }));
         if page == Page::Board {
             root.add_controller(task_drag_source());
@@ -1980,7 +2036,7 @@ impl Ui {
         clickable(&button);
         let this = self.clone();
         button.connect_clicked(move |_| {
-            this.update(|s| s.cycle_tag(id));
+            this.request(|s| s.cycle_tag(id));
         });
         button
     }
@@ -2019,7 +2075,7 @@ impl Ui {
         clickable(&button);
         let this = self.clone();
         button.connect_clicked(move |_| {
-            this.update(|s| s.toggle_pause());
+            this.request(|s| s.toggle_pause());
         });
         self.focus_control(&button);
         self.timers.borrow_mut().push(timer);
@@ -2118,7 +2174,7 @@ impl Ui {
                 "Make current (⏎)",
                 &["flat", "row-btn"],
                 move || {
-                    this.update(|s| s.promote(id));
+                    this.request(|s| s.promote(id));
                 },
             );
             self.focus_control(&promote);
@@ -2135,7 +2191,7 @@ impl Ui {
                 .build();
             clickable(&to_next);
             to_next.connect_clicked(move |_| {
-                this.update(|s| s.move_to(id, Bucket::Next, None));
+                this.request(|s| s.move_to(id, Bucket::Next, None));
             });
             content.append(&to_next);
         }
@@ -2159,7 +2215,7 @@ impl Ui {
         if bucket != Bucket::Now {
             let this = self.clone();
             let promote = menu_item(&popover, "Make current", Some("⏎"), false, move || {
-                this.update(|s| s.promote(id));
+                this.request(|s| s.promote(id));
             });
             self.focus_control(&promote);
             items.append(&promote);
@@ -2171,7 +2227,7 @@ impl Ui {
             Some("t"),
             false,
             move || {
-                this.update(|s| s.cycle_tag(id));
+                this.request(|s| s.cycle_tag(id));
             },
         ));
         let this = self.clone();
@@ -2192,7 +2248,7 @@ impl Ui {
                 None,
                 false,
                 move || {
-                    this.update(|s| s.move_to(id, b, None));
+                    this.request(|s| s.move_to(id, b, None));
                 },
             ));
         }
@@ -2210,7 +2266,7 @@ impl Ui {
         ));
         let this = self.clone();
         items.append(&menu_item(&popover, "Delete", None, true, move || {
-            this.update(|s| s.remove(id));
+            this.request(|s| s.remove(id));
         }));
 
         popover.set_child(Some(&items));
@@ -2270,7 +2326,7 @@ impl Ui {
                     return;
                 }
                 // A failed save never notifies, so put the title back by hand.
-                if this.update(|s| s.rename(id, &text)).is_none() {
+                if this.request(|s| s.rename(id, &text)).done().is_none() {
                     this.rebuild();
                 }
             });
@@ -2379,7 +2435,7 @@ impl Ui {
             gdk::Key::j => self.focus_relative(1),
             gdk::Key::k => self.focus_relative(-1),
             gdk::Key::p => {
-                self.update(|s| s.toggle_pause());
+                self.request(|s| s.toggle_pause());
             }
             gdk::Key::question => self.toggle_shortcuts(),
             gdk::Key::r | gdk::Key::F2 => {
@@ -2393,26 +2449,26 @@ impl Ui {
                 };
                 match key {
                     gdk::Key::J => {
-                        self.update(|s| s.shift(id, 1));
+                        self.request(|s| s.shift(id, 1));
                     }
                     gdk::Key::K => {
-                        self.update(|s| s.shift(id, -1));
+                        self.request(|s| s.shift(id, -1));
                     }
                     gdk::Key::d | gdk::Key::x | gdk::Key::Delete => self.complete(id),
                     gdk::Key::t => {
-                        self.update(|s| s.cycle_tag(id));
+                        self.request(|s| s.cycle_tag(id));
                     }
                     gdk::Key::_1 => {
-                        self.update(|s| s.promote(id));
+                        self.request(|s| s.promote(id));
                     }
                     gdk::Key::_2 => {
-                        self.update(|s| s.move_to(id, Bucket::Next, None));
+                        self.request(|s| s.move_to(id, Bucket::Next, None));
                     }
                     gdk::Key::_3 => {
-                        self.update(|s| s.move_to(id, Bucket::Later, None));
+                        self.request(|s| s.move_to(id, Bucket::Later, None));
                     }
                     gdk::Key::_4 => {
-                        self.update(|s| s.move_to(id, Bucket::Side, None));
+                        self.request(|s| s.move_to(id, Bucket::Side, None));
                     }
                     _ => return glib::Propagation::Proceed,
                 }
@@ -2607,6 +2663,17 @@ fn placeholder_label() -> gtk::Label {
         .xalign(0.0)
         .css_classes(["placeholder"])
         .build()
+}
+
+/// Lock an entry whose task waits for the server. It lets go of the keyboard
+/// first: an entry made insensitive while it has it is never told it lost it.
+fn lock(entry: &gtk::Entry) {
+    if entry.state_flags().contains(gtk::StateFlags::FOCUS_WITHIN) {
+        if let Some(root) = entry.root() {
+            root.set_focus(None::<&gtk::Widget>);
+        }
+    }
+    entry.set_sensitive(false);
 }
 
 /// A task's tag, in one letter. An untagged one shows an outlined dash rather
@@ -2910,6 +2977,16 @@ fn drop_target(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A drop GTK is told failed is animated back to where it came from. One
+    /// sent to the sync server was taken; only the server's answer is to come.
+    #[test]
+    fn a_drop_sent_to_the_server_is_taken() {
+        assert!(Answer::Done(true).accepted());
+        assert!(Answer::Sent.accepted());
+        assert!(!Answer::Done(false).accepted(), "a stale row is refused");
+        assert!(!Answer::Refused.accepted());
+    }
 
     /// The page names are the words `Show(view)` and the command line accept,
     /// and the names the stack stores its children under. They have to survive

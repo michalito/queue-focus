@@ -125,7 +125,7 @@ impl Ui {
             let command = command.clone();
             dialog.connect_response(Some("dismiss"), move |_, _| {
                 if let Some(ui) = this.upgrade() {
-                    ui.update(|e| e.dismiss_sync_recovery(&command).map(Submitted::Applied));
+                    ui.request(|e| e.dismiss_sync_recovery(&command).map(Submitted::Applied));
                 }
             });
             dialog.present(ui.visible_window().as_ref());
@@ -151,7 +151,7 @@ impl Ui {
                     };
                     let destination = parent.join(format!("Queue Focus Recovery {}", Id::new_v4()));
                     match ui.service.export_sync(&destination) {
-                        Ok(()) => ui.show_alert("Recovery copy exported", &format!("Saved to {}. The active installation is unchanged. Pending and rejected changes are recorded separately.", destination.display())),
+                        Ok(()) => ui.tell("Recovery copy exported", &format!("Saved to {}. The active installation is unchanged. Pending and rejected changes are recorded separately.", destination.display())),
                         Err(error) => ui.alert("Could not export recovery copy", &error.to_string()),
                     }
                 }
