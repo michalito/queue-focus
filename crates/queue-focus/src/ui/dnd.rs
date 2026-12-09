@@ -374,7 +374,8 @@ fn line_before(row: &gtk::Widget) -> LineAt {
 /// Its place is reckoned from painted boxes, and within what scrolls against
 /// how far that is scrolled now: GTK lays the content out at minus the
 /// scroll, so the content's own top says how far it was scrolled when last
-/// laid out, and a scroll counts the moment it is made.
+/// laid out, and a scroll counts the moment it is made. GTK lays it out on
+/// whole pixels, dropping a scroll's fraction, and so is it reckoned here.
 fn line_in_view(widget: &gtk::Widget, at: LineAt) -> bool {
     if !widget.is_drawable() || !fully_revealed(widget) {
         return false;
@@ -399,7 +400,8 @@ fn line_in_view(widget: &gtk::Widget, at: LineAt) -> bool {
         return false;
     };
     let scrolled = view.vadjustment();
-    let now = |y: f32| f64::from(y - laid_out_at.y()) - scrolled.value();
+    let scroll = scrolled.value().trunc();
+    let now = |y: f32| f64::from(y - laid_out_at.y()) - scroll;
     now(top) >= 0.0 && now(bottom) <= scrolled.page_size()
 }
 

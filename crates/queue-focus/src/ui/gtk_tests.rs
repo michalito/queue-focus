@@ -321,9 +321,9 @@ fn lines_are_painted_where_reckoned(list: &gtk::ListBox) {
 }
 
 /// A row scrolled up against its view's top edge — past it, by the hairline
-/// Board draws above the row — shows its whole line: a drag over it is
-/// promised the place.
-fn promise_at_the_top_edge(list: &gtk::ListBox, row: i32) {
+/// Board draws above the row, and by a fraction of a pixel more, which GTK
+/// drops — shows its whole line: a drag over it is promised the place.
+fn promise_at_the_top_edge(list: &gtk::ListBox, row: i32, fraction: f64) {
     let view = list
         .ancestor(gtk::ScrolledWindow::static_type())
         .and_downcast::<gtk::ScrolledWindow>()
@@ -341,15 +341,24 @@ fn promise_at_the_top_edge(list: &gtk::ListBox, row: i32) {
     let inside = row.compute_point(&content, &origin).unwrap().y();
     let border = row.compute_bounds(&content).unwrap().y();
     assert!(inside > border, "the row draws a hairline above its line");
-    adjustment.set_value(f64::from(inside));
+    adjustment.set_value(f64::from(inside) + fraction);
     settle();
+    let laid_out_at = content.compute_bounds(&viewport).unwrap().y();
+    assert_eq!(
+        laid_out_at, -inside,
+        "GTK lays the content out on whole pixels"
+    );
     assert!(
         row.compute_bounds(&viewport).unwrap().y() < 0.0,
         "the hairline is cut off"
     );
     let pointer = f64::from(row.compute_bounds(list).unwrap().y()) + 3.0;
     let over = drop_target_of(list).emit_by_name::<gdk::DragAction>("motion", &[&0.0f64, &pointer]);
-    assert_eq!(over, gdk::DragAction::MOVE, "the line is in sight");
+    assert_eq!(
+        over,
+        gdk::DragAction::MOVE,
+        "scrolled {fraction} past, the line is in sight"
+    );
     assert!(row.has_css_class("drop-before"));
     emit_leave(list);
 }
@@ -1131,8 +1140,9 @@ fn drag_feedback() {
     // And none is made for a line that would be drawn out of sight.
     no_promise_past_the_edge(&next, 10);
     // But a line in sight is promised, though the hairline above it is cut
-    // off.
-    promise_at_the_top_edge(&next, 10);
+    // off, and however finely the view is scrolled.
+    promise_at_the_top_edge(&next, 10, 0.0);
+    promise_at_the_top_edge(&next, 10, 0.5);
 
     // Changing the page forgets what was promised on the one left, however
     // the page changed — here as the switcher changes it — and a drop let go
