@@ -326,17 +326,22 @@ impl Ui {
         self.request_for(Waiter::Change, f)
     }
 
-    /// As `request`, for a change that `waiter` waits on if it is sent.
+    /// As `request`, for a change that `waiter` waits on if it is sent. A
+    /// problem with an add is told over the window it was typed in.
     fn request_for<R>(
         &self,
         waiter: Waiter<gtk::Entry>,
         f: impl FnOnce(&mut Engine) -> Result<Submitted<R>, EngineError>,
     ) -> Answer<R> {
+        let over = match &waiter {
+            Waiter::Add { entry, .. } => entry.root().and_downcast::<gtk::Window>(),
+            Waiter::Change => None,
+        };
         let result = self.service.request(f);
         if let Ok(Submitted::Pending(command)) = result {
             self.wait(command, waiter);
         }
-        self.report(result)
+        self.report(result, over.as_ref())
     }
 
     /// Wait on a command this window sent; an entry that sent it is locked
@@ -362,24 +367,31 @@ impl Ui {
 
     /// A refusal or a failure to commit is an error the user must see; a
     /// change that committed but may not be crash-safe is a warning. Both go
-    /// to the window the user is looking at, and always to stderr. A change
-    /// sent to the sync server is neither: the sync line says it is waiting.
-    fn report<R>(&self, result: Result<Submitted<R>, EngineError>) -> Answer<R> {
+    /// to stderr, and over `over` while it shows, or else to the window the
+    /// user is looking at. A change sent to the sync server is neither: the
+    /// sync line says it is waiting.
+    fn report<R>(
+        &self,
+        result: Result<Submitted<R>, EngineError>,
+        over: Option<&gtk::Window>,
+    ) -> Answer<R> {
         match result {
             Ok(Submitted::Applied(outcome)) => {
                 let (value, warning) = outcome.into_parts();
                 if let Some(warning) = warning {
-                    self.alert("Task change saved with a warning", &warning.to_string());
+                    let warning = warning.to_string();
+                    self.alert_over(over, "Task change saved with a warning", &warning);
                 }
                 Answer::Done(value)
             }
             Ok(Submitted::Pending(_)) => Answer::Sent,
             Err(EngineError::InvalidArgument(reason)) => {
-                self.alert("Could not change the task", &reason);
+                self.alert_over(over, "Could not change the task", &reason);
                 Answer::Refused
             }
             Err(EngineError::Persistence(error)) => {
-                self.alert("Could not safely save task changes", &error.to_string());
+                let error = error.to_string();
+                self.alert_over(over, "Could not safely save task changes", &error);
                 Answer::Refused
             }
         }
@@ -387,18 +399,15 @@ impl Ui {
 
     /// Log a problem and tell the user about it.
     fn alert(&self, heading: &str, body: &str) {
-        eprintln!("queue-focus: {heading}: {body}");
-        self.tell(heading, body);
+        self.alert_over(None, heading, body);
     }
 
     /// As `alert`, over the window it concerns while that window shows.
-    fn alert_over(&self, window: Option<gtk::Window>, heading: &str, body: &str) {
+    fn alert_over(&self, window: Option<&gtk::Window>, heading: &str, body: &str) {
+        eprintln!("queue-focus: {heading}: {body}");
         match window.filter(|w| w.is_visible()) {
-            Some(window) => {
-                eprintln!("queue-focus: {heading}: {body}");
-                self.present_alert(&window, heading, body);
-            }
-            None => self.alert(heading, body),
+            Some(window) => self.present_alert(window, heading, body),
+            None => self.tell(heading, body),
         }
     }
 
@@ -429,7 +438,7 @@ impl Ui {
                 if let Some(reason) = refusal {
                     // Over the window it was typed in, not whichever shows.
                     let window = entry.root().and_downcast::<gtk::Window>();
-                    self.alert_over(window, "Shared task was not added", &reason);
+                    self.alert_over(window.as_ref(), "Shared task was not added", &reason);
                 } else if entry.text() == text {
                     entry.set_text("");
                     if let Some(quick) = self.quick.get().filter(|q| q.entry == entry) {

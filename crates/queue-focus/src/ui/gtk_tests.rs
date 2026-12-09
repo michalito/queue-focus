@@ -1027,6 +1027,25 @@ fn receipts_settle_what_the_window_sent() {
     settle();
     assert_eq!(visible_toplevels(), 1, "the alert went with its window");
 
+    // So is an add refused at once, before anything is sent: here, one that
+    // cannot be saved.
+    std::fs::remove_file(dir.join("tasks.json")).unwrap();
+    std::fs::create_dir(dir.join("tasks.json")).unwrap();
+    ui.quick_add_dialog();
+    settle();
+    quick.set_text("cannot be saved");
+    quick.emit_by_name::<()>("activate", &[]);
+    settle();
+    assert!(
+        window.visible_dialog().is_none(),
+        "not over the main window"
+    );
+    assert_eq!(visible_toplevels(), 3, "both windows, and the alert");
+    ui.quick.get().unwrap().window.close();
+    settle();
+    assert_eq!(visible_toplevels(), 1);
+    std::fs::remove_dir(dir.join("tasks.json")).unwrap();
+
     // A refusal that comes while no window shows waits for the next one, and
     // the quick add window keeps its draft for another try.
     ui.quick_add_dialog();
@@ -1143,18 +1162,69 @@ fn menus_are_built_when_they_open() {
         "it is in Next already"
     );
     menu.popdown();
-    // The current task is current already.
+    settle();
+    // Each opening registers its item again; the ones gone with the menus
+    // they were in are not kept.
+    let registered = ui.focus_control_count();
+    for _ in 0..5 {
+        menu.popup();
+        settle();
+        menu.popdown();
+        settle();
+    }
+    assert!(ui.focus_control_count() <= registered + 2);
+    // The current task is current already. Completing, moving or deleting it
+    // changes Now, and is held back with Done; its tag and title are not.
     let hero_menu = menu_in(&hero_of(&ui, Page::Queue));
     hero_menu.popup();
     settle();
     let popover = hero_menu.popover().unwrap();
     assert!(!has_label(&popover, "Make current"));
-    assert!(has_label(&popover, "Done"));
+    ui.set_focus_controls_enabled(false);
+    for held in [
+        "Done",
+        "Move to Next",
+        "Move to Later",
+        "Move to Side",
+        "Delete",
+    ] {
+        assert!(!menu_item_in(&popover, held).is_sensitive(), "{held}");
+    }
+    for free in ["Cycle tag", "Rename…"] {
+        assert!(menu_item_in(&popover, free).is_sensitive(), "{free}");
+    }
+    ui.set_focus_controls_enabled(true);
+    assert!(menu_item_in(&popover, "Done").is_sensitive());
     // An item runs once its popover has closed.
     menu_item_in(&popover, "Done").emit_clicked();
     settle();
     assert!(!popover.is_visible());
     assert_eq!(service.store().current().unwrap().id, queued);
+
+    // A rename that changes nothing takes its editor down all the same.
+    ui.begin_rename(queued);
+    settle();
+    let editor = find_class(&hero_of(&ui, Page::Queue), "rename-entry")
+        .and_downcast::<gtk::Entry>()
+        .expect("the title is an editor");
+    editor.emit_by_name::<()>("activate", &[]);
+    settle();
+    assert!(ui.rename.borrow().is_none());
+    assert!(editor.root().is_none(), "the editor is gone");
+    assert!(find_class(&hero_of(&ui, Page::Queue), "current-title").is_some());
+
+    // The last drawing is let go of outside the borrow that replaces it: a
+    // widget finalized with it may read what replaced it.
+    let timer = find_class(&hero_of(&ui, Page::Queue), "timer").unwrap();
+    let read = Rc::new(Cell::new(None));
+    let (seen, weak) = (read.clone(), Rc::downgrade(&ui));
+    let _ = timer.add_weak_ref_notify_local(move || {
+        seen.set(weak.upgrade().map(|ui| ui.rendered.try_borrow().is_ok()));
+    });
+    drop(timer);
+    ui.rebuild();
+    settle();
+    assert_eq!(read.get(), Some(true), "finalized, and could read");
 
     main_of(&ui).window.destroy();
     std::fs::remove_dir_all(dir).unwrap();
@@ -1285,9 +1355,17 @@ fn a_shared_queue_takes_drops_and_adds_the_server_decides() {
     ));
     assert_eq!(current().as_deref(), Some("current"), "nothing moves yet");
     assert_eq!(ui.waits.borrow().len(), 1);
-    // One change to Now at a time: the open menu stops offering another.
+    // One change to Now at a time: the open menu stops offering another,
+    // and the current task's, opened now, offers none.
     assert!(!make_current.is_sensitive());
     menu.popdown();
+    let hero_menu = menu_in(&hero);
+    hero_menu.popup();
+    settle();
+    let popover = hero_menu.popover().unwrap();
+    assert!(!menu_item_in(&popover, "Done").is_sensitive());
+    assert!(menu_item_in(&popover, "Cycle tag").is_sensitive());
+    hero_menu.popdown();
     until("the promotion's receipt", &|| {
         current().as_deref() == Some("queued")
     });

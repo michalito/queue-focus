@@ -97,15 +97,18 @@ impl Ui {
         });
         let this = self.clone();
         entry.connect_activate(move |e| {
-            let text = e.text().to_string();
+            let (text, editor) = (e.text().to_string(), e.downgrade());
             let this = this.clone();
             glib::idle_add_local_once(move || {
                 let renamed = this.rename.borrow_mut().take_if(|r| r.id == id);
                 if renamed.is_none() {
                     return;
                 }
-                // A refused rename never notifies, so put the title back by hand.
-                if this.request(|s| s.rename(id, &text)).done().is_none() {
+                this.request(|s| s.rename(id, &text));
+                // A rename that changed the title rebuilt the rows. One that
+                // was refused, or changed nothing, left the editor standing,
+                // and nothing else will take it down: put the title back.
+                if editor.upgrade().is_some_and(|e| e.root().is_some()) {
                     this.rebuild();
                 }
             });

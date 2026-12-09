@@ -503,15 +503,10 @@ impl Ui {
         }
     }
 
-    /// How many such controls are registered and still there.
+    /// How many such controls are registered, gone or not.
     #[cfg(test)]
     pub(super) fn focus_control_count(&self) -> usize {
-        self.rendered
-            .borrow()
-            .focus_controls
-            .iter()
-            .filter(|w| w.upgrade().is_some())
-            .count()
+        self.rendered.borrow().focus_controls.len()
     }
 
     /// Move every clock showing the current task's elapsed time on.

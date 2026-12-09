@@ -36,7 +36,7 @@ impl Ui {
         let retry = gtk::Button::with_label("Retry connection");
         let this = self.clone();
         retry.connect_clicked(move |_| {
-            this.report(this.service.retry_sync().map(Submitted::Applied));
+            this.report(this.service.retry_sync().map(Submitted::Applied), None);
         });
         actions.append(&retry);
         let export = gtk::Button::with_label("Export recovery copy…");

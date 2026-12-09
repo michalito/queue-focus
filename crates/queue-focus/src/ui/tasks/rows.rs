@@ -222,10 +222,20 @@ impl Ui {
                 this.request(|s| s.cycle_tag(id));
             },
         ));
+        // Completing, moving or deleting the current task changes Now, which
+        // a shared queue only offers while it can send such a change; the
+        // tag and the title are queue edits, saved whatever the connection.
+        let changes_now = |item: &gtk::Button| {
+            if bucket == Bucket::Now {
+                self.menu_focus_control(item);
+            }
+        };
         let this = self.clone();
-        items.append(&menu_item(&popover, "Done", Some("d"), false, move || {
+        let done = menu_item(&popover, "Done", Some("d"), false, move || {
             this.complete(id);
-        }));
+        });
+        changes_now(&done);
+        items.append(&done);
 
         items.append(&menu_separator());
         // Moving to Now is "Make current", which leads the menu already.
@@ -234,7 +244,7 @@ impl Ui {
             .filter(|&b| b != bucket && b != Bucket::Now)
         {
             let this = self.clone();
-            items.append(&menu_item(
+            let move_to = menu_item(
                 &popover,
                 &format!("Move to {}", b.label()),
                 None,
@@ -242,7 +252,9 @@ impl Ui {
                 move || {
                     this.request(|s| s.move_to(id, b, None));
                 },
-            ));
+            );
+            changes_now(&move_to);
+            items.append(&move_to);
         }
 
         items.append(&menu_separator());
@@ -257,9 +269,11 @@ impl Ui {
             },
         ));
         let this = self.clone();
-        items.append(&menu_item(&popover, "Delete", None, true, move || {
+        let delete = menu_item(&popover, "Delete", None, true, move || {
             this.request(|s| s.remove(id));
-        }));
+        });
+        changes_now(&delete);
+        items.append(&delete);
 
         popover.set_child(Some(&items));
         popover
