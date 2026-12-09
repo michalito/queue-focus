@@ -1066,31 +1066,8 @@ fn drag_feedback() {
         "drop",
         &[&glib::BoxedValue(mover.to_value()), &0.0f64, &third_top]
     ));
-    // And none is made for a line that would be drawn out of sight: over the
-    // lower half of the row the view's bottom edge cuts through, the line
-    // would go before the next row, below the edge.
-    let page = adjustment.page_size();
-    let cut = next.row_at_index(10).unwrap();
-    let (cut_top, cut_height) = (row_top(&cut), f64::from(cut.height()));
-    let below_middle = cut_top + cut_height / 2.0 + 2.0;
-    let list_top = next
-        .compute_point(&view, &gtk::graphene::Point::new(0.0, 0.0))
-        .map(|p| f64::from(p.y()))
-        .unwrap()
-        + adjustment.value();
-    adjustment.set_value(list_top + below_middle + 4.0 - page);
-    settle();
-    let in_sight = next
-        .compute_point(&view, &gtk::graphene::Point::new(0.0, below_middle as f32))
-        .unwrap();
-    assert!(
-        f64::from(in_sight.y()) < page,
-        "the pointer is over what can be seen"
-    );
-    let over =
-        drop_target_of(&next).emit_by_name::<gdk::DragAction>("motion", &[&0.0f64, &below_middle]);
-    assert!(over.is_empty(), "the line would be out of sight");
-    assert!(!marked(&next));
+    // And none is made for a line that would be drawn out of sight.
+    no_promise_past_the_edge(&next, 10);
 
     // Changing the page forgets what was promised on the one left, however
     // the page changed — here as the switcher changes it — and a drop let go
@@ -1107,6 +1084,40 @@ fn drag_feedback() {
         .set_visible_child_name(Page::Queue.name());
     settle();
     assert!(!header_marked(), "the mark went with the page");
+    // The Queue page's column is padded inside its scrolling, which the
+    // reckoning of what is in sight must not lose.
+    no_promise_past_the_edge(&list_of(&ui, Page::Queue, Bucket::Next), 10);
+
+    // A promise forgotten under a pointer held still is not made again until
+    // it moves — not by GTK reporting it where it was, as Wayland does, nor
+    // by a change of status asking the target again meanwhile.
+    let queued = list_of(&ui, Page::Queue, Bucket::Next);
+    let view = queued
+        .ancestor(gtk::ScrolledWindow::static_type())
+        .and_downcast::<gtk::ScrolledWindow>()
+        .unwrap();
+    view.vadjustment().set_value(0.0);
+    settle();
+    let row = queued.row_at_index(1).unwrap();
+    let at = f64::from(row.compute_bounds(&queued).unwrap().y()) + 2.0;
+    emit_motion(&queued, at);
+    assert!(row.has_css_class("drop-before"));
+    service
+        .update(|s| s.add("resting", Bucket::Later, None))
+        .unwrap();
+    settle();
+    let marked = || {
+        descendants(&queued)
+            .iter()
+            .any(|w| w.has_css_class("drop-before"))
+    };
+    let over = drop_target_of(&queued).emit_by_name::<gdk::DragAction>("motion", &[&0.0f64, &at]);
+    assert!(over.is_empty() && !marked(), "reported where it rested");
+    ui.update_sync_status();
+    assert!(!marked(), "nor asked again by a change of status");
+    emit_motion(&queued, at + 3.0);
+    assert!(marked(), "moved, it promises again");
+    drop_target_of(&queued).emit_by_name::<()>("leave", &[]);
     assert!(!drop_target_of(&next_header).emit_by_name::<bool>(
         "drop",
         &[&glib::BoxedValue(mover.to_value()), &0.0f64, &0.0f64]
@@ -1398,6 +1409,53 @@ fn menu_in(root: &impl IsA<gtk::Widget>) -> gtk::MenuButton {
         .into_iter()
         .find_map(|w| w.downcast::<gtk::MenuButton>().ok())
         .expect("a menu")
+}
+
+/// Over the lower half of the row a list's view cuts through at its bottom
+/// edge, a drop would land before the next row, whose line lies just past the
+/// edge — four pixels, less than any padding a careless reckoning could lose
+/// — out of sight: no move is offered and nothing is marked.
+fn no_promise_past_the_edge(list: &gtk::ListBox, row: i32) {
+    let view = list
+        .ancestor(gtk::ScrolledWindow::static_type())
+        .and_downcast::<gtk::ScrolledWindow>()
+        .unwrap();
+    let viewport = view.child().unwrap();
+    let adjustment = view.vadjustment();
+    let page = adjustment.page_size();
+    let bounds = |i: i32| list.row_at_index(i).unwrap().compute_bounds(list).unwrap();
+    let (cut, next) = (bounds(row), bounds(row + 1));
+    let next_top = f64::from(next.y());
+    let pointer = next_top - 10.0;
+    assert!(
+        pointer > f64::from(cut.y() + cut.height() / 2.0),
+        "the pointer is over the cut row's lower half"
+    );
+    let shown = |y: f64| {
+        f64::from(
+            list.compute_point(&viewport, &gtk::graphene::Point::new(0.0, y as f32))
+                .unwrap()
+                .y(),
+        )
+    };
+    // Scroll so the next row's line lies four pixels past the bottom edge.
+    adjustment.set_value(adjustment.value() + shown(next_top) - (page + 4.0));
+    settle();
+    assert!(shown(next_top) > page, "the line lies past the edge");
+    assert!(
+        shown(pointer) < page,
+        "the pointer is over what can be seen"
+    );
+    let over = drop_target_of(list).emit_by_name::<gdk::DragAction>("motion", &[&0.0f64, &pointer]);
+    assert!(over.is_empty(), "the line would be out of sight");
+    assert!(
+        !list.has_css_class("drop-end")
+            && descendants(list)
+                .iter()
+                .all(|w| !w.has_css_class("drop-before")),
+        "and nothing is marked"
+    );
+    drop_target_of(list).emit_by_name::<()>("leave", &[]);
 }
 
 /// Close the alert the window is showing, as its button would.

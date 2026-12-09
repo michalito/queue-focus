@@ -129,6 +129,7 @@ impl Ui {
             // until it moves: GTK can report it where it was — Wayland does,
             // on being told there is no move — and it has not moved.
             let promise = if still_resting(at) {
+                unmark();
                 None
             } else {
                 answer(t, y, None)
@@ -322,7 +323,7 @@ impl Highlight {
                     return None;
                 }
                 // A line nobody can see promises a place nobody is shown.
-                if !line_in_view(row.upcast_ref(), LineAt::Top) {
+                if !line_in_view(row.upcast_ref(), line_before(row.upcast_ref())) {
                     return None;
                 }
                 mark(&row, "drop-before");
@@ -339,23 +340,38 @@ impl Highlight {
     }
 }
 
-/// Which edge of a widget its line is painted along: the top of a row, the
-/// bottom of a list. The stylesheet paints it two pixels thick, inside.
+/// Where a widget's line is painted, as the stylesheet paints it, two pixels
+/// thick: inside the top of a row, in the gap above a Side card, inside the
+/// bottom of a list.
 #[derive(Clone, Copy)]
 enum LineAt {
     Top,
+    Above,
     Bottom,
 }
 
 /// The thickness of a line, as the stylesheet paints it.
 const LINE: f32 = 2.0;
 
-/// Whether the line along `widget`'s edge is wholly where the user can see
-/// it: drawn, and inside the view of the scrolled window it scrolls in. Its
-/// place is reckoned within what scrolls, against how far that is scrolled,
-/// so a scroll counts the moment it is made, before GTK lays anything out.
+/// Where the line in front of `row` is painted: Side's cards stand apart, so
+/// theirs goes in the gap above the card.
+fn line_before(row: &gtk::Widget) -> LineAt {
+    match row.parent() {
+        Some(list) if list.has_css_class("side-cards") => LineAt::Above,
+        _ => LineAt::Top,
+    }
+}
+
+/// Whether the line `widget` paints is wholly where the user can see it:
+/// drawn, not in a shelf still opening or closing, and inside the view of the
+/// scrolled window it scrolls in.
+///
+/// Its place is reckoned from painted boxes, and within what scrolls against
+/// how far that is scrolled now: GTK lays the content out at minus the
+/// scroll, so the content's own top says how far it was scrolled when last
+/// laid out, and a scroll counts the moment it is made.
 fn line_in_view(widget: &gtk::Widget, at: LineAt) -> bool {
-    if !widget.is_drawable() {
+    if !widget.is_drawable() || !fully_revealed(widget) {
         return false;
     }
     let Some(view) = widget
@@ -364,31 +380,45 @@ fn line_in_view(widget: &gtk::Widget, at: LineAt) -> bool {
     else {
         return true;
     };
-    // What scrolls: the child GTK wraps in a viewport, or the child itself.
-    let Some(content) = view.child().map(|child| {
-        child
-            .downcast_ref::<gtk::Viewport>()
-            .and_then(gtk::Viewport::child)
-            .unwrap_or(child)
-    }) else {
+    let Some(viewport) = view.child() else {
         return false;
     };
-    let height = widget.height() as f32;
+    let content = viewport
+        .downcast_ref::<gtk::Viewport>()
+        .and_then(gtk::Viewport::child)
+        .unwrap_or_else(|| viewport.clone());
+    let (Some(bounds), Some(laid_out_at)) = (
+        widget.compute_bounds(&viewport),
+        content.compute_bounds(&viewport),
+    ) else {
+        return false;
+    };
     let (top, bottom) = match at {
-        LineAt::Top => (0.0, LINE),
-        LineAt::Bottom => (height - LINE, height),
+        LineAt::Top => (bounds.y(), bounds.y() + LINE),
+        LineAt::Above => (bounds.y() - LINE, bounds.y()),
+        LineAt::Bottom => (
+            bounds.y() + bounds.height() - LINE,
+            bounds.y() + bounds.height(),
+        ),
     };
     let scrolled = view.vadjustment();
-    let (offset, page) = (scrolled.value(), scrolled.page_size());
-    let shown = |y: f32| {
-        widget
-            .compute_point(&content, &gtk::graphene::Point::new(0.0, y))
-            .map(|p| f64::from(p.y()) - offset)
-    };
-    match (shown(top), shown(bottom)) {
-        (Some(top), Some(bottom)) => top >= 0.0 && bottom <= page,
-        _ => false,
+    let now = |y: f32| f64::from(y - laid_out_at.y()) - scrolled.value();
+    now(top) >= 0.0 && now(bottom) <= scrolled.page_size()
+}
+
+/// Whether no shelf `widget` is in is shut, or opening or closing, which
+/// clips it in ways no scroll accounts for.
+fn fully_revealed(widget: &gtk::Widget) -> bool {
+    let mut ancestor = widget.parent();
+    while let Some(w) = ancestor {
+        if let Some(revealer) = w.downcast_ref::<gtk::Revealer>() {
+            if !revealer.reveals_child() || !revealer.is_child_revealed() {
+                return false;
+            }
+        }
+        ancestor = w.parent();
     }
+    true
 }
 
 /// Whether every line marked now is still in sight; a ring always is, while
@@ -396,7 +426,7 @@ fn line_in_view(widget: &gtk::Widget, at: LineAt) -> bool {
 fn marks_in_view() -> bool {
     MARKED.with(|marked| {
         marked.borrow().iter().all(|(widget, class)| match *class {
-            "drop-before" => line_in_view(widget, LineAt::Top),
+            "drop-before" => line_in_view(widget, line_before(widget)),
             "drop-end" => line_in_view(widget, LineAt::Bottom),
             _ => widget.is_drawable(),
         })
@@ -544,7 +574,14 @@ pub(super) fn recheck_hover() {
         set_hover(None);
         return;
     };
-    let promise = answer(&target, y, shown);
+    // Nor does a change of status make one for a pointer resting where its
+    // promise was forgotten; it may only withdraw one.
+    let resting = RESTING.with(|r| r.get().is_some());
+    let promise = if resting && shown.is_none() {
+        None
+    } else {
+        answer(&target, y, shown)
+    };
     HOVER.with(|h| {
         if let Some(hover) = h.borrow_mut().as_mut() {
             hover.promise = promise;
