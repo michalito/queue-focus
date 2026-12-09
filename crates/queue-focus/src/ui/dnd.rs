@@ -9,10 +9,11 @@
 //! and a drop is refused. The layout can shift under a pointer held still —
 //! the sync line wrapping, the window resized — and a line moves with its row,
 //! so the drop still lands where the line shows. A promise holds only while
-//! its line is in sight: one scrolled or clipped out of view is withdrawn,
-//! and none is made for a line that would be drawn there. What rebuilds the
-//! rows, opens the Later shelf or changes the page forgets the promise, and
-//! the pointer has to move before it makes another.
+//! its line is in sight: one carried out of view — scrolled away, or cut off
+//! as the view shrinks or the rows reflow — is withdrawn once the window has
+//! been laid out again, and none is made for a line that would be drawn
+//! there. What rebuilds the rows, opens the Later shelf or changes the page
+//! forgets the promise, and the pointer has to move before it makes another.
 use super::placement::Destination;
 use super::widgets::row_id;
 use super::Ui;
@@ -558,9 +559,12 @@ pub(super) fn forget_hover() {
     }
 }
 
-/// A list scrolled under a drag: a promise whose line is still in sight
-/// stands, and one scrolled out of it is forgotten.
-pub(super) fn scrolled() {
+/// The window has been laid out and drawn. Whatever moved under a drag held
+/// still is where it shows now — scrolled, or cut off by a view that shrank
+/// or rows that reflowed, with or without a scroll — and a promise whose line
+/// is still in sight stands, while one now out of it is forgotten. Asked
+/// sooner, on a scroll, the rows can still be where they were laid out last.
+pub(super) fn window_drawn() {
     let promised = HOVER.with(|h| h.borrow().as_ref().is_some_and(|h| h.promise.is_some()));
     if promised && !marks_in_view() {
         forget_hover();
