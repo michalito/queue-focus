@@ -97,20 +97,28 @@ impl Ui {
         target.set_preload(true);
         let answer: Answer = {
             let this = self.clone();
-            Rc::new(move |t: &gtk::DropTarget, y: f64| {
-                let dragged = t.value().and_then(|v| v.get::<u64>().ok());
-                if !this.takes_drop(into_now, dragged) {
-                    unmark();
-                    return None;
-                }
-                let widget = t.widget()?;
-                highlight.show(&widget, y, dragged).map(&to)
-            })
+            Rc::new(
+                move |t: &gtk::DropTarget, y: f64, shown: Option<Destination>| {
+                    let dragged = t.value().and_then(|v| v.get::<u64>().ok());
+                    if !this.takes_drop(into_now, dragged) {
+                        unmark();
+                        return None;
+                    }
+                    // Still taken: what the user was shown stands, rather than a
+                    // line worked out afresh from where the pointer last moved,
+                    // which the layout may have reflowed under since.
+                    if shown.is_some() {
+                        return shown;
+                    }
+                    let widget = t.widget()?;
+                    highlight.show(&widget, y, dragged).map(&to)
+                },
+            )
         };
         // The pointer coming in and moving over: GTK would offer a move on
         // entering whatever the target takes, so both ask.
         let over = Rc::new(move |t: &gtk::DropTarget, y: f64| {
-            let promise = answer(t, y);
+            let promise = answer(t, y, None);
             set_hover(Some(Hover {
                 target: t.downgrade(),
                 y,
@@ -267,7 +275,7 @@ impl Highlight {
             // instead.
             Highlight::End(list) => list
                 .upgrade()
-                .filter(|l| l.first_child().is_some() && l.is_drawable()),
+                .filter(|l| l.first_child().is_some() && l.is_drawable() && end_in_view(l)),
         }
     }
 
@@ -306,6 +314,17 @@ impl Highlight {
     }
 }
 
+/// Whether the end of `list` is where its scrolled window shows it: a line
+/// after rows scrolled out of view would not be seen.
+fn end_in_view(list: &gtk::ListBox) -> bool {
+    let Some(view) = list.ancestor(gtk::ScrolledWindow::static_type()) else {
+        return true;
+    };
+    let end = gtk::graphene::Point::new(0.0, list.height() as f32);
+    list.compute_point(&view, &end)
+        .is_some_and(|p| p.y() >= 0.0 && p.y() <= view.height() as f32)
+}
+
 /// Whether every row in `list` has its place: one a rebuild has just put
 /// there has none until GTK lays the list out.
 fn laid_out(list: &gtk::ListBox) -> bool {
@@ -328,7 +347,9 @@ fn anchor_at(list: &gtk::ListBox, y: f64) -> Option<gtk::ListBoxRow> {
 
 /// How a target answers a drag over it at a height: by marking where the task
 /// would land and promising that move, or by marking nothing.
-type Answer = Rc<dyn Fn(&gtk::DropTarget, f64) -> Option<Destination>>;
+/// A promise already shown is given back, and kept while the target still
+/// takes the drag.
+type Answer = Rc<dyn Fn(&gtk::DropTarget, f64, Option<Destination>) -> Option<Destination>>;
 
 /// What the pointer is offered for a promise: a move, or none.
 fn offer(promise: Option<Destination>) -> gdk::DragAction {
@@ -361,8 +382,15 @@ fn set_hover(hover: Option<Hover>) {
 /// changed: what a pointer held still is over may have moved, so its promise
 /// is forgotten until the pointer moves over what is there now.
 pub(super) fn forget_hover() {
-    set_hover(None);
+    let hover = HOVER.with(|h| h.borrow_mut().take());
     unmark();
+    // GTK keeps offering the move it was last told until the pointer moves.
+    let drop = hover
+        .and_then(|h| h.target.upgrade())
+        .and_then(|t| t.current_drop());
+    if let Some(drop) = drop {
+        drop.status(gdk::DragAction::empty(), gdk::DragAction::empty());
+    }
 }
 
 /// Forget the hover if `target` has it, and give back what it promised. A
@@ -383,22 +411,23 @@ fn leave_hover(target: &gtk::DropTarget) -> Option<Option<Destination>> {
 }
 
 /// Ask the target a drag is over to answer again where the pointer is held,
-/// and tell the drag, so the mark, the promise and the pointer's look follow,
-/// either way.
+/// and tell the drag, so the mark, the promise and the pointer's look follow
+/// when whether it takes the drag changes. While it still does, the promise
+/// shown stands.
 pub(super) fn recheck_hover() {
     let hover = HOVER.with(|h| {
         h.borrow()
             .as_ref()
-            .map(|h| (h.target.upgrade(), h.y, h.answer.clone()))
+            .map(|h| (h.target.upgrade(), h.y, h.answer.clone(), h.promise))
     });
-    let Some((target, y, answer)) = hover else {
+    let Some((target, y, answer, shown)) = hover else {
         return;
     };
     let Some(target) = target else {
         set_hover(None);
         return;
     };
-    let promise = answer(&target, y);
+    let promise = answer(&target, y, shown);
     HOVER.with(|h| {
         if let Some(hover) = h.borrow_mut().as_mut() {
             hover.promise = promise;

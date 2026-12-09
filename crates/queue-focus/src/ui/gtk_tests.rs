@@ -923,15 +923,33 @@ fn drag_feedback() {
     emit_motion(&next, head_top);
     let head = next.row_at_index(0).unwrap();
     assert!(head.has_css_class("drop-before"), "the next move draws it");
-    // Asked again with nothing laid out since the pointer moved — sync coming
-    // back, say — the line comes back where the pointer still is.
-    unmark();
+    // Asked again while it still takes the drag — a status change — a
+    // target keeps the line it showed, even where the rows have reflowed
+    // under the pointer since: the head grown tall enough to sit under where
+    // the pointer was over the next row.
+    let second = next.row_at_index(1).unwrap();
+    let second_top = f64::from(second.compute_bounds(&next).unwrap().y()) + 2.0;
+    emit_motion(&next, second_top);
+    assert!(second.has_css_class("drop-before"));
+    head.set_size_request(-1, (second_top * 3.0) as i32);
+    settle();
     ui.update_sync_status();
-    assert!(
-        head.has_css_class("drop-before"),
-        "the same layout, the same line"
-    );
-    emit_leave(&next);
+    assert!(second.has_css_class("drop-before"), "the line shown stands");
+    assert!(!head.has_css_class("drop-before"));
+    let second_id = row_id(&second).unwrap();
+    assert!(drop_target_of(&next).emit_by_name::<bool>(
+        "drop",
+        &[&glib::BoxedValue(moving.to_value()), &0.0f64, &second_top]
+    ));
+    settle();
+    let order: Vec<u64> = service
+        .store()
+        .in_bucket(Bucket::Next)
+        .map(|t| t.id)
+        .collect();
+    let at = order.iter().position(|id| *id == moving).unwrap();
+    assert_eq!(order[at + 1], second_id, "and lands there");
+    let head = next.row_at_index(0).unwrap();
     // After a rebuild, even once laid out, what a pointer held still is over
     // may have moved — rows grown into the space under the last one — so the
     // line after them waits for the pointer as well.
@@ -986,6 +1004,48 @@ fn drag_feedback() {
         .map(|t| t.id)
         .collect();
     assert_eq!(order[..2], [moving, head_id], "it lands where the line was");
+
+    // A header promises the end of its bucket, but a line after rows
+    // scrolled out of sight would promise it unseen: the header rings
+    // instead, until the end is in view.
+    service
+        .update(|s| {
+            for n in 0..40 {
+                s.add(&format!("filler {n}"), Bucket::Next, None);
+            }
+        })
+        .unwrap();
+    settle();
+    let next = list(Bucket::Next);
+    let next_header = header(Bucket::Next);
+    let view = next
+        .ancestor(gtk::ScrolledWindow::static_type())
+        .and_downcast::<gtk::ScrolledWindow>()
+        .unwrap();
+    view.vadjustment().set_value(0.0);
+    settle();
+    emit_motion(&next_header, 0.0);
+    assert!(
+        next_header.has_css_class("drop-into"),
+        "the end is out of sight"
+    );
+    assert!(!next.has_css_class("drop-end"));
+    emit_leave(&next_header);
+    let adjustment = view.vadjustment();
+    adjustment.set_value(adjustment.upper() - adjustment.page_size());
+    settle();
+    emit_motion(&next_header, 0.0);
+    assert!(next.has_css_class("drop-end"), "in sight, the line shows");
+
+    // Changing the page forgets what was promised on the one left, however
+    // the page changed: the mark goes, and a drop let go of now is refused.
+    ui.set_page(Page::Queue);
+    settle();
+    assert!(!next.has_css_class("drop-end"));
+    assert!(!drop_target_of(&next_header).emit_by_name::<bool>(
+        "drop",
+        &[&glib::BoxedValue(mover.to_value()), &0.0f64, &0.0f64]
+    ));
 
     main_of(&ui).window.destroy();
     std::fs::remove_dir_all(dir).unwrap();
