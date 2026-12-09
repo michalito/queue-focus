@@ -57,23 +57,33 @@ fn emit_leave(widget: &impl IsA<gtk::Widget>) {
     drop_target_of(widget).emit_by_name::<()>("leave", &[]);
 }
 
-/// Move the X pointer to `(x, y)` in `widget`, or press or let go of its
-/// first button there, through XTest: GTK sees what a hand would do, and a
-/// drag begun so is a real one, whose drop is told what it may do. The
-/// window is the only one on the display, at its origin.
-fn real_pointer(action: &str, widget: &impl IsA<gtk::Widget>, x: f32, y: f32) {
+/// Drive the X pointer through XTest: GTK sees what a hand would do, and a
+/// drag begun so is a real one, whose drop is told what it may do.
+fn xtest(args: &[String]) {
     const XTEST: &str = r#"
 import ctypes, sys
 x11, xtest = ctypes.CDLL("libX11.so.6"), ctypes.CDLL("libXtst.so.6")
 x11.XOpenDisplay.restype = ctypes.c_void_p
 display = ctypes.c_void_p(x11.XOpenDisplay(None))
-action, x, y = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
 assert display
-assert xtest.XTestFakeMotionEvent(display, -1, x, y, 0)
-if action != "move":
-    assert xtest.XTestFakeButtonEvent(display, 1, action == "press", 0)
+if sys.argv[1] == "move":
+    assert xtest.XTestFakeMotionEvent(display, -1, int(sys.argv[2]), int(sys.argv[3]), 0)
+else:
+    assert xtest.XTestFakeButtonEvent(display, 1, sys.argv[1] == "press", 0)
 x11.XSync(display, False)
 "#;
+    let status = std::process::Command::new("python3")
+        .args(["-c", XTEST])
+        .args(args)
+        .status()
+        .unwrap();
+    assert!(status.success(), "XTest {args:?}");
+    settle();
+}
+
+/// Move the X pointer to `(x, y)` in `widget`. The window is the only one on
+/// the display, at its origin.
+fn move_pointer(widget: &impl IsA<gtk::Widget>, x: f32, y: f32) {
     let widget = widget.as_ref();
     let native = widget.native().unwrap();
     let (left, top) = native.surface_transform();
@@ -81,13 +91,16 @@ x11.XSync(display, False)
         .compute_point(&native, &gtk::graphene::Point::new(x, y))
         .unwrap();
     let (x, y) = (at.x() as f64 + left, at.y() as f64 + top);
-    let status = std::process::Command::new("python3")
-        .args(["-c", XTEST, action])
-        .args([(x as i32).to_string(), (y as i32).to_string()])
-        .status()
-        .unwrap();
-    assert!(status.success(), "XTest {action}");
-    settle();
+    xtest(&[
+        "move".into(),
+        (x as i32).to_string(),
+        (y as i32).to_string(),
+    ]);
+}
+
+/// Press the pointer's first button, or let go of it, wherever it is.
+fn press_pointer(press: bool) {
+    xtest(&[if press { "press" } else { "release" }.into()]);
 }
 
 /// GTK may only be initialised from one thread, so the whole of this module is
@@ -527,13 +540,13 @@ fn native_drag_withdrawn_when_cut_off(ui: &Ui, list: &gtk::ListBox, from: &gtk::
     let source = from.row_at_index(0).unwrap();
     let moved = row_id(&source).unwrap();
     let (x, y) = (40.0, source.height() as f32 / 2.0);
-    real_pointer("move", &source, x, y);
-    real_pointer("press", &source, x, y);
+    move_pointer(&source, x, y);
+    press_pointer(true);
     // Past GTK's threshold for a drag, then over the cut row's lower half.
-    real_pointer("move", &source, x - 10.0, y);
-    real_pointer("move", &source, x - 30.0, y);
+    move_pointer(&source, x - 10.0, y);
+    move_pointer(&source, x - 30.0, y);
     let over = next.compute_bounds(list).unwrap().y() - 10.0;
-    real_pointer("move", list, 40.0, over);
+    move_pointer(list, 40.0, over);
     let drag = drop_target_of(list)
         .current_drop()
         .and_then(|drop| drop.drag())
@@ -552,7 +565,8 @@ fn native_drag_withdrawn_when_cut_off(ui: &Ui, list: &gtk::ListBox, from: &gtk::
         drag.selected_action().is_empty(),
         "and the drag is offered no move"
     );
-    real_pointer("release", list, 40.0, over);
+    // Let go where it was held, which the list has since moved from under.
+    press_pointer(false);
     assert_eq!(
         ui.service.store().get(moved).map(|t| t.bucket),
         Some(Bucket::Later),
