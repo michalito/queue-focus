@@ -24,7 +24,9 @@ fn drop_target_of(widget: &impl IsA<gtk::Widget>) -> gtk::DropTarget {
         .unwrap()
 }
 
+/// Drop as a real drag does: over the target, then let go there.
 fn emit_drop(widget: &impl IsA<gtk::Widget>, id: u64, y: f64) {
+    emit_motion(widget, y);
     let target = drop_target_of(widget);
     assert!(target.emit_by_name::<bool>("drop", &[&glib::BoxedValue(id.to_value()), &0.0f64, &y]));
     settle();
@@ -894,6 +896,12 @@ fn drag_feedback() {
                 .any(|w| w.has_css_class("drop-before"))
     };
     assert!(!marked(&next), "no line drawn on rows not yet laid out");
+    // And a pointer moving over them then is offered no move: with nothing
+    // marked, nothing is promised.
+    let over =
+        drop_target_of(&next).emit_by_name::<gdk::DragAction>("motion", &[&0.0f64, &head_top]);
+    assert!(over.is_empty(), "no mark, no move");
+    assert!(!marked(&next));
     // Nor is a drop let go of then taken as one at the end of the list: no
     // row is under the pointer only because none has its place yet.
     let before: Vec<u64> = service
@@ -936,6 +944,40 @@ fn drag_feedback() {
     ui.update_sync_status();
     assert!(!next.has_css_class("drop-end"), "it waits for the pointer");
     emit_leave(&space);
+
+    // The layout can also shift under a pointer held still without any
+    // rebuild — the sync line wrapping above the lists, the window resized —
+    // so GTK can let go over another row than the line was drawn by. The line
+    // moved with its row, and the drop lands where the line is.
+    settle();
+    let rows: Vec<gtk::ListBoxRow> = (0..2).map(|i| next.row_at_index(i).unwrap()).collect();
+    let top = |row: &gtk::ListBoxRow| f64::from(row.compute_bounds(&next).unwrap().y()) + 2.0;
+    let (first_top, second_top) = (top(&rows[0]), top(&rows[1]));
+    let second_id = row_id(&rows[1]).unwrap();
+    let mover = service
+        .store()
+        .in_bucket(Bucket::Later)
+        .next()
+        .expect("a task to move")
+        .id;
+    emit_motion(&next, second_top);
+    assert!(rows[1].has_css_class("drop-before"));
+    assert!(drop_target_of(&next).emit_by_name::<bool>(
+        "drop",
+        &[&glib::BoxedValue(mover.to_value()), &0.0f64, &first_top]
+    ));
+    settle();
+    let order: Vec<u64> = service
+        .store()
+        .in_bucket(Bucket::Next)
+        .map(|t| t.id)
+        .collect();
+    let at = order.iter().position(|id| *id == mover).unwrap();
+    assert_eq!(
+        order[at + 1],
+        second_id,
+        "in front of the row the line was by"
+    );
     let head_id = row_id(&head).unwrap();
     emit_drop(&next, moving, head_top);
     let order: Vec<u64> = service
@@ -1525,6 +1567,7 @@ fn a_shared_queue_takes_drops_and_adds_the_server_decides() {
     let make_current = menu_item_in(&menu.popover().unwrap(), "Make current");
     assert!(make_current.is_sensitive());
     let hero = hero_of(&ui, Page::Queue);
+    emit_motion(&hero, 0.0);
     assert!(drop_target_of(&hero).emit_by_name::<bool>(
         "drop",
         &[&glib::BoxedValue(queued.to_value()), &0.0f64, &0.0f64]
@@ -1560,6 +1603,7 @@ fn a_shared_queue_takes_drops_and_adds_the_server_decides() {
     let side = section_count(&ui, Page::Queue, Bucket::Side)
         .parent()
         .unwrap();
+    emit_motion(&side, 0.0);
     assert!(drop_target_of(&side).emit_by_name::<bool>(
         "drop",
         &[&glib::BoxedValue(other.to_value()), &0.0f64, &0.0f64]
@@ -1614,11 +1658,13 @@ fn a_shared_queue_takes_drops_and_adds_the_server_decides() {
         "the promise is taken back"
     );
     until("the pause's receipt", &|| ui.waits.borrow().len() == 0);
-    // And once the change has gone through and the view is fresh, it can be
-    // promised again, still without the pointer moving.
-    until("the promise made again", &|| {
-        hero.has_css_class("drop-into")
-    });
+    // The receipt paused the task and so rebuilt the rows: what a pointer
+    // held still is over may have moved, so nothing is promised until it
+    // moves; then it is, the view fresh again.
+    assert!(!hero.has_css_class("drop-into"));
+    until("a fresh view after the pause", &focus_available);
+    emit_motion(&hero, 0.0);
+    assert!(hero.has_css_class("drop-into"));
     hero_target.emit_by_name::<()>("leave", &[]);
     assert!(!hero.has_css_class("drop-into"));
 

@@ -160,6 +160,10 @@ impl Ui {
             self.came_from.set(from);
         }
         if let Some(main) = self.main.get() {
+            if page != from {
+                // What a drag held still is over has gone with the page.
+                super::dnd::forget_hover();
+            }
             main.stack.set_visible_child_name(page.name());
         }
         self.focus_first_row();
