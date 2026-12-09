@@ -190,6 +190,11 @@ pub(super) fn unmark() {
 }
 
 impl Highlight {
+    /// Whether where this mark goes depends on where the rows are laid out.
+    fn follows_rows(&self) -> bool {
+        matches!(self, Highlight::Before)
+    }
+
     /// The list this highlight draws in, if it draws in one. `Before` never
     /// holds its list: the list owns the controller that owns this, and holding
     /// it back would be a cycle nothing could break.
@@ -246,7 +251,15 @@ fn anchor_at(list: &gtk::ListBox, y: f64) -> Option<gtk::ListBoxRow> {
 
 /// How a target answers a drag over it at a height: by marking where the task
 /// would land and offering a move, or by marking nothing and offering none.
-type Answer = Rc<dyn Fn(&gtk::DropTarget, f64) -> gdk::DragAction>;
+/// `Moved` when the pointer moved or came in; `Asked` when it is asked again
+/// with the pointer held still.
+type Answer = Rc<dyn Fn(&gtk::DropTarget, f64, Asking) -> gdk::DragAction>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Asking {
+    Moved,
+    Asked,
+}
 
 /// The target a drag is over, where, and how it answers.
 struct Hover {
@@ -283,9 +296,11 @@ fn leave_hover(target: &gtk::DropTarget) -> bool {
     })
 }
 
-/// Ask the target a drag is over to answer again, as if the pointer had
-/// moved, and tell the drag: its mark and the pointer's look follow, either
-/// way.
+/// Ask the target a drag is over to answer again with the pointer held still,
+/// and tell the drag, so the pointer's look follows either way. A mark that
+/// does not hang on where the rows are comes back with a yes; a line between
+/// rows waits for the pointer to move, since a rebuild that came with the
+/// change has put rows there that GTK has yet to lay out.
 pub(super) fn recheck_hover() {
     let hover = HOVER.with(|h| {
         h.borrow()
@@ -299,7 +314,7 @@ pub(super) fn recheck_hover() {
         set_hover(None);
         return;
     };
-    let action = answer(&target, y);
+    let action = answer(&target, y, Asking::Asked);
     if let Some(drop) = target.current_drop() {
         drop.status(action, action);
     }
@@ -320,15 +335,17 @@ fn drop_target(
     let takes = Rc::new(takes);
     let answer: Answer = {
         let takes = takes.clone();
-        Rc::new(move |t: &gtk::DropTarget, y: f64| {
+        Rc::new(move |t: &gtk::DropTarget, y: f64, asking: Asking| {
             let dragged = t.value().and_then(|v| v.get::<u64>().ok());
             if !takes(dragged) {
                 // Nothing to promise: no mark, and a pointer that says so.
                 unmark();
                 return gdk::DragAction::empty();
             }
-            if let Some(w) = t.widget() {
-                highlight.show(&w, y, dragged);
+            if asking == Asking::Moved || !highlight.follows_rows() {
+                if let Some(w) = t.widget() {
+                    highlight.show(&w, y, dragged);
+                }
             }
             gdk::DragAction::MOVE
         })
@@ -341,7 +358,7 @@ fn drop_target(
             y,
             answer: answer.clone(),
         }));
-        answer(t, y)
+        answer(t, y, Asking::Moved)
     };
     let over = Rc::new(over);
     let entering = over.clone();

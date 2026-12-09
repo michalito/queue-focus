@@ -848,6 +848,50 @@ fn drag_feedback() {
     assert_eq!(service.store().current().unwrap().id, was_current);
     assert!(!hero.has_css_class("drop-into"));
 
+    // A rebuild while the pointer is held still over a row — another client's
+    // change — puts rows under it that GTK has yet to lay out. Asked again as
+    // the status changes with it, the target draws no line where the rows
+    // are not; the line waits for the pointer to move, and the drop lands
+    // where the pointer is.
+    let later = list(Bucket::Later);
+    let moving = row_id(&later.row_at_index(0).unwrap()).unwrap();
+    service
+        .update(|s| {
+            s.add("one", Bucket::Next, None);
+            s.add("two", Bucket::Next, None);
+        })
+        .unwrap();
+    settle();
+    let next = list(Bucket::Next);
+    let head = next.row_at_index(0).unwrap();
+    let head_bounds = head.compute_bounds(&next).unwrap();
+    let head_top = f64::from(head_bounds.y()) + 2.0;
+    emit_motion(&next, head_top);
+    assert!(head.has_css_class("drop-before"));
+    service
+        .update(|s| s.add("incoming", Bucket::Next, None))
+        .unwrap();
+    ui.update_sync_status();
+    let marked = |list: &gtk::ListBox| {
+        list.has_css_class("drop-end")
+            || descendants(list)
+                .iter()
+                .any(|w| w.has_css_class("drop-before"))
+    };
+    assert!(!marked(&next), "no line drawn on rows not yet laid out");
+    settle();
+    emit_motion(&next, head_top);
+    let head = next.row_at_index(0).unwrap();
+    assert!(head.has_css_class("drop-before"), "the next move draws it");
+    let head_id = row_id(&head).unwrap();
+    emit_drop(&next, moving, head_top);
+    let order: Vec<u64> = service
+        .store()
+        .in_bucket(Bucket::Next)
+        .map(|t| t.id)
+        .collect();
+    assert_eq!(order[..2], [moving, head_id], "it lands where the line was");
+
     main_of(&ui).window.destroy();
     std::fs::remove_dir_all(dir).unwrap();
 }
