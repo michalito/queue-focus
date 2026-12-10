@@ -22,9 +22,10 @@ usage: queue-focus [COMMAND]
   queue | show    show the queue panel
   board           show the board
   settings        show the settings page
-  add [--wait[=SECS]] [TEXT]
+  add [--wait[=SECS]] [--] [TEXT]
                   add a task (opens quick-add if TEXT omitted)
                   syntax: '!title' -> Now, '#w'/'#p' tag, '@later'/'@side'
+                  `--` ends the options: what follows is the task
   done [--wait[=SECS]]
                   complete (delete) the current task
   status          print the current state as JSON
@@ -35,9 +36,10 @@ usage: queue-focus [COMMAND]
   version         print the version
 
 With sync on, a change to Now waits for the server: `add` to Now and `done`
-print its id and exit with status 3. With --wait they wait for the server's
-answer, 30 seconds unless told: status 0 when it is done, 1 when the server
-refused it, and 3, with the id, when it is still waiting.
+print its id and exit with status 3. With --wait they print the id to stderr
+and wait for the server's answer, 30 seconds unless told: status 0 when it is
+done, 1 when the server refused it, and 3, with the id, when it is still
+waiting or the service stopped before the answer came.
 ";
 
 fn main() -> glib::ExitCode {
@@ -96,7 +98,19 @@ fn main() -> glib::ExitCode {
     });
 
     if !restart {
-        return app.run();
+        // A command waiting for the server's answer holds the service's
+        // command line open. A service lost meanwhile ends it with an error,
+        // though the change it sent may still be applied: the answer is not
+        // known, which is what status 3 says.
+        let serving = waits_for_answer().then(service_owner).flatten();
+        let code = app.run();
+        if code == glib::ExitCode::from(1) && serving.is_some() && service_owner() != serving {
+            eprintln!(
+                "queue-focus: the service stopped before the server answered; the change it sent may still be applied"
+            );
+            return glib::ExitCode::from(PENDING_STATUS as u8);
+        }
+        return code;
     }
     // A restart is a `quit` sent to the running service, followed by starting
     // it again from here. The service announces that it is stopping on purpose,
@@ -150,6 +164,24 @@ fn name_has_owner(conn: &gio::DBusConnection) -> bool {
         .and_then(|v| v.get::<(bool,)>())
         .map(|(b,)| b)
         .unwrap_or(false)
+}
+
+/// The unique name of the process that owns the service's bus name.
+fn service_owner() -> Option<String> {
+    let conn = session_bus()?;
+    bus_call(&conn, "GetNameOwner", (APP_ID,).to_variant())
+        .ok()?
+        .get::<(String,)>()
+        .map(|(owner,)| owner)
+}
+
+/// Whether this command line is a `done` or an `add` told to wait.
+fn waits_for_answer() -> bool {
+    let args: Vec<String> = std::env::args().skip(1).take(2).collect();
+    matches!(args.first().map(String::as_str), Some("done" | "add"))
+        && args
+            .get(1)
+            .is_some_and(|flag| flag == "--wait" || flag.starts_with("--wait="))
 }
 
 fn service_running() -> bool {
@@ -280,6 +312,10 @@ fn run_command(
                 return 2;
             };
             let text = words.join(" ");
+            if text.trim().is_empty() && wait.is_some() {
+                cmd.printerr_literal("nothing to add\n");
+                return 1;
+            }
             if text.trim().is_empty() {
                 ui.quick_add_dialog();
             } else {
@@ -348,28 +384,27 @@ fn sent(
 }
 
 /// `--wait` or `--wait=SECS` at the head of `args`: how long to wait for the
-/// server's answer, if at all, and the arguments after it. `None`, with the
-/// usage told, for a wait that is not a whole number of seconds.
+/// server's answer, if at all, and the arguments after it, past a `--` that
+/// ends the options. `None`, with the usage told, for a wait that is not a
+/// whole number of seconds.
 fn waiting<'a>(
     cmd: &gio::ApplicationCommandLine,
     args: &'a [String],
 ) -> Option<(Option<u32>, &'a [String])> {
-    let Some(flag) = args.first().filter(|a| a.starts_with("--wait")) else {
-        return Some((None, args));
+    let (wait, rest) = match args.first().map(String::as_str) {
+        Some("--wait") => (Some(wait::WAIT_SECS), &args[1..]),
+        Some(flag) if flag.starts_with("--wait=") => match flag["--wait=".len()..].parse::<u32>() {
+            Ok(secs) if secs > 0 => (Some(secs), &args[1..]),
+            _ => {
+                cmd.printerr_literal(&format!("bad wait: {flag}\n\n{USAGE}"));
+                return None;
+            }
+        },
+        _ => (None, args),
     };
-    let secs = match flag.strip_prefix("--wait") {
-        Some("") => Some(wait::WAIT_SECS),
-        Some(rest) => rest
-            .strip_prefix('=')
-            .and_then(|secs| secs.parse().ok())
-            .filter(|secs| *secs > 0),
-        None => None,
+    let rest = match rest.first().map(String::as_str) {
+        Some("--") => &rest[1..],
+        _ => rest,
     };
-    match secs {
-        Some(secs) => Some((Some(secs), &args[1..])),
-        None => {
-            cmd.printerr_literal(&format!("bad wait: {flag}\n\n{USAGE}"));
-            None
-        }
-    }
+    Some((wait, rest))
 }

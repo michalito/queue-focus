@@ -35,8 +35,9 @@ pub fn listen(service: &SharedService) {
 
 /// Hold `line` open until the receipt for `command` comes, then say
 /// `applied`, or why the change was refused; or, after `secs`, that it is
-/// still waiting. The receipt may have come already: the status keeps the
-/// last one.
+/// still waiting. The command's id is said at once, where it is no answer,
+/// so whoever waits can look for the change should the service go first.
+/// The receipt may have come already: the status keeps the last one.
 pub fn wait(
     service: &SharedService,
     line: &gio::ApplicationCommandLine,
@@ -44,6 +45,12 @@ pub fn wait(
     secs: u32,
     applied: String,
 ) {
+    line.printerr_literal(&format!("{}\n", qf_core::pending_message(command)));
+    // Nothing more is read from the command line's input, which would hold
+    // whatever writes to it until the answer comes.
+    if let Some(input) = line.stdin() {
+        let _ = input.close(gio::Cancellable::NONE);
+    }
     let deadline = glib::timeout_add_seconds_local_once(secs, move || {
         if let Some(waiter) = take(command) {
             still_waiting(waiter);

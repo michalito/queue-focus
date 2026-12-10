@@ -307,6 +307,7 @@ with tempfile.TemporaryDirectory(prefix="qf-sync-native-") as temporary:
         title = state(b)["current"]["title"]
         done = cli(b, "done", "--wait")
         assert (done.returncode, done.stdout) == (0, f"done: {title}\n"), (done.returncode, done.stdout, done.stderr)
+        assert PENDING.search(done.stderr), "the id is said while it waits"
         # With the server held still, it has waited as long as it was told.
         ready(b)
         server.send_signal(signal.SIGSTOP)
@@ -328,6 +329,30 @@ with tempfile.TemporaryDirectory(prefix="qf-sync-native-") as temporary:
             server.send_signal(signal.SIGCONT)
         out, err = late.communicate(timeout=60)
         assert late.returncode == 1 and "expired" in err and not out, (late.returncode, out, err)
+        # A service lost while the command waits leaves the answer unknown,
+        # not failed: the change it sent is in its journal, and applied once
+        # it is back.
+        ready(b)
+        before = state(b)["current"]["title"]
+        server.send_signal(signal.SIGSTOP)
+        try:
+            lost = subprocess.Popen([str(BIN / "queue-focus"), "done", "--wait=60"], env=b["env"],
+                                    text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            wait_for(lambda: state(b)["sync"]["focus_command"] is not None, "the completion sent")
+            b["app"].kill()
+            out, err = lost.communicate(timeout=30)
+        finally:
+            server.send_signal(signal.SIGCONT)
+        assert lost.returncode == 3 and PENDING.search(err) and "stopped" in err, (lost.returncode, out, err)
+        relaunch(b)
+        wait_for(lambda: state(b)["sync"]["pending"] == 0 and state(b)["current"]["title"] != before,
+                 "the completion applied once the service is back", timeout=40)
+        # Only `--wait` and `--wait=SECS` are options, and `--` ends them.
+        added = cli(b, "add", "--", "--waiting")
+        assert added.returncode == 0, (added.returncode, added.stdout, added.stderr)
+        assert any(t["title"] == "--waiting" for t in state(b)["next"]), "a title that looks like an option"
+        nothing = cli(b, "add", "--wait")
+        assert (nothing.returncode, nothing.stderr) == (1, "nothing to add\n"), (nothing.returncode, nothing.stderr)
         print("native sync integration passed: two primary services, forwarded CLI, shared Now/pause/undo, offline restart and convergence, durability outages told once, commands that wait for the server's answer")
         succeeded = True
     finally:
