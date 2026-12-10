@@ -1286,7 +1286,7 @@ fn receipts_settle_what_the_window_sent() {
                 command: Id::new_v4(),
                 outcome: ReceiptOutcome::Applied { revision: 1 },
             }),
-            warning: Some("The receipt was saved, but not durably.".into()),
+            warnings: vec!["The receipt was saved, but not durably.".into()],
         },
     );
     settle();
@@ -1898,7 +1898,7 @@ fn a_shared_queue_takes_drops_and_adds_the_server_decides() {
         },
         qf_sync::WorkerUpdate {
             settlement: Some(last),
-            warning: Some("The receipt was saved, but not durably.".into()),
+            warnings: vec!["The receipt was saved, but not durably.".into()],
         },
     );
     settle();

@@ -6,7 +6,9 @@ use std::{fs, io, path::Path};
 pub struct Host {
     _lock: DataLock,
     worker: Option<Worker>,
-    warned: Repeats,
+    /// The clock could not be read, and that has been told: every pump after
+    /// finds it so, and says nothing new.
+    clock_failed: bool,
 }
 
 impl Host {
@@ -31,7 +33,7 @@ impl Host {
             Self {
                 _lock: lock,
                 worker,
-                warned: Repeats::default(),
+                clock_failed: false,
             },
             engine,
             warning,
@@ -73,48 +75,32 @@ impl Host {
     }
 
     /// Channel receive/send and local persistence only. The worker owns HTTP.
-    /// A host pumps on every request and every second, and a warning that
-    /// repeats the last pump's is not told again.
+    /// A host pumps on every request and every second, so a condition that
+    /// lasts, such as a clock that cannot be read, is told when it begins.
     pub fn pump(&mut self, engine: &mut Engine) -> WorkerUpdate {
-        let mut update = self.exchange(engine);
-        update.warning = self.warned.only_new(update.warning);
-        update
-    }
-
-    fn exchange(&mut self, engine: &mut Engine) -> WorkerUpdate {
-        let clock = match ClockSample::now() {
-            Ok(clock) => clock,
-            Err(error) => {
-                return WorkerUpdate {
-                    settlement: None,
-                    warning: Some(error.to_string()),
-                }
-            }
-        };
-        let mut update = match (&mut self.worker, engine.sync_client_mut()) {
-            (Some(worker), Some(client)) => worker.tick(client, clock),
-            _ => WorkerUpdate::default(),
-        };
-        engine.refresh_sync(clock);
         // A focus command saved short of durable storage was answered only
         // that it is pending; the host tells the rest.
-        if let Some(untold) = engine.take_untold_warning() {
-            update.warning = Some(untold);
-        }
+        let untold = engine.take_untold_warning();
+        let mut update = match ClockSample::now() {
+            Ok(clock) => {
+                self.clock_failed = false;
+                let update = match (&mut self.worker, engine.sync_client_mut()) {
+                    (Some(worker), Some(client)) => worker.tick(client, clock),
+                    _ => WorkerUpdate::default(),
+                };
+                engine.refresh_sync(clock);
+                update
+            }
+            Err(error) => WorkerUpdate {
+                settlement: None,
+                warnings: (!std::mem::replace(&mut self.clock_failed, true))
+                    .then(|| error.to_string())
+                    .into_iter()
+                    .collect(),
+            },
+        };
+        update.warnings.splice(0..0, untold);
         update
-    }
-}
-
-/// The last warning told. One that comes again straight after is not news:
-/// it is told again only once a pump has passed without it.
-#[derive(Default)]
-pub(crate) struct Repeats(Option<String>);
-
-impl Repeats {
-    pub(crate) fn only_new(&mut self, warning: Option<String>) -> Option<String> {
-        let repeated = warning.is_some() && warning == self.0;
-        self.0.clone_from(&warning);
-        warning.filter(|_| !repeated)
     }
 }
 

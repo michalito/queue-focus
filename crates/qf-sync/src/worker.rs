@@ -13,7 +13,8 @@ struct WorkResult {
 #[derive(Default)]
 pub struct WorkerUpdate {
     pub settlement: Option<Settlement>,
-    pub warning: Option<String>,
+    /// Problems to tell, each once.
+    pub warnings: Vec<String>,
 }
 
 pub struct Worker {
@@ -26,10 +27,9 @@ pub struct Worker {
     halted: bool,
     discard_inflight: bool,
     last_tick: Option<u64>,
-    /// A client was opened since the last tick. A save it found short of
-    /// durable storage then was handed to nobody, so the first retry that
-    /// fails tells it.
-    opened: bool,
+    /// The thread that exchanges with the server is gone, and that has been
+    /// told: every tick after finds it so, and says nothing new.
+    unavailable: bool,
 }
 impl Worker {
     pub fn start(config: Config) -> io::Result<Self> {
@@ -56,7 +56,11 @@ impl Worker {
             })?;
         // Dropping these channels stops the worker after its bounded in-flight
         // request. Do not join here: UI shutdown must not wait on the network.
-        Ok(Self {
+        Ok(Self::over(sender, receiver))
+    }
+
+    fn over(sender: SyncSender<ExchangeRequest>, receiver: Receiver<WorkResult>) -> Self {
+        Self {
             sender,
             receiver,
             busy: false,
@@ -66,8 +70,16 @@ impl Worker {
             halted: false,
             discard_inflight: false,
             last_tick: None,
-            opened: true,
-        })
+            unavailable: false,
+        }
+    }
+
+    /// A worker whose thread is already gone, as one that died would be.
+    #[cfg(test)]
+    pub(crate) fn without_thread() -> Self {
+        let (sender, _) = mpsc::sync_channel(1);
+        let (_, receiver) = mpsc::sync_channel(1);
+        Self::over(sender, receiver)
     }
     pub fn wake(&mut self) {
         self.wake = true;
@@ -92,14 +104,12 @@ impl Worker {
         self.discard_inflight = self.busy;
         self.wake = true;
         self.next = 0;
-        self.opened = true;
     }
 
     /// Call on the existing serialized engine boundary. Only file saves and
     /// bounded channel operations happen here; HTTP is entirely on the worker.
     pub fn tick(&mut self, client: &mut Client, clock: ClockSample) -> WorkerUpdate {
         let mut update = WorkerUpdate::default();
-        let opened = std::mem::take(&mut self.opened);
         // The boot clock includes sleep. A resumed main loop should reconnect
         // promptly rather than wait out a pre-sleep network backoff.
         if self
@@ -125,17 +135,20 @@ impl Worker {
                             match client.accept(&work.request, response, received) {
                                 Ok(outcome) => {
                                     update.settlement = outcome.value;
-                                    update.warning = outcome.warning.map(|w| w.to_string());
+                                    update
+                                        .warnings
+                                        .extend(outcome.warning.map(|w| w.to_string()));
                                     if !client.envelope().pending.is_empty() {
                                         self.next = 0;
                                     }
                                 }
                                 Err(error) => {
                                     client.network_failed();
-                                    update.warning = Some(error.to_string());
+                                    update.warnings.push(error.to_string());
                                     if error.kind() == io::ErrorKind::InvalidData {
                                         self.halted = true;
-                                        let _ = client.suspend("Sync could not reconcile the response. Check storage and server configuration, then retry; pending commands are retained.", false);
+                                        let suspended = client.suspend("Sync could not reconcile the response. Check storage and server configuration, then retry; pending commands are retained.", false);
+                                        update.warnings.extend(saved(suspended));
                                     }
                                 }
                             }
@@ -147,12 +160,10 @@ impl Worker {
                                 self.backoff = (self.backoff * 2).min(30);
                             } else {
                                 self.halted = true;
-                                update.warning = Some(error.to_string());
-                                if let Err(save) =
-                                    client.suspend(&error.to_string(), error.recovery_required())
-                                {
-                                    update.warning = Some(save.to_string());
-                                }
+                                update.warnings.push(error.to_string());
+                                let suspended =
+                                    client.suspend(&error.to_string(), error.recovery_required());
+                                update.warnings.extend(saved(suspended));
                             }
                         }
                     }
@@ -163,8 +174,10 @@ impl Worker {
                     self.halted = true;
                     client.network_failed();
                     let message = "Sync worker stopped. Restart the app; pending commands have been retained.";
-                    let _ = client.suspend(message, false);
-                    update.warning = Some(message.into());
+                    update.warnings.push(message.into());
+                    update
+                        .warnings
+                        .extend(saved(client.suspend(message, false)));
                 }
             }
         }
@@ -174,8 +187,8 @@ impl Worker {
         // only an outage nobody was handed: one found when the client opened.
         if client.status(clock).state == ConnectionState::Durability {
             if let Err(error) = client.retry_durability() {
-                if opened && update.warning.is_none() {
-                    update.warning = Some(error.to_string());
+                if client.take_open_outage() {
+                    update.warnings.push(error.to_string());
                 }
             }
         }
@@ -183,15 +196,30 @@ impl Worker {
             if let Some(request) = client.request() {
                 self.wake = false;
                 match self.sender.try_send(request) {
-                    Ok(()) => self.busy = true,
+                    Ok(()) => {
+                        self.busy = true;
+                        self.unavailable = false;
+                    }
                     Err(_) => {
                         client.network_failed();
-                        update.warning =
-                            Some("Sync worker is unavailable; restart the app.".into());
+                        if !std::mem::replace(&mut self.unavailable, true) {
+                            update
+                                .warnings
+                                .push("Sync worker is unavailable; restart the app.".into());
+                        }
                     }
                 }
             }
         }
         update
+    }
+}
+
+/// What saving the journal said: a warning when it committed short of
+/// durable storage, or why it could not be saved at all.
+fn saved(result: io::Result<qf_core::Outcome<()>>) -> Option<String> {
+    match result {
+        Ok(outcome) => outcome.warning.map(|w| w.to_string()),
+        Err(error) => Some(error.to_string()),
     }
 }

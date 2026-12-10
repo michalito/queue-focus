@@ -149,9 +149,11 @@ impl Service {
     pub(crate) fn announce(&self, changes: Changes, update: qf_sync::WorkerUpdate) {
         let qf_sync::WorkerUpdate {
             settlement,
-            warning,
+            warnings,
         } = update;
-        self.report(warning);
+        for warning in warnings {
+            self.report(Some(warning));
+        }
         if changes.tasks {
             notify(&self.changed);
         }
@@ -469,7 +471,7 @@ mod tests {
             changes(),
             qf_sync::WorkerUpdate {
                 settlement: None,
-                warning: Some("not durably".into()),
+                warnings: vec!["not durably".into()],
             },
         );
         assert_eq!(*heard.borrow(), ["warning", "tasks", "status"]);
@@ -481,7 +483,7 @@ mod tests {
                     command: Id::new_v4(),
                     outcome: ReceiptOutcome::Applied { revision: 1 },
                 }),
-                warning: Some("not durably".into()),
+                warnings: vec!["not durably".into()],
             },
         );
         assert_eq!(*heard.borrow(), ["warning", "tasks", "status", "settled"]);

@@ -238,6 +238,9 @@ pub struct Client {
     observation: Option<Observation>,
     online: bool,
     durability: Option<String>,
+    /// The journal was found short of durable storage when it was opened,
+    /// and nobody has been told: no save handed anyone a warning for it.
+    open_outage: bool,
     timer: Option<TimerView>,
     projection: Snapshot,
     likely_conflicts: Vec<Id>,
@@ -258,6 +261,7 @@ impl Client {
             envelope,
             observation: None,
             online: false,
+            open_outage: durability.is_some(),
             durability,
             timer: None,
             projection,
@@ -286,7 +290,13 @@ impl Client {
     pub fn retry_durability(&mut self) -> io::Result<()> {
         sync_parent(&self.path)?;
         self.durability = None;
+        self.open_outage = false;
         Ok(())
+    }
+    /// Whether the journal was found short of durable storage when it was
+    /// opened and nobody has been told yet; asking tells.
+    pub fn take_open_outage(&mut self) -> bool {
+        std::mem::take(&mut self.open_outage)
     }
     fn can_edit(&self) -> io::Result<()> {
         if self.durability.is_some() {

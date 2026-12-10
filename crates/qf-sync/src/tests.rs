@@ -201,8 +201,8 @@ fn two_native_hosts_share_queue_now_pause_and_settlement() {
         loop {
             first.0.wake();
             second.0.wake();
-            assert!(first.0.pump(first.1).warning.is_none());
-            assert!(second.0.pump(second.1).warning.is_none());
+            assert!(first.0.pump(first.1).warnings.is_empty());
+            assert!(second.0.pump(second.1).warnings.is_empty());
             if ready(first.1, second.1) {
                 break;
             }
@@ -276,14 +276,14 @@ fn worker_reopen_discards_old_response_and_retries_durable_head_once() {
         .unwrap()
         .applied()
         .is_some());
-    assert!(host.pump(&mut engine).warning.is_none());
+    assert!(host.pump(&mut engine).warnings.is_empty());
     // The owned worker continues its first exchange while the recoverable
     // engine is reconstructed from the journal.
     engine = open_engine(&directory).unwrap().0;
     host.engine_reopened();
     let deadline = Instant::now() + Duration::from_secs(5);
     while engine.sync_status().unwrap().pending != 0 {
-        assert!(host.pump(&mut engine).warning.is_none());
+        assert!(host.pump(&mut engine).warnings.is_empty());
         assert!(Instant::now() < deadline);
         thread::sleep(Duration::from_millis(10));
     }
@@ -560,20 +560,22 @@ fn transport_rejects_wrong_device_and_exposes_history_recovery_without_queue_ove
     assert!(!error.retryable());
 }
 
-/// A warning that comes again straight after is not told again, until a
-/// pump has passed without it or another has come between.
+/// A worker whose thread has gone says so once, not on every tick it finds
+/// it gone, and again only once it has come back and gone again.
 #[test]
-fn a_warning_is_told_again_only_after_it_stopped() {
-    let mut warned = host::Repeats::default();
-    let worker_gone = || Some("Sync worker is unavailable; restart the app.".to_string());
-    assert!(warned.only_new(worker_gone()).is_some());
-    assert!(warned.only_new(worker_gone()).is_none());
-    assert!(warned.only_new(worker_gone()).is_none());
-    assert!(warned.only_new(None).is_none());
-    assert!(
-        warned.only_new(worker_gone()).is_some(),
-        "it stopped, and came back"
-    );
-    assert!(warned.only_new(Some("another".into())).is_some());
-    assert!(warned.only_new(worker_gone()).is_some());
+fn a_worker_gone_is_told_once() {
+    let mut server = Server::new();
+    let directory = server.initialize();
+    let mut client = Client::open(&directory.join(STATE_FILE), server.config.device).unwrap();
+    let mut worker = Worker::without_thread();
+    let mut warnings = Vec::new();
+    for _ in 0..5 {
+        worker.wake();
+        warnings.extend(
+            worker
+                .tick(&mut client, ClockSample::now().unwrap())
+                .warnings,
+        );
+    }
+    assert_eq!(warnings, ["Sync worker is unavailable; restart the app."]);
 }

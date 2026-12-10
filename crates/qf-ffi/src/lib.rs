@@ -192,7 +192,7 @@ impl QueueEngine {
             host.wake();
         }
         let update = host.pump(&mut state.engine);
-        if let Some(warning) = update.warning {
+        for warning in update.warnings {
             state.report(warning);
         }
         if let Some(settlement) = update.settlement {

@@ -196,23 +196,30 @@ with tempfile.TemporaryDirectory(prefix="qf-sync-native-") as temporary:
         # whoever was handed it, however often the service retries meanwhile:
         # every request and every second. With no window shown, it goes on the
         # bus too, for the top bar.
+        # Watched on the bus itself, whoever owns the name, so a service that
+        # restarts cannot slip a signal past before it is watched again.
         signals = root / "signals-a.log"
-        launch(["stdbuf", "-oL", "gdbus", "monitor", "--session", "--dest", NAME], env=a["env"],
-               stdout=signals.open("w"), stderr=subprocess.DEVNULL)
+        launch(["stdbuf", "-oL", "dbus-monitor", "--session",
+                f"type=signal,interface={NAME}1,member=DurabilityWarning"],
+               env=a["env"], stdout=signals.open("w"), stderr=subprocess.DEVNULL)
+        wait_for(lambda: "member=NameLost" in signals.read_text(), "the bus watched")
 
         def told(device):
             """How many times the service has told of a failed directory sync."""
             return device["log_path"].read_text().count("Input/output error")
 
         def on_bus():
-            return signals.read_text().count(".DurabilityWarning")
+            return signals.read_text().count("member=DurabilityWarning")
 
         def outage(device, cause, label, bus=1):
             before, bus_before = told(device), on_bus()
             device["marker"].touch()
             cause()
             wait_for(lambda: state(device)["sync"]["state"] == "durability", f"{label} short of storage")
-            time.sleep(3)
+            # Each request retries, as does each second: none of it is news.
+            for _ in range(5):
+                call(device, "SetSettings", "'{}'")
+            time.sleep(1)
             assert told(device) == before + 1, (label, told(device) - before)
             assert on_bus() == bus_before + bus, (label, "on the bus", on_bus() - bus_before)
             device["marker"].unlink()
