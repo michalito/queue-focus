@@ -150,6 +150,8 @@ with tempfile.TemporaryDirectory(prefix="qf-sync-native-") as temporary:
             assert PENDING.search(result.stdout), result.stdout
 
         a, b = devices
+        for device in devices:
+            wait_for(lambda: owner_pid(device) == device["app"].pid, "the service owns the name")
         wait_for(lambda: all(state(d)["sync"]["state"] == "online" for d in devices), "clients online")
         # The views read these from the service instead of working them out.
         assert all(state(d)["sync"]["summary"] == "Synced"
