@@ -161,11 +161,19 @@ export default class ShellTest extends Extension {
                 if (toggled) this._changed();
                 return toggled;
             },
-            Promote: id => {
+            PromoteAsync: ([id], invocation) => {
                 record('Promote')(id);
-                if (this._rejectPromote) throw new Error('fixture: could not save');
-                if (!this._queue.promote(Number(id))) throw new Error('no such task');
-                this._changed();
+                if (this._rejectPromote) {
+                    invocation.return_dbus_error('org.queuefocus.Error.Persistence', 'fixture: could not save');
+                } else if (this._pendingPromote) {
+                    invocation.return_dbus_error('org.queuefocus.Error.Pending',
+                        `Sent, waiting for confirmation (${this._pendingPromote})`);
+                } else if (!this._queue.promote(Number(id))) {
+                    invocation.return_dbus_error('org.queuefocus.Error.InvalidArgs', 'no such task');
+                } else {
+                    this._changed();
+                    invocation.return_value(null);
+                }
             },
             Show: record('Show'),
         });
@@ -181,6 +189,11 @@ export default class ShellTest extends Extension {
     }
 
     _callsNamed(name) { return this._calls.filter(c => c.name === name); }
+
+    /** What the extension waits on, kept by it across its indicators. */
+    _focusOf() {
+        return Main.extensionManager.lookup(UUID).stateObj._focus._waiting;
+    }
 
     _result(result) {
         GLib.file_set_contents(GLib.getenv('QF_SHELL_TEST_RESULT'), JSON.stringify(result));
@@ -363,7 +376,7 @@ export default class ShellTest extends Extension {
             this._requests[count].invocation.return_dbus_error('org.queuefocus.Error.Pending',
                 `Sent, waiting for confirmation (${command})`);
             sync(command);
-            await this._wait(() => indicator._pendingFocusAdd?.command === command, 'pending receipt ID retained');
+            await this._wait(() => indicator._focus._waiting.get(command)?.entry === entry, 'pending receipt ID retained');
             check(!entry.clutter_text.editable, 'pending draft is disabled');
             await this._wait(() => !indicator._pill.reactive, 'focus_available disables the pill');
             entry.clutter_text.emit('activate');
@@ -401,6 +414,79 @@ export default class ShellTest extends Extension {
         indicator.completeTask(indicator._state.side.find(task => task.id === queued));
         await this._wait(() => !indicator._state.side.some(task => task.id === queued), 'queued task completes');
         check(!indicator._undo, 'shared queued completion never offers local undo');
+
+        // A change to Now made from the top bar with the menu shut, and refused:
+        // a notification says it was sent, and gives way to one saying why it
+        // was refused, told once though the receipt comes twice.
+        indicator.menu.close();
+        const refusedTitle = 'refused promotion';
+        const target = this._queue.add(refusedTitle, 'next');
+        this._changed();
+        await this._wait(() => indicator._state.next.some(task => task.id === target), 'task to promote appears');
+        const promoted = '44444444-4444-4444-8444-444444444444';
+        this._pendingPromote = promoted;
+        indicator.promote({id: target, title: refusedTitle});
+        await this._wait(() => indicator._focus._waiting.has(promoted), 'pending promotion is waited on');
+        this._pendingPromote = null;
+        const notifications = () => indicator._source?.notifications ?? [];
+        const titled = title => notifications().filter(n => n.title === title);
+        check(titled('Sent, waiting for confirmation').length === 1, 'with the menu shut, it says it was sent');
+        const refusedPromotion = {command: promoted, outcome: {status: 'rejected', reason: {code: 'conflict'}}};
+        this._fixture.emit_signal('CommandSettled', new GLib.Variant('(s)', [JSON.stringify(refusedPromotion)]));
+        sync(null, refusedPromotion);
+        const heading = `Could not make “${refusedTitle}” current`;
+        await this._wait(() => titled(heading).length === 1, 'the refusal is told');
+        check(titled(heading)[0].body === 'The queue changed on another device.', 'in its own words');
+        check(titled('Sent, waiting for confirmation').length === 0, 'and the sent notice gives way to it');
+        sync(null, refusedPromotion);
+        check(titled(heading).length === 1 && !indicator._focus._waiting.has(promoted), 'told once');
+        const promote = async command => {
+            this._pendingPromote = command;
+            indicator.promote({id: target, title: refusedTitle});
+            await this._wait(() => indicator._focus._waiting.has(command), 'pending promotion is waited on');
+            this._pendingPromote = null;
+        };
+        const refuse = command => ({command, outcome: {status: 'rejected', reason: {code: 'conflict'}}});
+        // The sent notice dismissed before the refusal comes is left alone:
+        // touching it then would log an error from the extension.
+        const dismissed = '55555555-5555-4555-8555-555555555555';
+        await promote(dismissed);
+        titled('Sent, waiting for confirmation')[0].destroy();
+        const before = titled(heading).length;
+        sync(null, refuse(dismissed));
+        await this._wait(() => titled(heading).length === before + 1, 'the refusal after a dismissed notice is told');
+        // Locking the screen disables the extension while a promotion waits,
+        // and the refusal comes meanwhile: the indicator after tells it.
+        const locked = '66666666-6666-4666-8666-666666666666';
+        await promote(locked);
+        global.settings.set_strv('enabled-extensions', [this.uuid]);
+        await this._wait(() => !Main.panel.statusArea[UUID], 'disabled as the screen locks');
+        sync(null, refuse(locked));
+        global.settings.set_strv('enabled-extensions', [this.uuid, UUID]);
+        await this._wait(() => Main.panel.statusArea[UUID]?._state, 'enabled again as it unlocks');
+        indicator = Main.panel.statusArea[UUID];
+        await this._wait(() => titled(heading).length === 1, 'the refusal decided while locked is told after');
+        check(!indicator._focus._waiting.has(locked), 'and is settled');
+        // The screen locks after a quick add is sent and before the service
+        // replies: the reply that names it comes to a connection already gone,
+        // and the refusal is still told after.
+        indicator.menu.open();
+        const draft = 'added as the screen locked';
+        indicator._entry.set_text(draft);
+        const asked = this._requests.length;
+        indicator._entry.clutter_text.emit('activate');
+        await this._wait(() => this._requests.length === asked + 1, 'quick add reaches the service');
+        global.settings.set_strv('enabled-extensions', [this.uuid]);
+        await this._wait(() => !Main.panel.statusArea[UUID], 'disabled before the reply');
+        const named = '77777777-7777-4777-8777-777777777777';
+        this._requests[asked].invocation.return_dbus_error('org.queuefocus.Error.Pending',
+            `Sent, waiting for confirmation (${named})`);
+        await this._wait(() => this._focusOf().has(named), 'the late reply names the change');
+        sync(null, refuse(named));
+        global.settings.set_strv('enabled-extensions', [this.uuid, UUID]);
+        await this._wait(() => Main.panel.statusArea[UUID]?._state, 'enabled again');
+        indicator = Main.panel.statusArea[UUID];
+        await this._wait(() => titled(`Could not add “${draft}”`).length === 1, 'the late-named refusal is told');
         this._queue.sync = undefined;
         this._changed();
         await this._wait(() => !indicator._state.sync, 'fixture returns to standalone');

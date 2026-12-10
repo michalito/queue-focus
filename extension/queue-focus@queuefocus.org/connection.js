@@ -45,20 +45,30 @@ export class QueueConnection {
         this._refresh();
     }
 
-    request(method, args = [], done = () => {}) {
+    /**
+     * Send a request; `done` is told how it went. An answer that comes after
+     * this connection is gone goes to `late` instead, if given: a change it
+     * sent may still be the business of whoever outlives the connection.
+     */
+    request(method, args = [], done = () => {}, late = null) {
         if (this._destroyed) return;
         this._stopping = false;
         this._cancelRetry();
         const request = {done};
         this._pending.add(request);
+        const runtime = this._runtime;
         this._runtime.call(method, args, (result, error) => {
-            if (this._destroyed || !this._pending.delete(request)) return;
             // Never replay an action: it may have committed before its reply
             // was lost. Reads reconcile what the app actually persisted.
             // Read the D-Bus error name before stripping it for display.
-            const pendingCommand = error ? this._runtime.pendingCommand?.(error) : null;
-            const failure = error ? new Error(this._runtime.errorMessage(error)) : null;
+            const pendingCommand = error ? runtime.pendingCommand?.(error) : null;
+            const failure = error ? new Error(runtime.errorMessage(error)) : null;
             if (failure && pendingCommand) failure.pendingCommand = pendingCommand;
+            if (this._destroyed) {
+                late?.(result, failure);
+                return;
+            }
+            if (!this._pending.delete(request)) return;
             done(result, failure);
             if (this._destroyed || this._stopping) return;
             if (error && this._runtime.isUnavailable(error)) {
