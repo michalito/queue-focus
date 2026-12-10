@@ -220,6 +220,9 @@ fn run_command(
         Some("service") => {}
         // The remote that sends `restart` starts the service again itself.
         Some("quit") | Some("restart") => {
+            // Settings not written yet are written now, so what the write
+            // has to say is told while clients still listen.
+            service.flush();
             if let Some(conn) = app.dbus_connection() {
                 dbus::announce_stopping(&conn);
             }

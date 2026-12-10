@@ -130,17 +130,22 @@ export class QueueConnection {
             if (event?.title) this._observers.flash(event);
             break;
         }
+        case 'Problem': {
+            // What the service has to say, under the id it keeps it by.
+            const problem = this._parse(value);
+            if (!problem) break;
+            this._legacy = false;
+            this._early = [];
+            this._tellProblem(problem);
+            break;
+        }
         case 'DurabilityWarning':
-            // The signal says the service has a problem to tell. One that can
-            // be asked is asked, which tells each problem once; an older one
-            // only has the signal, and until its answer says which, the
+            // Sent beside each Problem, for extensions that predate it. A
+            // service that sends Problem has its problems told from that; one
+            // that predates it has only this. Until it is known which, the
             // message is held.
-            if (this._legacy) {
-                this._observers.warning(value);
-            } else {
-                if (this._legacy === null) this._early = [...this._early, value].slice(-16);
-                this._readProblems();
-            }
+            if (this._legacy) this._observers.warning(value);
+            else if (this._legacy === null) this._early = [...this._early, value].slice(-16);
             break;
         }
     }
@@ -186,9 +191,11 @@ export class QueueConnection {
     }
 
     /**
-     * Ask the service for the problems it told lately, and tell each one not
-     * told yet. A service that cannot be asked is older than this extension,
-     * and its signals are all there is: those held meanwhile are told.
+     * Ask the service for the problems it told lately, which a signal can
+     * have missed: one told before this side took the service on as its
+     * owner. A failed read is tried again. A service that cannot be asked
+     * predates the Problem signal too, and its warnings are all there is:
+     * those held meanwhile are told.
      */
     _readProblems() {
         if (this._destroyed || this._stopping || this._legacy) return;
@@ -196,7 +203,10 @@ export class QueueConnection {
         this._runtime.call('GetProblems', [], (result, error) => {
             if (this._destroyed || reads !== this._problemReads) return;
             if (error) {
-                if (!this._runtime.isUnknownMethod(error)) return;
+                if (!this._runtime.isUnknownMethod(error)) {
+                    this._scheduleRetry();
+                    return;
+                }
                 this._legacy = true;
                 const early = this._early;
                 this._early = [];
@@ -207,13 +217,16 @@ export class QueueConnection {
             this._early = [];
             const problems = this._parse(result[0])?.problems;
             if (!Array.isArray(problems)) return;
-            for (const problem of problems) {
-                if (typeof problem?.id !== 'number' || typeof problem.message !== 'string') continue;
-                if (problem.id <= this._lastProblem) continue;
-                this._lastProblem = problem.id;
-                this._observers.warning(problem.message);
-            }
+            for (const problem of problems) this._tellProblem(problem);
         });
+    }
+
+    /** Tell a problem, unless this owner's has been told already. */
+    _tellProblem(problem) {
+        if (typeof problem?.id !== 'number' || typeof problem.message !== 'string') return;
+        if (problem.id <= this._lastProblem) return;
+        this._lastProblem = problem.id;
+        this._observers.warning(problem.message);
     }
 
     _parse(json) {

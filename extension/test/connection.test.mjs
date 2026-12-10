@@ -287,24 +287,27 @@ test('valid live settings recover a failed read and cancel its scheduled retry',
 
 const problems = (...messages) => ({problems: messages.map(([id, message]) => ({id, message}))});
 
-test('a service that can be asked tells each problem once, however it is heard of', () => {
-    const {runtime, seen} = setup();
+test('each problem is told once, from the signal or the read, whichever comes first', () => {
+    const {runtime, seen, connection} = setup();
     healthy(runtime);
-    // Told before this extension was listening: found in the first read.
+    // Told before this side was listening: found in the first read.
     runtime.reply('GetProblems', problems([1, 'found at start']));
     assert.deepEqual(seen.warning, ['found at start']);
-    // A signal asks again, and only what is new is told.
+    // Told live: the Problem signal tells it, and the older signal beside it
+    // says nothing more.
+    runtime.signal('Problem', {id: 2, message: 'settings cannot be written'});
     runtime.signal('DurabilityWarning', 'settings cannot be written');
-    runtime.reply('GetProblems', problems([1, 'found at start'], [2, 'settings cannot be written']));
     assert.deepEqual(seen.warning, ['found at start', 'settings cannot be written']);
     // Every refresh reads them again, and tells nothing twice.
-    runtime.latest('GetState').done([JSON.stringify(snapshot('again'))], null);
+    const reads = runtime.calls.filter(c => c.method === 'GetProblems').length;
+    connection.refresh();
     healthy(runtime);
+    assert.equal(runtime.calls.filter(c => c.method === 'GetProblems').length, reads + 1);
     runtime.reply('GetProblems', problems([1, 'found at start'], [2, 'settings cannot be written']));
     assert.equal(seen.warning.length, 2);
 });
 
-test('a signal before the service says whether it can be asked is held until it does', () => {
+test('a warning before the service says which kind it is waits until it does', () => {
     for (const modern of [true, false]) {
         const {runtime, seen} = setup();
         healthy(runtime);
@@ -316,28 +319,38 @@ test('a signal before the service says whether it can be asked is held until it 
     }
 });
 
-test('a failed read is not taken for an older service, and is asked again', () => {
+test('a failed read is not taken for an older service, and is tried again', () => {
     const {runtime, seen} = setup();
     healthy(runtime);
     runtime.reply('GetProblems', null, new Error('timed out'));
-    runtime.signal('DurabilityWarning', 'retried');
-    assert.deepEqual(seen.warning, []);
-    runtime.reply('GetProblems', problems([1, 'retried']));
-    assert.deepEqual(seen.warning, ['retried']);
+    assert.equal(runtime.timers.size, 1, 'a retry is scheduled');
+    runtime.tick();
+    healthy(runtime);
+    runtime.reply('GetProblems', problems([1, 'found on retry']));
+    assert.deepEqual(seen.warning, ['found on retry']);
+});
+
+test('a problem told as the service stops is still told', () => {
+    const {runtime, seen} = setup();
+    healthy(runtime);
+    runtime.reply('GetProblems', problems());
+    runtime.signal('Stopping');
+    runtime.signal('Problem', {id: 1, message: 'settings could not be written at quit'});
+    runtime.signal('DurabilityWarning', 'settings could not be written at quit');
+    assert.deepEqual(seen.warning, ['settings could not be written at quit']);
 });
 
 test('an old owners answer cannot tell problems for the new one, whose ids start afresh', () => {
-    const {runtime, seen} = setup();
+    const {runtime, seen, connection} = setup();
     healthy(runtime);
     runtime.reply('GetProblems', problems([5, 'from the old service']));
-    const late = runtime.latest('GetProblems');
-    runtime.signal('DurabilityWarning', 'old');
+    connection.refresh();
     const stale = runtime.latest('GetProblems');
     runtime.changeOwner(':1.11');
     stale.done([JSON.stringify(problems([6, 'old']))], null);
     assert.deepEqual(seen.warning, ['from the old service'], 'the old answer is dropped');
     healthy(runtime);
     runtime.reply('GetProblems', problems([1, 'found by the new service']));
+    runtime.signal('Problem', {id: 1, message: 'found by the new service'});
     assert.deepEqual(seen.warning, ['from the old service', 'found by the new service']);
-    assert.notEqual(late, stale);
 });

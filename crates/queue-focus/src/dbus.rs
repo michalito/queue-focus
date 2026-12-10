@@ -58,6 +58,7 @@ const XML: &str = r#"
     <signal name="SettingsChanged"><arg type="s" name="json"/></signal>
     <signal name="Flash"><arg type="s" name="json"/></signal>
     <signal name="DurabilityWarning"><arg type="s" name="message"/></signal>
+    <signal name="Problem"><arg type="s" name="json"/></signal>
     <signal name="Stopping"/>
   </interface>
 </node>
@@ -149,11 +150,15 @@ pub fn announce_stopping(conn: &gio::DBusConnection) {
 
 /// Tell clients something the service has to say about saving: a change
 /// that committed short of durable storage, or a problem no window was
-/// showing to say. It is kept a while for `GetProblems`, since a client can
-/// miss the signal: one that started the service, or one that came back to
-/// it, is not listening to it yet when the service says what it found.
+/// showing to say. It goes out with the id it is kept under, as `Problem`,
+/// and as `DurabilityWarning` for clients that predate that. It is kept a
+/// while for `GetProblems`, since a client can miss the signal: one that
+/// started the service, or came back to it, is not listening to it yet when
+/// the service says what it found.
 pub fn warn(conn: &gio::DBusConnection, message: &str) {
-    TOLD.with(|told| told.borrow_mut().keep(message));
+    let id = TOLD.with(|told| told.borrow_mut().keep(message));
+    let problem = serde_json::json!({"id": id, "message": message}).to_string();
+    emit(conn, "Problem", Some(&(problem,).to_variant()));
     emit(conn, "DurabilityWarning", Some(&(message,).to_variant()));
 }
 
@@ -172,13 +177,15 @@ struct Told {
 }
 
 impl Told {
-    fn keep(&mut self, message: &str) {
+    /// Keep `message`, and give the id it is kept under.
+    fn keep(&mut self, message: &str) -> u64 {
         self.next += 1;
         self.recent
             .push_back((self.next, Instant::now(), message.to_string()));
         if self.recent.len() > KEPT {
             self.recent.pop_front();
         }
+        self.next
     }
 
     fn json(&mut self, now: Instant) -> String {

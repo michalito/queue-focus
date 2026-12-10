@@ -19,13 +19,19 @@ const xml = `<node><interface name="org.queuefocus.QueueFocus1">
 <signal name="SyncStatusChanged"><arg type="s"/></signal>
 <signal name="CommandSettled"><arg type="s"/></signal>
 <signal name="DurabilityWarning"><arg type="s"/></signal>
+<signal name="Problem"><arg type="s"/></signal>
 <signal name="Stopping"/>
 </interface></node>`;
 let completion;
 let completionCalls = 0;
 let problems = JSON.stringify({problems: []});
-// Said once more, as a signal, just before the next answer to GetProblems.
+// Said once more, as signals, just before the next answer to GetProblems.
 let sayBeforeAnswer = null;
+// Tell a problem as the service does: with its id, and in the older signal.
+function tell(id, message) {
+    exported.emit_signal('Problem', new GLib.Variant('(s)', [JSON.stringify({id, message})]));
+    exported.emit_signal('DurabilityWarning', new GLib.Variant('(s)', [message]));
+}
 let title = 'initial';
 const snapshot = () => JSON.stringify({current: {id: 1, title}, now: [], side: [], next: [], later: []});
 const exported = Gio.DBusExportedObject.wrapJSObject(xml, {
@@ -40,7 +46,7 @@ const exported = Gio.DBusExportedObject.wrapJSObject(xml, {
     },
     GetProblemsAsync(_args, invocation) {
         if (sayBeforeAnswer) {
-            exported.emit_signal('DurabilityWarning', new GLib.Variant('(s)', [sayBeforeAnswer]));
+            tell(1, sayBeforeAnswer);
             sayBeforeAnswer = null;
         }
         invocation.return_value(new GLib.Variant('(s)', [problems]));
@@ -115,7 +121,7 @@ async function run() {
     const startup = 'found when the service started';
     problems = JSON.stringify({problems: [{id: 1, message: startup}]});
     sayBeforeAnswer = startup;
-    await own(() => exported.emit_signal('DurabilityWarning', new GLib.Variant('(s)', [startup])));
+    await own(() => tell(1, startup));
     await waitFor(() => states.at(-1)?.current?.title === 'changed');
     await waitFor(() => warnings.length > 0);
     completion.return_value(new GLib.Variant('(ts)', [1, 'old completion']));
@@ -144,6 +150,14 @@ async function run() {
     check(settlements.at(-1).command === pending.pendingCommand, 'settlement signal round trip');
     check(sayBeforeAnswer === null, 'a signal came just before the first answer');
     check(warnings.length === 1 && warnings[0] === startup, `startup problem told once: ${JSON.stringify(warnings)}`);
+    // Told live, a problem is told at once, and once.
+    const live = 'settings could not be written';
+    tell(2, live);
+    await waitFor(() => warnings.length > 1);
+    connection.refresh();
+    const read = states.length;
+    await waitFor(() => states.length > read);
+    check(JSON.stringify(warnings) === JSON.stringify([startup, live]), `live problem told once: ${JSON.stringify(warnings)}`);
     connection.destroy();
     connection.destroy();
     print('D-Bus adapter integration passed: snapshots, signals, owner loss, stale reply, startup problems, cleanup');

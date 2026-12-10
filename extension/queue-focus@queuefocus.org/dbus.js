@@ -25,6 +25,7 @@ const IFACE_XML = `
     <signal name="SettingsChanged"><arg type="s" name="json"/></signal>
     <signal name="Flash"><arg type="s" name="json"/></signal>
     <signal name="DurabilityWarning"><arg type="s" name="message"/></signal>
+    <signal name="Problem"><arg type="s" name="json"/></signal>
     <signal name="Stopping"/>
   </interface>
 </node>`;
@@ -37,7 +38,7 @@ class DBusRuntime {
         this._proxy = new QueueFocusProxy(Gio.DBus.session, BUS_NAME, OBJ_PATH, (_proxy, error) => {
             if (!this._destroyed) events.ready(error);
         });
-        this._signals = ['Changed', 'SyncStatusChanged', 'CommandSettled', 'SettingsChanged', 'Flash', 'DurabilityWarning', 'Stopping']
+        this._signals = ['Changed', 'SyncStatusChanged', 'CommandSettled', 'SettingsChanged', 'Flash', 'DurabilityWarning', 'Problem', 'Stopping']
             .map(name => this._proxy.connectSignal(name, (_proxy, sender, args) => {
                 events.signal(sender, name, args[0]);
             }));
