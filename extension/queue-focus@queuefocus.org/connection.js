@@ -153,9 +153,10 @@ export class QueueConnection {
     _refresh() {
         if (this._destroyed || this._stopping) return;
         this._cancelRetry();
-        // Recovery means both snapshots are healthy in this refresh. A
-        // working task stream must not reset retries for broken settings.
-        this._stateReady = this._settingsReady = false;
+        // Recovery means both snapshots, and the problems told lately, were
+        // read in this refresh. A working task stream must not reset retries
+        // for broken settings.
+        this._stateReady = this._settingsReady = this._problemsReady = false;
         const reads = ++this._reads;
         const stateVersion = this._stateVersion;
         const syncVersion = this._syncVersion;
@@ -186,7 +187,7 @@ export class QueueConnection {
     _forgetProblems() {
         this._legacy = null;
         this._early = [];
-        this._lastProblem = 0;
+        this._told = new Set();
         this._problemReads = (this._problemReads ?? 0) + 1;
     }
 
@@ -198,7 +199,11 @@ export class QueueConnection {
      * those held meanwhile are told.
      */
     _readProblems() {
-        if (this._destroyed || this._stopping || this._legacy) return;
+        if (this._destroyed || this._stopping) return;
+        if (this._legacy) {
+            this._problemsReady = true;
+            return;
+        }
         const reads = ++this._problemReads;
         this._runtime.call('GetProblems', [], (result, error) => {
             if (this._destroyed || reads !== this._problemReads) return;
@@ -211,21 +216,28 @@ export class QueueConnection {
                 const early = this._early;
                 this._early = [];
                 for (const message of early) this._observers.warning(message);
-                return;
+            } else {
+                this._legacy = false;
+                this._early = [];
+                const problems = this._parse(result[0])?.problems;
+                if (Array.isArray(problems)) for (const problem of problems) this._tellProblem(problem);
             }
-            this._legacy = false;
-            this._early = [];
-            const problems = this._parse(result[0])?.problems;
-            if (!Array.isArray(problems)) return;
-            for (const problem of problems) this._tellProblem(problem);
+            this._problemsReady = true;
+            this._recovered();
         });
     }
 
-    /** Tell a problem, unless this owner's has been told already. */
+    /**
+     * Tell a problem, unless this owner's has been told already. A signal
+     * can tell a newer problem before a read tells an older one it missed,
+     * so each id told is remembered, not just the last. The service keeps
+     * only its sixteen newest, so the newest few dozen told are enough.
+     */
     _tellProblem(problem) {
         if (typeof problem?.id !== 'number' || typeof problem.message !== 'string') return;
-        if (problem.id <= this._lastProblem) return;
-        this._lastProblem = problem.id;
+        if (this._told.has(problem.id)) return;
+        this._told.add(problem.id);
+        if (this._told.size > 32) this._told.delete(Math.min(...this._told));
         this._observers.warning(problem.message);
     }
 
@@ -262,14 +274,16 @@ export class QueueConnection {
     }
 
     _recovered() {
-        if (!this._stateReady || !this._settingsReady) return;
+        if (!this._stateReady || !this._settingsReady || !this._problemsReady) return;
         this._retryMs = RETRY_MS;
         this._cancelRetry();
     }
 
     _idle() {
-        this._stateReady = this._settingsReady = false;
+        this._stateReady = this._settingsReady = this._problemsReady = false;
         ++this._reads;
+        // No service, no problems: an answer still to come is let go.
+        ++this._problemReads;
         this._cancelRetry();
         this._observers.state(null);
     }
