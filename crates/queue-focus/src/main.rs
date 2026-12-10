@@ -197,7 +197,9 @@ fn name_has_owner(conn: &gio::DBusConnection) -> bool {
 /// it has opened it, or says why it could not.
 fn ready_service() -> Result<String, String> {
     let conn = session_bus().ok_or("no session bus")?;
-    let owner = service_owner().ok_or("nothing owns its name")?;
+    // Started for this command and gone before it owned its name, or never
+    // started: either way its output was thrown away.
+    let owner = service_owner().ok_or("it is not running; run `queue-focus service` to see why")?;
     conn.call_sync(
         Some(&owner),
         dbus::PATH,
