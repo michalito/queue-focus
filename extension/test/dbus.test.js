@@ -14,13 +14,18 @@ const xml = `<node><interface name="org.queuefocus.QueueFocus1">
 <method name="CompleteCurrent"><arg type="t" direction="out"/><arg type="s" direction="out"/></method>
 <method name="Promote"><arg type="t" direction="in"/></method>
 <method name="TogglePause"><arg type="b" direction="out"/></method>
+<method name="GetProblems"><arg type="s" direction="out"/></method>
 <signal name="Changed"><arg type="s"/></signal>
 <signal name="SyncStatusChanged"><arg type="s"/></signal>
 <signal name="CommandSettled"><arg type="s"/></signal>
+<signal name="DurabilityWarning"><arg type="s"/></signal>
 <signal name="Stopping"/>
 </interface></node>`;
 let completion;
 let completionCalls = 0;
+let problems = JSON.stringify({problems: []});
+// Said once more, as a signal, just before the next answer to GetProblems.
+let sayBeforeAnswer = null;
 let title = 'initial';
 const snapshot = () => JSON.stringify({current: {id: 1, title}, now: [], side: [], next: [], later: []});
 const exported = Gio.DBusExportedObject.wrapJSObject(xml, {
@@ -32,6 +37,13 @@ const exported = Gio.DBusExportedObject.wrapJSObject(xml, {
     TogglePauseAsync(_args, invocation) {
         invocation.return_dbus_error('org.queuefocus.Error.Pending',
             'Sent, waiting for confirmation (11111111-1111-4111-8111-111111111111)');
+    },
+    GetProblemsAsync(_args, invocation) {
+        if (sayBeforeAnswer) {
+            exported.emit_signal('DurabilityWarning', new GLib.Variant('(s)', [sayBeforeAnswer]));
+            sayBeforeAnswer = null;
+        }
+        invocation.return_value(new GLib.Variant('(s)', [problems]));
     },
     CompleteCurrentAsync(_args, invocation) {
         ++completionCalls;
@@ -58,9 +70,12 @@ function waitFor(predicate) {
         });
     });
 }
-function own() {
+function own(acquired = () => {}) {
     return new Promise(resolve => {
-        ownerId = Gio.bus_own_name_on_connection(bus, name, Gio.BusNameOwnerFlags.NONE, resolve, null);
+        ownerId = Gio.bus_own_name_on_connection(bus, name, Gio.BusNameOwnerFlags.NONE, () => {
+            acquired();
+            resolve();
+        }, null);
     });
 }
 let failed = false;
@@ -70,11 +85,12 @@ async function run() {
     const settings = [];
     const statuses = [];
     const settlements = [];
+    const warnings = [];
     connection = connectQueue({
         state: value => states.push(value),
         settings: value => settings.push(value),
         flash: () => {},
-        warning: () => {},
+        warning: value => warnings.push(value),
         status: value => statuses.push(value),
         settled: value => settlements.push(value),
     });
@@ -93,8 +109,15 @@ async function run() {
     ownerId = null;
     await waitFor(() => outcomes.length === 1 && states.at(-1) === null);
     check(outcomes[0][1]?.message.includes('could be confirmed'), 'interruption reported');
-    await own();
+    // What the service says the moment it starts comes before this side has
+    // taken it on as the owner, and again just before the first answer to
+    // asking it: it is told once, read back from the service.
+    const startup = 'found when the service started';
+    problems = JSON.stringify({problems: [{id: 1, message: startup}]});
+    sayBeforeAnswer = startup;
+    await own(() => exported.emit_signal('DurabilityWarning', new GLib.Variant('(s)', [startup])));
     await waitFor(() => states.at(-1)?.current?.title === 'changed');
+    await waitFor(() => warnings.length > 0);
     completion.return_value(new GLib.Variant('(ts)', [1, 'old completion']));
     bus.flush_sync(null);
 
@@ -119,9 +142,11 @@ async function run() {
     await waitFor(() => statuses.length && settlements.length);
     check(statuses.at(-1).focus_command === pending.pendingCommand, 'status signal round trip');
     check(settlements.at(-1).command === pending.pendingCommand, 'settlement signal round trip');
+    check(sayBeforeAnswer === null, 'a signal came just before the first answer');
+    check(warnings.length === 1 && warnings[0] === startup, `startup problem told once: ${JSON.stringify(warnings)}`);
     connection.destroy();
     connection.destroy();
-    print('D-Bus adapter integration passed: snapshots, signals, owner loss, stale reply, cleanup');
+    print('D-Bus adapter integration passed: snapshots, signals, owner loss, stale reply, startup problems, cleanup');
 }
 run().catch(error => {
     failed = true;

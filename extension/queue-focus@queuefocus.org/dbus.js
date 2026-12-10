@@ -18,6 +18,7 @@ const IFACE_XML = `
     <method name="Promote"><arg type="t" name="id" direction="in"/></method>
     <method name="Show"><arg type="s" name="view" direction="in"/></method>
     <method name="GetSettings"><arg type="s" name="json" direction="out"/></method>
+    <method name="GetProblems"><arg type="s" name="json" direction="out"/></method>
     <signal name="Changed"><arg type="s" name="json"/></signal>
     <signal name="SyncStatusChanged"><arg type="s" name="json"/></signal>
     <signal name="CommandSettled"><arg type="s" name="json"/></signal>
@@ -64,6 +65,10 @@ class DBusRuntime {
 
     isUnavailable(error) {
         return error.matches?.(Gio.DBusError, Gio.DBusError.SERVICE_UNKNOWN) ?? false;
+    }
+
+    isUnknownMethod(error) {
+        return error.matches?.(Gio.DBusError, Gio.DBusError.UNKNOWN_METHOD) ?? false;
     }
 
     pendingCommand(error) {

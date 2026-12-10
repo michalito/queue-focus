@@ -20,6 +20,7 @@ export class QueueConnection {
         this._lastSync = null;
         this._settingsVersion = 0;
         this._pending = new Set();
+        this._forgetProblems();
         runtime.start({
             ready: error => {
                 if (this._destroyed) return;
@@ -72,6 +73,7 @@ export class QueueConnection {
         if (this._destroyed || owner === this._owner) return;
         const previous = this._owner;
         this._owner = owner;
+        this._forgetProblems();
         this._lastSync = null;
         ++this._syncVersion;
         this._stateReady = this._settingsReady = false;
@@ -129,7 +131,16 @@ export class QueueConnection {
             break;
         }
         case 'DurabilityWarning':
-            this._observers.warning(value);
+            // The signal says the service has a problem to tell. One that can
+            // be asked is asked, which tells each problem once; an older one
+            // only has the signal, and until its answer says which, the
+            // message is held.
+            if (this._legacy) {
+                this._observers.warning(value);
+            } else {
+                if (this._legacy === null) this._early = [...this._early, value].slice(-16);
+                this._readProblems();
+            }
             break;
         }
     }
@@ -159,6 +170,49 @@ export class QueueConnection {
             this._observers.state(null);
             if (this._runtime.isUnavailable(error)) this._idle();
             else this._scheduleRetry();
+        });
+        this._readProblems();
+    }
+
+    /**
+     * A new owner's problems are its own: it has told none of them here yet,
+     * and whether it can be asked for them is not known until it answers.
+     */
+    _forgetProblems() {
+        this._legacy = null;
+        this._early = [];
+        this._lastProblem = 0;
+        this._problemReads = (this._problemReads ?? 0) + 1;
+    }
+
+    /**
+     * Ask the service for the problems it told lately, and tell each one not
+     * told yet. A service that cannot be asked is older than this extension,
+     * and its signals are all there is: those held meanwhile are told.
+     */
+    _readProblems() {
+        if (this._destroyed || this._stopping || this._legacy) return;
+        const reads = ++this._problemReads;
+        this._runtime.call('GetProblems', [], (result, error) => {
+            if (this._destroyed || reads !== this._problemReads) return;
+            if (error) {
+                if (!this._runtime.isUnknownMethod(error)) return;
+                this._legacy = true;
+                const early = this._early;
+                this._early = [];
+                for (const message of early) this._observers.warning(message);
+                return;
+            }
+            this._legacy = false;
+            this._early = [];
+            const problems = this._parse(result[0])?.problems;
+            if (!Array.isArray(problems)) return;
+            for (const problem of problems) {
+                if (typeof problem?.id !== 'number' || typeof problem.message !== 'string') continue;
+                if (problem.id <= this._lastProblem) continue;
+                this._lastProblem = problem.id;
+                this._observers.warning(problem.message);
+            }
         });
     }
 

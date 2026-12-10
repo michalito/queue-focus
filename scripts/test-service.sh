@@ -253,6 +253,14 @@ rm "$FAIL_DIR_SYNC"
 wait_for 10 "DurabilityWarning is broadcast" signal_seen DurabilityWarning
 grep "$IFACE.DurabilityWarning " "$SIGNALS" | grep -q "could not make the change crash-safe" ||
   fail "the durability warning does not say what happened"
+# A client that was not listening yet can still read it back, and the
+# settings the service could not read when it started, which it told before
+# anyone could have been listening.
+problems=$(call GetProblems)
+grep -q '"message":"saved [^"]* could not make the change crash-safe' <<<"$problems" ||
+  fail "GetProblems does not keep the durability warning: $problems"
+grep -q '"message":"could not read [^"]*settings.json' <<<"$problems" ||
+  fail "GetProblems does not keep what was found at start: $problems"
 [ "$(signal_count Changed)" -gt "$changed" ] || fail "a committed change was not broadcast"
 expect_state '[t["id"] for t in s["later"]]' '[1, 7]'
 
