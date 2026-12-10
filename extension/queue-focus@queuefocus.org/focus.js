@@ -69,7 +69,9 @@ export class FocusCommands {
         this._lastSync = sync;
         // A status comes to whoever is telling now, who tells what was
         // settled while nobody was.
-        for (const [what, settlement] of this._untold.splice(0)) this._observers?.settled(what, settlement);
+        if (this._observers) {
+            for (const [what, settlement] of this._untold.splice(0)) this._observers.settled(what, settlement);
+        }
         if (sync.last_focus_settlement) this.settle(sync.last_focus_settlement);
         if (!this._reconnected) return;
         this._reconnected = false;

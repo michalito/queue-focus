@@ -107,7 +107,17 @@ fn main() -> glib::ExitCode {
         // though the change it sent may still be applied: the answer is not
         // known, which is what status 3 says.
         let waits = waits_for_answer();
-        let serving = waits.then(service_owner).flatten();
+        let serving = if waits {
+            match ready_service() {
+                Ok(owner) => Some(owner),
+                Err(error) => {
+                    eprintln!("queue-focus: the service is not running: {error}");
+                    return glib::ExitCode::from(1);
+                }
+            }
+        } else {
+            None
+        };
         let code = app.run();
         // Every answer the service gives a waiting command is its own status;
         // 1 is what a lost one comes to, or a change refused before it was
@@ -180,6 +190,32 @@ fn name_has_owner(conn: &gio::DBusConnection) -> bool {
 }
 
 /// The unique name of the process that owns the service's bus name.
+/// The process that serves the queue, once it has opened it, for a command
+/// that will wait on the server's answer. A service owns its bus name before
+/// it opens the queue, and one that cannot open it stops before it takes any
+/// command: asked for the queue, the process that owns the name answers once
+/// it has opened it, or says why it could not.
+fn ready_service() -> Result<String, String> {
+    let conn = session_bus().ok_or("no session bus")?;
+    let owner = service_owner().ok_or("nothing owns its name")?;
+    conn.call_sync(
+        Some(&owner),
+        dbus::PATH,
+        dbus::IFACE,
+        "GetState",
+        None,
+        None,
+        gio::DBusCallFlags::NO_AUTO_START,
+        25_000,
+        gio::Cancellable::NONE,
+    )
+    .map_err(|mut error| {
+        gio::DBusError::strip_remote_error(&mut error);
+        error.to_string()
+    })?;
+    Ok(owner)
+}
+
 fn service_owner() -> Option<String> {
     let conn = session_bus()?;
     bus_call(&conn, "GetNameOwner", (APP_ID,).to_variant())

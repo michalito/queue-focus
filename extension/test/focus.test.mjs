@@ -126,3 +126,16 @@ test('a receipt that settles a change while nobody tells is told by whoever come
     focus.status(status(refused('late')));
     assert.deepEqual(told, [['second', {doing: 'make it current'}, 'rejected']]);
 });
+
+test('a status that comes with nobody to tell keeps what waits to be told', () => {
+    const told = [];
+    const focus = new FocusCommands();
+    focus.attach({settled: () => {}, lost: () => {}});
+    focus.status(status(refused('late')));
+    focus.detach(what => what);
+    focus.sent('late', {doing: 'make it current'});
+    focus.status(status(refused('late')));
+    focus.attach({settled: (what) => told.push(what), lost: () => {}});
+    focus.status(status(refused('late')));
+    assert.deepEqual(told, [{doing: 'make it current'}]);
+});
