@@ -278,6 +278,11 @@ impl Ui {
         self.main.get().expect("built above")
     }
 
+    /// The main window, where changes other than adds are made, once built.
+    fn main_toplevel(&self) -> Option<gtk::Window> {
+        self.main.get().map(|m| m.window.clone().upcast())
+    }
+
     /// The window an alert goes over: the one the user is in, else the quick
     /// add window, which opens in front of the main one. A dialog presented
     /// on a hidden window is never seen, so only visible ones are offered.
@@ -343,7 +348,8 @@ impl Ui {
     }
 
     /// As `request`, for a change that `waiter` waits on if it is sent. A
-    /// problem with an add is told over the window it was typed in.
+    /// problem with an add is told over the window it was typed in, and one
+    /// with any other change over the main window, where it was made.
     fn request_for<R>(
         &self,
         waiter: Waiter<gtk::Entry>,
@@ -351,7 +357,7 @@ impl Ui {
     ) -> Answer<R> {
         let over = match &waiter {
             Waiter::Add { entry, .. } => entry.root().and_downcast::<gtk::Window>(),
-            Waiter::Change => None,
+            Waiter::Change => self.main_toplevel(),
         };
         let result = self.service.request(f);
         if let Ok(Submitted::Pending(command)) = result {
@@ -464,7 +470,8 @@ impl Ui {
         match waiter {
             Waiter::Change => {
                 if let Some(reason) = refusal {
-                    self.alert("Shared change was not applied", &reason);
+                    let main = self.main_toplevel();
+                    self.alert_over(main.as_ref(), "Shared change was not applied", &reason);
                 }
             }
             Waiter::Add {

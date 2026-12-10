@@ -1270,6 +1270,23 @@ fn receipts_settle_what_the_window_sent() {
     close_alert(&window);
     received(command, refused());
     assert!(window.visible_dialog().is_none(), "told once");
+    // Over the main window, where it was made, though the quick add window
+    // has come up in front since.
+    ui.quick_add_dialog();
+    settle();
+    let quick = ui.quick.get().unwrap();
+    assert!(quick.window.is_active());
+    let command = Id::new_v4();
+    ui.wait(command, Waiter::Change);
+    received(command, refused());
+    assert!(
+        alerted("Shared change was not applied"),
+        "over the main window"
+    );
+    assert!(!quick.alerting());
+    close_alert(&window);
+    quick.window.close();
+    settle();
     // A receipt for a change sent from elsewhere is not this window's to tell.
     received(Id::new_v4(), refused());
     assert!(window.visible_dialog().is_none());
