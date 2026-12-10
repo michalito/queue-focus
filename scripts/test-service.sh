@@ -291,9 +291,21 @@ PY
 
 # ---- stopping -------------------------------------------------------------------
 
-"$BIN" quit
+# Settings that cannot be written as the service stops are told to whoever
+# stopped it, and on the bus, rather than in a window about to close.
+"$BIN" settings
+call SetSettings '{"interval_min": 2}' >/dev/null
+mv "$DATA/settings.json" "$TEST_ROOT/settings.json.saved"
+mkdir "$DATA/settings.json"
+# The writer fails first, and tells the window; quitting tells it again.
+wait_for 10 "the settings write fails" grep -q "could not save .*settings.json" "$TEST_ROOT/service.log"
+quit_err=$("$BIN" quit 2>&1 >/dev/null) || fail "quit failed: $quit_err"
+grep -q "queue-focus: warning: .*settings" <<<"$quit_err" ||
+  fail "quit did not say the settings were not saved: $quit_err"
 wait_for 10 "the service exits" bash -c "! kill -0 $service_pid 2>/dev/null"
 signal_seen Stopping || fail "Stopping was not broadcast"
+grep "$IFACE.DurabilityWarning " "$SIGNALS" | grep -q "settings" ||
+  fail "the settings left unsaved at quit were not told on the bus"
 python3 - "$DATA/tasks.json" <<'PY' || fail "the task file does not hold the queue"
 import json, sys
 stored = json.load(open(sys.argv[1]))

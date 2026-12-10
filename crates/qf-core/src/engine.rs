@@ -513,6 +513,12 @@ impl Engine {
         self.settings.flush()
     }
 
+    /// Whether a failure to write the settings was reported and no write
+    /// has worked since: changes made meanwhile are not in the file.
+    pub fn settings_unsaved(&self) -> bool {
+        self.settings.in_outage()
+    }
+
     // ---- the clock -----------------------------------------------------
 
     /// One second of the engine: the settings writer and the reminder. `now`

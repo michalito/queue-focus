@@ -203,6 +203,20 @@ impl Service {
         self.report(problem);
     }
 
+    /// As `flush`, but what went wrong is handed back rather than told: the
+    /// service is stopping, and its windows go with it. An outage told
+    /// before, maybe in one of those windows, is handed back again, since
+    /// what it could not write is lost with the process.
+    pub fn write_settings(&self) -> Option<String> {
+        let mut engine = self.engine.borrow_mut();
+        engine.flush().or_else(|| {
+            engine.settings_unsaved().then(|| {
+                "the settings could not be saved: changes made since they last were are lost"
+                    .to_string()
+            })
+        })
+    }
+
     fn tick(&self) {
         // One instant for the deadline, the timer and the quiet hours.
         let now = qf_core::unix_now();
