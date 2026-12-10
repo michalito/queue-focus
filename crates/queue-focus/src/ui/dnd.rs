@@ -9,10 +9,11 @@
 //! and a drop is refused. The layout can shift under a pointer held still —
 //! the sync line wrapping, the window resized — and a line moves with its row,
 //! so the drop still lands where the line shows. A promise holds only while
-//! its line is in sight: one scrolled or clipped out of view is withdrawn,
-//! and none is made for a line that would be drawn there. What rebuilds the
-//! rows, opens the Later shelf or changes the page forgets the promise, and
-//! the pointer has to move before it makes another.
+//! its line is in sight: one carried out of view — scrolled away, or cut off
+//! as the view shrinks or the rows reflow — is withdrawn once the window has
+//! been laid out again, and none is made for a line that would be drawn
+//! there. What rebuilds the rows, opens the Later shelf or changes the page
+//! forgets the promise, and the pointer has to move before it makes another.
 use super::placement::Destination;
 use super::widgets::row_id;
 use super::Ui;
@@ -341,12 +342,17 @@ impl Highlight {
 }
 
 /// Where a widget's line is painted, as the stylesheet paints it, two pixels
-/// thick: inside the top of a row, in the gap above a Side card, inside the
-/// bottom of a list.
+/// thick.
 #[derive(Clone, Copy)]
 enum LineAt {
+    /// Inside the top of a row, under the hairline Board's rows draw there:
+    /// a line inset into a box, as a shadow or a background image, is painted
+    /// inside its border, which is where a row's content starts, rows having
+    /// no padding.
     Top,
+    /// In the gap above a Side card, outside it.
     Above,
+    /// Inside the bottom of a list, which has no border.
     Bottom,
 }
 
@@ -369,7 +375,8 @@ fn line_before(row: &gtk::Widget) -> LineAt {
 /// Its place is reckoned from painted boxes, and within what scrolls against
 /// how far that is scrolled now: GTK lays the content out at minus the
 /// scroll, so the content's own top says how far it was scrolled when last
-/// laid out, and a scroll counts the moment it is made.
+/// laid out, and a scroll counts the moment it is made. GTK lays it out on
+/// whole pixels, dropping a scroll's fraction, and so is it reckoned here.
 fn line_in_view(widget: &gtk::Widget, at: LineAt) -> bool {
     if !widget.is_drawable() || !fully_revealed(widget) {
         return false;
@@ -387,23 +394,57 @@ fn line_in_view(widget: &gtk::Widget, at: LineAt) -> bool {
         .downcast_ref::<gtk::Viewport>()
         .and_then(gtk::Viewport::child)
         .unwrap_or_else(|| viewport.clone());
-    let (Some(bounds), Some(laid_out_at)) = (
-        widget.compute_bounds(&viewport),
+    let (Some((top, bottom)), Some(laid_out_at)) = (
+        painted_band(widget, at, &viewport),
         content.compute_bounds(&viewport),
     ) else {
         return false;
     };
-    let (top, bottom) = match at {
-        LineAt::Top => (bounds.y(), bounds.y() + LINE),
+    let scrolled = view.vadjustment();
+    let scroll = scrolled.value().trunc();
+    let now = |y: f32| f64::from(y - laid_out_at.y()) - scroll;
+    now(top) >= 0.0 && now(bottom) <= scrolled.page_size()
+}
+
+/// The band `widget` paints its line in, top and bottom, in the coordinates
+/// of `within`. A widget's bounds are its border box, and its own origin is
+/// where its content starts.
+fn painted_band(widget: &gtk::Widget, at: LineAt, within: &gtk::Widget) -> Option<(f32, f32)> {
+    let bounds = widget.compute_bounds(within)?;
+    Some(match at {
+        LineAt::Top => {
+            let top = widget
+                .compute_point(within, &gtk::graphene::Point::zero())?
+                .y();
+            (top, top + LINE)
+        }
         LineAt::Above => (bounds.y() - LINE, bounds.y()),
         LineAt::Bottom => (
             bounds.y() + bounds.height() - LINE,
             bounds.y() + bounds.height(),
         ),
-    };
-    let scrolled = view.vadjustment();
-    let now = |y: f32| f64::from(y - laid_out_at.y()) - scrolled.value();
-    now(top) >= 0.0 && now(bottom) <= scrolled.page_size()
+    })
+}
+
+/// The line a mark of `class` on `widget` paints, if it paints one rather
+/// than a ring.
+fn line_of(widget: &gtk::Widget, class: &str) -> Option<LineAt> {
+    match class {
+        "drop-before" => Some(line_before(widget)),
+        "drop-end" => Some(LineAt::Bottom),
+        _ => None,
+    }
+}
+
+/// Where a mark of `class` on `widget` is reckoned to paint its line, for a
+/// test to hold against the pixels the stylesheet paints.
+#[cfg(test)]
+pub(super) fn reckoned_band(
+    widget: &gtk::Widget,
+    class: &str,
+    within: &gtk::Widget,
+) -> Option<(f32, f32)> {
+    painted_band(widget, line_of(widget, class)?, within)
 }
 
 /// Whether no shelf `widget` is in is shut, or opening or closing, which
@@ -425,11 +466,13 @@ fn fully_revealed(widget: &gtk::Widget) -> bool {
 /// what it rings is drawn.
 fn marks_in_view() -> bool {
     MARKED.with(|marked| {
-        marked.borrow().iter().all(|(widget, class)| match *class {
-            "drop-before" => line_in_view(widget, line_before(widget)),
-            "drop-end" => line_in_view(widget, LineAt::Bottom),
-            _ => widget.is_drawable(),
-        })
+        marked
+            .borrow()
+            .iter()
+            .all(|(widget, class)| match line_of(widget, class) {
+                Some(at) => line_in_view(widget, at),
+                None => widget.is_drawable(),
+            })
     })
 }
 
@@ -516,9 +559,12 @@ pub(super) fn forget_hover() {
     }
 }
 
-/// A list scrolled under a drag: a promise whose line is still in sight
-/// stands, and one scrolled out of it is forgotten.
-pub(super) fn scrolled() {
+/// The window has been laid out and drawn. Whatever moved under a drag held
+/// still is where it shows now — scrolled, or cut off by a view that shrank
+/// or rows that reflowed, with or without a scroll — and a promise whose line
+/// is still in sight stands, while one now out of it is forgotten. Asked
+/// sooner, on a scroll, the rows can still be where they were laid out last.
+pub(super) fn window_drawn() {
     let promised = HOVER.with(|h| h.borrow().as_ref().is_some_and(|h| h.promise.is_some()));
     if promised && !marks_in_view() {
         forget_hover();

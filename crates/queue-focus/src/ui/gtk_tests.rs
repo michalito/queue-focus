@@ -1,5 +1,5 @@
 //! Run with `make test-ui`: a real GTK window on a private X display.
-use super::dnd::{pick_up, put_down, still_picture, unmark, Highlight};
+use super::dnd::{pick_up, put_down, reckoned_band, still_picture, unmark, Highlight};
 use super::tasks::{RowStyle, TaskPage};
 use super::widgets::row_id;
 use super::*;
@@ -55,6 +55,52 @@ fn emit_motion(widget: &impl IsA<gtk::Widget>, y: f64) {
 
 fn emit_leave(widget: &impl IsA<gtk::Widget>) {
     drop_target_of(widget).emit_by_name::<()>("leave", &[]);
+}
+
+/// Drive the X pointer through XTest: GTK sees what a hand would do, and a
+/// drag begun so is a real one, whose drop is told what it may do.
+fn xtest(args: &[String]) {
+    const XTEST: &str = r#"
+import ctypes, sys
+x11, xtest = ctypes.CDLL("libX11.so.6"), ctypes.CDLL("libXtst.so.6")
+x11.XOpenDisplay.restype = ctypes.c_void_p
+display = ctypes.c_void_p(x11.XOpenDisplay(None))
+assert display
+if sys.argv[1] == "move":
+    assert xtest.XTestFakeMotionEvent(display, -1, int(sys.argv[2]), int(sys.argv[3]), 0)
+else:
+    assert xtest.XTestFakeButtonEvent(display, 1, sys.argv[1] == "press", 0)
+x11.XSync(display, False)
+"#;
+    let status = std::process::Command::new("python3")
+        .args(["-c", XTEST])
+        .args(args)
+        .status()
+        .unwrap();
+    assert!(status.success(), "XTest {args:?}");
+    settle();
+}
+
+/// Move the X pointer to `(x, y)` in `widget`. The window is the only one on
+/// the display, at its origin.
+fn move_pointer(widget: &impl IsA<gtk::Widget>, x: f32, y: f32) {
+    let widget = widget.as_ref();
+    let native = widget.native().unwrap();
+    let (left, top) = native.surface_transform();
+    let at = widget
+        .compute_point(&native, &gtk::graphene::Point::new(x, y))
+        .unwrap();
+    let (x, y) = (at.x() as f64 + left, at.y() as f64 + top);
+    xtest(&[
+        "move".into(),
+        (x as i32).to_string(),
+        (y as i32).to_string(),
+    ]);
+}
+
+/// Press the pointer's first button, or let go of it, wherever it is.
+fn press_pointer(press: bool) {
+    xtest(&[if press { "press" } else { "release" }.into()]);
 }
 
 /// GTK may only be initialised from one thread, so the whole of this module is
@@ -207,17 +253,18 @@ fn offers_tooltip(title: &gtk::Label) -> bool {
     title.emit_by_name::<bool>("query-tooltip", &[&0i32, &0i32, &false, &tooltip])
 }
 
+/// A picture of what `widget` draws, at its own size: its border box, from
+/// the box's top left. A widget's `width()` and `height()` are its content's,
+/// which a border or padding makes smaller, and a picture taken at those
+/// would be squeezed to fit.
 fn widget_picture(widget: &impl IsA<gtk::Widget>) -> gdk::Texture {
     let widget = widget.as_ref();
+    let paintable = gtk::WidgetPaintable::new(Some(widget));
+    let (width, height) = (paintable.intrinsic_width(), paintable.intrinsic_height());
     let snapshot = gtk::Snapshot::new();
-    gtk::WidgetPaintable::new(Some(widget)).snapshot(
-        &snapshot,
-        widget.width() as f64,
-        widget.height() as f64,
-    );
+    paintable.snapshot(&snapshot, width as f64, height as f64);
     // Keep widget coordinates fixed: shadow/gradient drawing bounds can change.
-    let viewport =
-        gtk::graphene::Rect::new(0.0, 0.0, widget.width() as f32, widget.height() as f32);
+    let viewport = gtk::graphene::Rect::new(0.0, 0.0, width as f32, height as f32);
     widget
         .native()
         .unwrap()
@@ -291,6 +338,241 @@ fn board_lines_are_inset(window: &adw::ApplicationWindow, list: &gtk::ListBox) {
         }
     }
     window.remove_css_class("tag-personal");
+    settle();
+}
+
+/// Each insertion line in `list` is painted in the very band the drag reckons
+/// it in when it asks whether the line is in sight: under the hairline above
+/// a Board row, in the gap above a Side card, and at the foot of the list,
+/// clear of the last row.
+fn lines_are_painted_where_reckoned(list: &gtk::ListBox) {
+    // Pictures start at the list's border box, the band where its content does.
+    let origin = list.compute_bounds(list).unwrap().y();
+    let marks: Vec<(gtk::Widget, &str)> = (0..2)
+        .map(|i| (list.row_at_index(i).unwrap().upcast(), "drop-before"))
+        .chain([(list.clone().upcast(), "drop-end")])
+        .collect();
+    for (widget, class) in marks {
+        let (before, width, height) = picture_pixels(list);
+        widget.add_css_class(class);
+        settle();
+        let (after, _, _) = picture_pixels(list);
+        widget.remove_css_class(class);
+        settle();
+        let x = width / 2;
+        let at = |y: usize| (y * width + x) * 4..(y * width + x) * 4 + 4;
+        let painted: Vec<usize> = (0..height)
+            .filter(|&y| before[at(y)] != after[at(y)])
+            .collect();
+        let (top, bottom) = reckoned_band(&widget, class, list.upcast_ref()).unwrap();
+        let reckoned: Vec<usize> = ((top - origin) as usize..(bottom - origin) as usize).collect();
+        assert_eq!(painted, reckoned, "{class} on {}", widget.type_());
+    }
+}
+
+/// A row scrolled up against its view's top edge — past it, by the hairline
+/// Board draws above the row, and by a fraction of a pixel more, which GTK
+/// drops — shows its whole line: a drag over it is promised the place.
+fn promise_at_the_top_edge(list: &gtk::ListBox, row: i32, fraction: f64) {
+    let view = list
+        .ancestor(gtk::ScrolledWindow::static_type())
+        .and_downcast::<gtk::ScrolledWindow>()
+        .unwrap();
+    let viewport = view.child().unwrap();
+    let content = viewport
+        .downcast_ref::<gtk::Viewport>()
+        .and_then(gtk::Viewport::child)
+        .unwrap();
+    let adjustment = view.vadjustment();
+    adjustment.set_value(0.0);
+    settle();
+    let row = list.row_at_index(row).unwrap();
+    let origin = gtk::graphene::Point::zero();
+    let inside = row.compute_point(&content, &origin).unwrap().y();
+    let border = row.compute_bounds(&content).unwrap().y();
+    assert!(inside > border, "the row draws a hairline above its line");
+    adjustment.set_value(f64::from(inside) + fraction);
+    settle();
+    let laid_out_at = content.compute_bounds(&viewport).unwrap().y();
+    assert_eq!(
+        laid_out_at, -inside,
+        "GTK lays the content out on whole pixels"
+    );
+    assert!(
+        row.compute_bounds(&viewport).unwrap().y() < 0.0,
+        "the hairline is cut off"
+    );
+    let pointer = f64::from(row.compute_bounds(list).unwrap().y()) + 3.0;
+    let over = drop_target_of(list).emit_by_name::<gdk::DragAction>("motion", &[&0.0f64, &pointer]);
+    assert_eq!(
+        over,
+        gdk::DragAction::MOVE,
+        "scrolled {fraction} past, the line is in sight"
+    );
+    assert!(row.has_css_class("drop-before"));
+    emit_leave(list);
+}
+
+/// A promise made over the lower half of row `row`, for the next row's line
+/// four pixels above the bottom edge of the list's view, is withdrawn when
+/// `cut` moves the line past that edge under the pointer held still, with the
+/// scroll left where it was; `restore` undoes it.
+fn withdrawn_when_cut_off(list: &gtk::ListBox, row: i32, cut: impl Fn(), restore: impl Fn()) {
+    let view = list
+        .ancestor(gtk::ScrolledWindow::static_type())
+        .and_downcast::<gtk::ScrolledWindow>()
+        .unwrap();
+    let viewport = view.child().unwrap();
+    let adjustment = view.vadjustment();
+    let shown = |y: f64| {
+        f64::from(
+            list.compute_point(&viewport, &gtk::graphene::Point::new(0.0, y as f32))
+                .unwrap()
+                .y(),
+        )
+    };
+    let next = list.row_at_index(row + 1).unwrap();
+    let line_top = || {
+        f64::from(
+            next.compute_point(list, &gtk::graphene::Point::zero())
+                .unwrap()
+                .y(),
+        )
+    };
+    let pointer = f64::from(next.compute_bounds(list).unwrap().y()) - 10.0;
+    let page = adjustment.page_size();
+    adjustment.set_value(adjustment.value() + shown(line_top()) + 2.0 - (page - 4.0));
+    settle();
+    let over = drop_target_of(list).emit_by_name::<gdk::DragAction>("motion", &[&0.0f64, &pointer]);
+    assert_eq!(over, gdk::DragAction::MOVE);
+    assert!(next.has_css_class("drop-before"));
+
+    // Where the list is on screen, which the pointer held still is not.
+    let root = list.root().unwrap();
+    let on_screen = || {
+        list.compute_point(&root, &gtk::graphene::Point::zero())
+            .unwrap()
+            .y()
+    };
+    let (scrolled, was) = (adjustment.value(), on_screen());
+    cut();
+    settle();
+    let held = pointer - f64::from(on_screen() - was);
+    assert_eq!(
+        adjustment.value(),
+        scrolled,
+        "the scroll is left where it was"
+    );
+    assert!(
+        shown(line_top()) + 2.0 > adjustment.page_size(),
+        "the line is cut off"
+    );
+    assert!(
+        (0.0..adjustment.page_size()).contains(&shown(held)),
+        "the pointer is over what can still be seen"
+    );
+    assert!(
+        !next.has_css_class("drop-before"),
+        "the promise is withdrawn"
+    );
+    let over = drop_target_of(list).emit_by_name::<gdk::DragAction>("motion", &[&0.0f64, &held]);
+    assert!(
+        over.is_empty(),
+        "and not made again under the pointer held still"
+    );
+    emit_leave(list);
+    // The drag ends there; the next starts afresh.
+    put_down(list.upcast_ref());
+    restore();
+    settle();
+}
+
+/// The end of a list's rows, promised from its header with the view
+/// scrolled to its foot, is still promised when a row above shrinks: GTK
+/// pulls the scroll back before it lays the rows out afresh, and the line is
+/// in sight all the same once it has.
+fn kept_through_a_clamp(list: &gtk::ListBox, header: &gtk::Widget) {
+    let adjustment = list
+        .ancestor(gtk::ScrolledWindow::static_type())
+        .and_downcast::<gtk::ScrolledWindow>()
+        .unwrap()
+        .vadjustment();
+    let row = list.row_at_index(2).unwrap();
+    row.set_size_request(-1, row.height() + 60);
+    settle();
+    adjustment.set_value(adjustment.upper() - adjustment.page_size());
+    settle();
+    emit_motion(header, 0.0);
+    assert!(list.has_css_class("drop-end"), "the end is promised");
+    let scrolled = adjustment.value();
+    row.set_size_request(-1, -1);
+    settle();
+    assert!(adjustment.value() < scrolled, "the scroll is pulled back");
+    assert!(
+        list.has_css_class("drop-end"),
+        "and the end, still in sight, is still promised"
+    );
+    emit_leave(header);
+    put_down(list.upcast_ref());
+}
+
+/// A real drag from `from`, held still over the lower half of row 6 of
+/// `list` with the next row's line four pixels above the view's bottom edge,
+/// is offered the move; the entry above the view growing cuts the line off,
+/// and the move is withdrawn from the drag itself. Let go there, nothing
+/// moves.
+fn native_drag_withdrawn_when_cut_off(ui: &Ui, list: &gtk::ListBox, from: &gtk::ListBox) {
+    let view = list
+        .ancestor(gtk::ScrolledWindow::static_type())
+        .and_downcast::<gtk::ScrolledWindow>()
+        .unwrap();
+    let viewport = view.child().unwrap();
+    let adjustment = view.vadjustment();
+    adjustment.set_value(0.0);
+    settle();
+    let next = list.row_at_index(7).unwrap();
+    let line_top = next
+        .compute_point(&viewport, &gtk::graphene::Point::zero())
+        .unwrap()
+        .y();
+    adjustment.set_value(f64::from(line_top) + 2.0 - (adjustment.page_size() - 4.0));
+    settle();
+    let source = from.row_at_index(0).unwrap();
+    let moved = row_id(&source).unwrap();
+    let (x, y) = (40.0, source.height() as f32 / 2.0);
+    move_pointer(&source, x, y);
+    press_pointer(true);
+    // Past GTK's threshold for a drag, then over the cut row's lower half.
+    move_pointer(&source, x - 10.0, y);
+    move_pointer(&source, x - 30.0, y);
+    let over = next.compute_bounds(list).unwrap().y() - 10.0;
+    move_pointer(list, 40.0, over);
+    let drag = drop_target_of(list)
+        .current_drop()
+        .and_then(|drop| drop.drag())
+        .expect("a drag from this window over the list");
+    assert!(next.has_css_class("drop-before"));
+    assert_eq!(drag.selected_action(), gdk::DragAction::MOVE);
+
+    let entry = &main_of(ui).entry;
+    entry.set_size_request(-1, entry.height() + 8);
+    settle();
+    assert!(
+        !next.has_css_class("drop-before"),
+        "the promise is withdrawn"
+    );
+    assert!(
+        drag.selected_action().is_empty(),
+        "and the drag is offered no move"
+    );
+    // Let go where it was held, which the list has since moved from under.
+    press_pointer(false);
+    assert_eq!(
+        ui.service.store().get(moved).map(|t| t.bucket),
+        Some(Bucket::Later),
+        "let go, nothing moves"
+    );
+    entry.set_size_request(-1, -1);
     settle();
 }
 
@@ -652,6 +934,24 @@ fn drag_feedback() {
     let next = list(Bucket::Next);
     let window = main_of(&ui).window.clone();
     board_lines_are_inset(&window, &next);
+    lines_are_painted_where_reckoned(&next);
+    lines_are_painted_where_reckoned(&list(Bucket::Later));
+    let sides = service
+        .update(|s| {
+            [
+                s.add("aside", Bucket::Side, None),
+                s.add("beside", Bucket::Side, None),
+            ]
+        })
+        .unwrap()
+        .into_parts()
+        .0;
+    settle();
+    lines_are_painted_where_reckoned(&list(Bucket::Side));
+    service
+        .update(|s| sides.iter().for_each(|id| _ = s.remove(*id)))
+        .unwrap();
+    settle();
     save_picture(&window, "board");
     let (first, second) = (next.row_at_index(0).unwrap(), next.row_at_index(1).unwrap());
     let band = |row: &gtk::ListBoxRow| {
@@ -1068,6 +1368,49 @@ fn drag_feedback() {
     ));
     // And none is made for a line that would be drawn out of sight.
     no_promise_past_the_edge(&next, 10);
+    // But a line in sight is promised, though the hairline above it is cut
+    // off, and however finely the view is scrolled.
+    promise_at_the_top_edge(&next, 10, 0.0);
+    promise_at_the_top_edge(&next, 10, 0.5);
+    // A view shrinking under the pointer cuts a line off as surely as a
+    // scroll does — here as the entry above it grows, as the sync line does
+    // wrapping — and so do the rows above the line growing, pushing it past
+    // the edge.
+    adjustment.set_value(0.0);
+    settle();
+    let entry = main_of(&ui).entry.clone();
+    withdrawn_when_cut_off(
+        &next,
+        6,
+        || entry.set_size_request(-1, entry.height() + 8),
+        || entry.set_size_request(-1, -1),
+    );
+    let grown = next.row_at_index(6).unwrap();
+    withdrawn_when_cut_off(
+        &next,
+        6,
+        || grown.set_size_request(-1, grown.height() + 20),
+        || grown.set_size_request(-1, -1),
+    );
+    // Rows can reflow with the view's measures all left as they were: a row
+    // above the line grows as one below it shrinks, and nothing scrolls.
+    let below = next.row_at_index(9).unwrap();
+    below.set_size_request(-1, below.height() + 20);
+    settle();
+    withdrawn_when_cut_off(
+        &next,
+        6,
+        || {
+            grown.set_size_request(-1, grown.height() + 20);
+            below.set_size_request(-1, -1);
+        },
+        || grown.set_size_request(-1, -1),
+    );
+    // And a line still in sight keeps its promise, whatever GTK does on the
+    // way to laying the rows out afresh.
+    kept_through_a_clamp(&next, &next_header);
+    // What the pointer itself is offered follows the promise.
+    native_drag_withdrawn_when_cut_off(&ui, &next, &list(Bucket::Later));
 
     // Changing the page forgets what was promised on the one left, however
     // the page changed — here as the switcher changes it — and a drop let go
@@ -1412,9 +1755,9 @@ fn menu_in(root: &impl IsA<gtk::Widget>) -> gtk::MenuButton {
 }
 
 /// Over the lower half of the row a list's view cuts through at its bottom
-/// edge, a drop would land before the next row, whose line lies just past the
-/// edge — four pixels, less than any padding a careless reckoning could lose
-/// — out of sight: no move is offered and nothing is marked.
+/// edge, a drop would land before the next row, whose line reaches past the
+/// edge — by one pixel, less than any border or padding a careless reckoning
+/// could lose — out of sight: no move is offered and nothing is marked.
 fn no_promise_past_the_edge(list: &gtk::ListBox, row: i32) {
     let view = list
         .ancestor(gtk::ScrolledWindow::static_type())
@@ -1426,6 +1769,14 @@ fn no_promise_past_the_edge(list: &gtk::ListBox, row: i32) {
     let bounds = |i: i32| list.row_at_index(i).unwrap().compute_bounds(list).unwrap();
     let (cut, next) = (bounds(row), bounds(row + 1));
     let next_top = f64::from(next.y());
+    // The line is painted where the row's content starts, under any hairline.
+    let line_top = f64::from(
+        list.row_at_index(row + 1)
+            .unwrap()
+            .compute_point(list, &gtk::graphene::Point::zero())
+            .unwrap()
+            .y(),
+    );
     let pointer = next_top - 10.0;
     assert!(
         pointer > f64::from(cut.y() + cut.height() / 2.0),
@@ -1438,10 +1789,14 @@ fn no_promise_past_the_edge(list: &gtk::ListBox, row: i32) {
                 .y(),
         )
     };
-    // Scroll so the next row's line lies four pixels past the bottom edge.
-    adjustment.set_value(adjustment.value() + shown(next_top) - (page + 4.0));
+    // Scroll so the next row's line reaches one pixel past the bottom edge.
+    adjustment.set_value(adjustment.value() + shown(line_top) - (page - 1.0));
     settle();
-    assert!(shown(next_top) > page, "the line lies past the edge");
+    assert_eq!(
+        shown(line_top) + 2.0,
+        page + 1.0,
+        "the line reaches a pixel past the edge"
+    );
     assert!(
         shown(pointer) < page,
         "the pointer is over what can be seen"

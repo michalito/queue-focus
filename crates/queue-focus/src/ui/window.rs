@@ -133,6 +133,14 @@ impl Ui {
             super::dnd::forget_hover();
         });
 
+        // Whatever moves a list's lines under a drag held still is known once
+        // the window has been laid out and drawn afresh.
+        window.connect_realize(|window| {
+            if let Some(clock) = window.frame_clock() {
+                clock.connect_after_paint(|_| super::dnd::window_drawn());
+            }
+        });
+
         let this = self.clone();
         let keys = gtk::EventControllerKey::new();
         keys.connect_key_pressed(move |_, key, _, mods| this.on_key(key, mods));
