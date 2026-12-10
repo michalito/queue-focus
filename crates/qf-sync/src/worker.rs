@@ -74,12 +74,16 @@ impl Worker {
         }
     }
 
-    /// A worker whose thread is already gone, as one that died would be.
+    /// A worker whose thread is already gone, as one that died would be;
+    /// `sending` if it died with a request in hand.
     #[cfg(test)]
-    pub(crate) fn without_thread() -> Self {
+    pub(crate) fn without_thread(sending: bool) -> Self {
         let (sender, _) = mpsc::sync_channel(1);
         let (_, receiver) = mpsc::sync_channel(1);
-        Self::over(sender, receiver)
+        Self {
+            busy: sending,
+            ..Self::over(sender, receiver)
+        }
     }
     pub fn wake(&mut self) {
         self.wake = true;
@@ -174,6 +178,8 @@ impl Worker {
                     self.halted = true;
                     client.network_failed();
                     let message = "Sync worker stopped. Restart the app; pending commands have been retained.";
+                    // Told now, the thread being gone is not news to a later send.
+                    self.unavailable = true;
                     update.warnings.push(message.into());
                     update
                         .warnings

@@ -512,10 +512,14 @@ impl Client {
         let warning = match save(&self.path, &candidate) {
             Ok(()) => {
                 self.durability = None;
+                self.open_outage = false;
                 None
             }
+            // Whoever asked for this save is handed the outage now, so the
+            // one found at open is theirs to tell.
             Err(error) if error.is_committed() => {
                 self.durability = Some(error.to_string());
+                self.open_outage = false;
                 Some(DurabilityWarning::new(self.path.clone(), error.to_string()))
             }
             Err(error) => return Err(io::Error::new(error.kind(), error.to_string())),

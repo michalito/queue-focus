@@ -567,7 +567,7 @@ fn a_worker_gone_is_told_once() {
     let mut server = Server::new();
     let directory = server.initialize();
     let mut client = Client::open(&directory.join(STATE_FILE), server.config.device).unwrap();
-    let mut worker = Worker::without_thread();
+    let mut worker = Worker::without_thread(false);
     let mut warnings = Vec::new();
     for _ in 0..5 {
         worker.wake();
@@ -578,4 +578,29 @@ fn a_worker_gone_is_told_once() {
         );
     }
     assert_eq!(warnings, ["Sync worker is unavailable; restart the app."]);
+}
+
+/// A worker whose thread died with a request in hand says so, and a retry
+/// after finds it gone again with nothing new to say.
+#[test]
+fn a_worker_that_died_sending_is_told_once() {
+    let mut server = Server::new();
+    let directory = server.initialize();
+    let mut client = Client::open(&directory.join(STATE_FILE), server.config.device).unwrap();
+    let mut worker = Worker::without_thread(true);
+    let warnings = worker
+        .tick(&mut client, ClockSample::now().unwrap())
+        .warnings;
+    assert!(
+        warnings[0].starts_with("Sync worker stopped"),
+        "{warnings:?}"
+    );
+    client.resume_after_repair().unwrap();
+    worker.retry();
+    for _ in 0..3 {
+        let after = worker
+            .tick(&mut client, ClockSample::now().unwrap())
+            .warnings;
+        assert!(after.is_empty(), "{after:?}");
+    }
 }

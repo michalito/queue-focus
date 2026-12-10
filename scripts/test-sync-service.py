@@ -119,6 +119,21 @@ with tempfile.TemporaryDirectory(prefix="qf-sync-native-") as temporary:
         def state(device):
             return json.loads(run([BIN / "queue-focus", "status"], device["env"]).stdout)
 
+        def owner_pid(device):
+            """The process that owns the name, asked of the bus itself, which
+            starts nothing: the command line would start a service of its own,
+            without the preloaded library, if none owned it yet."""
+            result = run(["gdbus", "call", "--session", "--dest", "org.freedesktop.DBus",
+                          "--object-path", "/org/freedesktop/DBus", "--method",
+                          "org.freedesktop.DBus.GetConnectionUnixProcessID", NAME], device["env"], ok=False)
+            match = re.search(r"uint32 (\d+)", result.stdout)
+            return int(match[1]) if match else None
+
+        def relaunch(device):
+            device["app"] = launch([BIN / "queue-focus", "service"], env=device["service_env"],
+                                   stdout=device["log"], stderr=device["log"])
+            wait_for(lambda: owner_pid(device) == device["app"].pid, "the relaunched service owns the name")
+
         def call(device, method, *args, pending=False):
             result = run(["gdbus", "call", "--session", "--dest", NAME, "--object-path", OBJECT,
                           "--method", f"{NAME}1.{method}", *args], device["env"], ok=not pending)
@@ -160,8 +175,7 @@ with tempfile.TemporaryDirectory(prefix="qf-sync-native-") as temporary:
         assert state(a)["sync"]["summary"] == "1 change saved on this device, waiting to sync."
         run([BIN / "queue-focus", "quit"], a["env"])
         a["app"].wait(timeout=5)
-        a["app"] = launch([BIN / "queue-focus", "service"], env=a["service_env"],
-                          stdout=a["log"], stderr=a["log"])
+        relaunch(a)
         wait_for(lambda: state(a)["sync"]["pending"] == 1, "journal survives app restart")
         refused = run(["gdbus", "call", "--session", "--dest", NAME, "--object-path", OBJECT,
                        "--method", f"{NAME}1.TogglePause"], a["env"], ok=False)
@@ -254,8 +268,7 @@ with tempfile.TemporaryDirectory(prefix="qf-sync-native-") as temporary:
         def restart():
             run([BIN / "queue-focus", "quit"], a["env"])
             a["app"].wait(timeout=5)
-            a["app"] = launch([BIN / "queue-focus", "service"], env=a["service_env"],
-                              stdout=a["log"], stderr=a["log"])
+            relaunch(a)
         outage(a, restart, "a start")
         print("native sync integration passed: two primary services, forwarded CLI, shared Now/pause/undo, offline restart and convergence, durability outages told once")
         succeeded = True
