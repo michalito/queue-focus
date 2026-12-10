@@ -2,6 +2,7 @@ mod app;
 mod dbus;
 mod service;
 mod ui;
+mod wait;
 
 use adw::prelude::*;
 use gtk::{gio, glib};
@@ -21,15 +22,22 @@ usage: queue-focus [COMMAND]
   queue | show    show the queue panel
   board           show the board
   settings        show the settings page
-  add [TEXT]      add a task (opens quick-add if TEXT omitted)
+  add [--wait[=SECS]] [TEXT]
+                  add a task (opens quick-add if TEXT omitted)
                   syntax: '!title' -> Now, '#w'/'#p' tag, '@later'/'@side'
-  done            complete (delete) the current task
+  done [--wait[=SECS]]
+                  complete (delete) the current task
   status          print the current state as JSON
   hide            hide all windows
   service         start in the background only (used by D-Bus activation)
   restart         stop the background service and start it again
   quit            exit the background service until the next request
   version         print the version
+
+With sync on, a change to Now waits for the server: `add` to Now and `done`
+print its id and exit with status 3. With --wait they wait for the server's
+answer, 30 seconds unless told: status 0 when it is done, 1 when the server
+refused it, and 3, with the id, when it is still waiting.
 ";
 
 fn main() -> glib::ExitCode {
@@ -57,6 +65,7 @@ fn main() -> glib::ExitCode {
         }
         ui::load_css();
         ui::apply_theme(app.service().settings().theme);
+        wait::listen(&app.service());
         // Writes changed settings and keeps the reminder's schedule.
         app.service().run_on_main_loop();
         gtk::Window::set_default_icon_name(APP_ID);
@@ -68,6 +77,7 @@ fn main() -> glib::ExitCode {
     // the process ends is the one time that wait cannot be afforded.
     app.connect_shutdown(|app| {
         if app.ready() {
+            wait::abandon();
             app.service().flush();
         }
     });
@@ -240,23 +250,36 @@ fn run_command(
         Some("version") | Some("--version") => {
             cmd.print_literal(concat!("queue-focus ", env!("CARGO_PKG_VERSION"), "\n"));
         }
-        Some("done") => match service.complete_current() {
-            Ok(Submitted::Applied(outcome)) => match warned(cmd, outcome) {
-                Some(t) => cmd.print_literal(&format!("done: {}\n", t.title)),
-                None => cmd.print_literal("nothing in Now\n"),
-            },
-            Ok(Submitted::Pending(command)) => return pending(cmd, command),
-            Err(e) => {
-                cmd.printerr_literal(&format!("queue-focus: {e}\n"));
-                return 1;
+        Some("done") => {
+            let Some((wait, _)) = waiting(cmd, &args[1..]) else {
+                return 2;
+            };
+            // The task, as it was when sent: by the server's answer it is gone.
+            let title = service.store().current().map(|t| t.title.clone());
+            match service.complete_current() {
+                Ok(Submitted::Applied(outcome)) => match warned(cmd, outcome) {
+                    Some(t) => cmd.print_literal(&format!("done: {}\n", t.title)),
+                    None => cmd.print_literal("nothing in Now\n"),
+                },
+                Ok(Submitted::Pending(command)) => {
+                    let done = format!("done: {}\n", title.unwrap_or_default());
+                    return sent(service, cmd, command, wait, done);
+                }
+                Err(e) => {
+                    cmd.printerr_literal(&format!("queue-focus: {e}\n"));
+                    return 1;
+                }
             }
-        },
+        }
         Some("status") => {
             let json = service.engine().state_json();
             cmd.print_literal(&format!("{json}\n"));
         }
         Some("add") => {
-            let text = args[1..].join(" ");
+            let Some((wait, words)) = waiting(cmd, &args[1..]) else {
+                return 2;
+            };
+            let text = words.join(" ");
             if text.trim().is_empty() {
                 ui.quick_add_dialog();
             } else {
@@ -265,7 +288,9 @@ fn run_command(
                         let id = warned(cmd, outcome);
                         cmd.print_literal(&format!("added #{id}\n"));
                     }
-                    Ok(Submitted::Pending(command)) => return pending(cmd, command),
+                    Ok(Submitted::Pending(command)) => {
+                        return sent(service, cmd, command, wait, "added to Now\n".into());
+                    }
                     Err(EngineError::InvalidArgument(message)) if message == "empty title" => {
                         cmd.printerr_literal("nothing to add\n");
                         return 1;
@@ -301,4 +326,50 @@ fn warned<R>(cmd: &gio::ApplicationCommandLine, outcome: Outcome<R>) -> R {
 fn pending(cmd: &gio::ApplicationCommandLine, command: qf_core::sync::Id) -> i32 {
     cmd.print_literal(&format!("{}\n", qf_core::pending_message(command)));
     PENDING_STATUS
+}
+
+/// A change to the shared Now was sent. Told to wait for `secs`, the command
+/// waits for the server's answer, saying `applied` if it is done; else it is
+/// pending. Waiting, the status returned stands until the answer replaces it.
+fn sent(
+    service: &service::SharedService,
+    cmd: &gio::ApplicationCommandLine,
+    command: qf_core::sync::Id,
+    wait: Option<u32>,
+    applied: String,
+) -> i32 {
+    match wait {
+        Some(secs) => {
+            wait::wait(service, cmd, command, secs, applied);
+            PENDING_STATUS
+        }
+        None => pending(cmd, command),
+    }
+}
+
+/// `--wait` or `--wait=SECS` at the head of `args`: how long to wait for the
+/// server's answer, if at all, and the arguments after it. `None`, with the
+/// usage told, for a wait that is not a whole number of seconds.
+fn waiting<'a>(
+    cmd: &gio::ApplicationCommandLine,
+    args: &'a [String],
+) -> Option<(Option<u32>, &'a [String])> {
+    let Some(flag) = args.first().filter(|a| a.starts_with("--wait")) else {
+        return Some((None, args));
+    };
+    let secs = match flag.strip_prefix("--wait") {
+        Some("") => Some(wait::WAIT_SECS),
+        Some(rest) => rest
+            .strip_prefix('=')
+            .and_then(|secs| secs.parse().ok())
+            .filter(|secs| *secs > 0),
+        None => None,
+    };
+    match secs {
+        Some(secs) => Some((Some(secs), &args[1..])),
+        None => {
+            cmd.printerr_literal(&format!("bad wait: {flag}\n\n{USAGE}"));
+            None
+        }
+    }
 }

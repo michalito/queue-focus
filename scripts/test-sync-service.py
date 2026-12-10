@@ -293,7 +293,42 @@ with tempfile.TemporaryDirectory(prefix="qf-sync-native-") as temporary:
         assert on_bus() == bus_before + 1, ("a change and a reply", on_bus() - bus_before)
         a["marker"].unlink()
         wait_for(lambda: state(a)["sync"]["state"] == "online", "the change made crash-safe")
-        print("native sync integration passed: two primary services, forwarded CLI, shared Now/pause/undo, offline restart and convergence, durability outages told once")
+        # Told to wait, a command line holds on to the server's answer for a
+        # change to Now, and ends on it: done, still waiting, or refused.
+        def cli(device, *argv):
+            return subprocess.run([str(BIN / "queue-focus"), *argv], env=device["env"],
+                                  text=True, capture_output=True, timeout=90)
+
+        def ready(device):
+            wait_for(lambda: state(device)["sync"]["focus_available"] is True
+                     and state(device)["sync"]["pending"] == 0, "Now can change")
+
+        ready(b)
+        title = state(b)["current"]["title"]
+        done = cli(b, "done", "--wait")
+        assert (done.returncode, done.stdout) == (0, f"done: {title}\n"), (done.returncode, done.stdout, done.stderr)
+        # With the server held still, it has waited as long as it was told.
+        ready(b)
+        server.send_signal(signal.SIGSTOP)
+        try:
+            held = cli(b, "add", "--wait=2", "!Held")
+        finally:
+            server.send_signal(signal.SIGCONT)
+        assert held.returncode == 3 and PENDING.search(held.stdout), (held.returncode, held.stdout, held.stderr)
+        wait_for(lambda: state(b)["current"] and state(b)["current"]["title"] == "Held"
+                 and state(b)["sync"]["pending"] == 0, "the held add applied once the server moves")
+        # Held still past a change to Now's lifetime, the server refuses it.
+        ready(b)
+        server.send_signal(signal.SIGSTOP)
+        try:
+            late = subprocess.Popen([str(BIN / "queue-focus"), "done", "--wait=60"], env=b["env"],
+                                    text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            time.sleep(12)
+        finally:
+            server.send_signal(signal.SIGCONT)
+        out, err = late.communicate(timeout=60)
+        assert late.returncode == 1 and "expired" in err and not out, (late.returncode, out, err)
+        print("native sync integration passed: two primary services, forwarded CLI, shared Now/pause/undo, offline restart and convergence, durability outages told once, commands that wait for the server's answer")
         succeeded = True
     finally:
         for process in reversed(processes):

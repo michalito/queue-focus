@@ -537,7 +537,7 @@ queue-focus --help
 
 `queue-focus add` opens the quick add window. When text follows `add`, the task is added without opening a window. The same marker syntax is accepted.
 
-`queue-focus done` completes the current task. It prints the deleted title, or `nothing in Now`. With [sync](#sync-between-macos-and-ubuntu) on, a change to Now waits for the server: `done`, and `add` with `!`, print `Sent, waiting for confirmation (<id>)` and exit with status 3 instead of 0.
+`queue-focus done` completes the current task. It prints the deleted title, or `nothing in Now`. With [sync](#sync-between-macos-and-ubuntu) on, a change to Now waits for the server: `done`, and `add` with `!`, print `Sent, waiting for confirmation (<id>)` and exit with status 3 instead of 0. Given `--wait` straight after the command, as in `queue-focus done --wait` or `queue-focus add --wait=10 '!Call back'`, they wait for the server's answer instead: 30 seconds unless told how many. They exit with status 0 and print what was done when it was applied, with status 1 and the server's reason when it was refused, and with status 3 and the id when they have waited as long as they were told. `qf-sync status` shows a command still pending, or refused and kept for review, later.
 
 `queue-focus status` prints a compact JSON snapshot with `current`, `now`, `side`, `next`, and `later` fields. `now` lists the Now bucket like the other three, so it holds the current task and nothing else, or is empty. Each task in the snapshot carries its id, title, tag, start time, and pause time. This is a view of the current state, not the storage file format.
 
