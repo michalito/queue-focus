@@ -1309,6 +1309,25 @@ fn receipts_settle_what_the_window_sent() {
     settle();
     assert!(alerted("Queue Focus needs attention"));
     close_alert(&window);
+    // Problems told while no window shows are each kept for one, though they
+    // share a heading, and told once though told again; a window shown later
+    // shows them all.
+    ui.hide();
+    settle();
+    let heading = "Queue Focus needs attention";
+    for message in [
+        "The credentials were refused.",
+        "Not crash-safe.",
+        "The credentials were refused.",
+    ] {
+        ui.tell(heading, message);
+    }
+    ui.show(Page::Queue);
+    settle();
+    assert!(alerted("The credentials were refused.") && alerted("Not crash-safe."));
+    close_alert(&window);
+    close_alert(&window);
+    assert!(window.visible_dialog().is_none(), "each told once");
 
     // A refused add keeps its draft, and the entry has the keyboard back by
     // the time the alert closes: a key typed then edits the draft rather than

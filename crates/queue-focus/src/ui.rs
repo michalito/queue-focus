@@ -139,8 +139,8 @@ pub struct Ui {
     waits: RefCell<Waits<gtk::Entry>>,
     /// Every line that says how sync stands.
     sync_labels: RefCell<Vec<glib::WeakRef<gtk::Label>>>,
-    /// Alerts waiting for a window to be shown in: heading, body. The latest
-    /// of each heading is kept, in the order the headings first came.
+    /// Alerts waiting for a window to be shown in: heading, body, in the
+    /// order they came, each once, and at most the newest sixteen.
     untold: RefCell<Vec<(String, String)>>,
 }
 
@@ -254,9 +254,10 @@ impl Ui {
     pub fn tell(&self, heading: &str, message: &str) -> bool {
         {
             let mut untold = self.untold.borrow_mut();
-            match untold.iter_mut().find(|(h, _)| h == heading) {
-                Some((_, kept)) => *kept = message.into(),
-                None => untold.push((heading.into(), message.into())),
+            if !untold.iter().any(|(h, m)| h == heading && m == message) {
+                untold.push((heading.into(), message.into()));
+                let excess = untold.len().saturating_sub(16);
+                untold.drain(..excess);
             }
         }
         self.show_untold()
