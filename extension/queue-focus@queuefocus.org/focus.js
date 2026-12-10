@@ -15,6 +15,8 @@ export class FocusCommands {
         this._observers = observers;
         this._waiting = new Map();
         this._reconnected = false;
+        // Receipts that came with nobody to tell, kept for whoever comes next.
+        this._untold = [];
     }
 
     /**
@@ -51,7 +53,8 @@ export class FocusCommands {
         const what = this._waiting.get(settlement?.command);
         if (what === undefined) return;
         this._waiting.delete(settlement.command);
-        this._observers?.settled(what, settlement);
+        if (this._observers) this._observers.settled(what, settlement);
+        else this._untold.push([what, settlement]);
     }
 
     /**
@@ -64,6 +67,9 @@ export class FocusCommands {
         if (!sync) return;
         // Asked again by a command named after this, whose answer came late.
         this._lastSync = sync;
+        // A status comes to whoever is telling now, who tells what was
+        // settled while nobody was.
+        for (const [what, settlement] of this._untold.splice(0)) this._observers?.settled(what, settlement);
         if (sync.last_focus_settlement) this.settle(sync.last_focus_settlement);
         if (!this._reconnected) return;
         this._reconnected = false;

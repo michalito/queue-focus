@@ -111,3 +111,18 @@ test('a command named late is held against the last status seen', () => {
     focus.sent('late', 'Named late');
     assert.deepEqual(told, [['settled', 'Named late', 'rejected']]);
 });
+
+test('a receipt that settles a change while nobody tells is told by whoever comes next', () => {
+    const told = [];
+    const focus = new FocusCommands();
+    focus.attach({settled: () => told.push('first'), lost: () => {}});
+    // The refusal is in hand before the answer naming the change, which
+    // comes once the indicator has gone.
+    focus.status(status(refused('late')));
+    focus.detach(what => what);
+    focus.sent('late', {doing: 'make it current'});
+    assert.deepEqual(told, []);
+    focus.attach({settled: (what, s) => told.push(['second', what, s.outcome.status]), lost: () => {}});
+    focus.status(status(refused('late')));
+    assert.deepEqual(told, [['second', {doing: 'make it current'}, 'rejected']]);
+});

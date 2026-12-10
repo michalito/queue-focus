@@ -111,13 +111,12 @@ fn main() -> glib::ExitCode {
         let code = app.run();
         // Every answer the service gives a waiting command is its own status;
         // 1 is what a lost one comes to, or a change refused before it was
-        // sent, by a service still there.
+        // sent, by a service still there. Only a service known to have taken
+        // the command can have lost it: with none at first, nothing was sent.
         let lost = waits
             && code == glib::ExitCode::from(1)
-            && match &serving {
-                Some(_) => service_owner() != serving,
-                None => service_owner().is_none(),
-            };
+            && serving.is_some()
+            && service_owner() != serving;
         if lost {
             eprintln!(
                 "queue-focus: the service stopped before the server answered; the change it sent may still be applied"
