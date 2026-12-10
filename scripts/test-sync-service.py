@@ -303,6 +303,16 @@ with tempfile.TemporaryDirectory(prefix="qf-sync-native-") as temporary:
             wait_for(lambda: state(device)["sync"]["focus_available"] is True
                      and state(device)["sync"]["pending"] == 0, "Now can change")
 
+        def in_step():
+            """Both devices show the same queue, with nothing left to send:
+            a change to Now sent before one has seen the other's last change
+            would be refused for it."""
+            views = [state(d) for d in devices]
+            queues = [{bucket: [t["title"] for t in view[bucket]] for bucket in ("now", "side", "next", "later")}
+                      for view in views]
+            return queues[0] == queues[1] and all(view["sync"]["pending"] == 0 for view in views)
+
+        wait_for(in_step, "both devices in step")
         ready(b)
         title = state(b)["current"]["title"]
         done = cli(b, "done", "--wait")
