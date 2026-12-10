@@ -111,7 +111,7 @@ fn main() -> glib::ExitCode {
             match ready_service() {
                 Ok(owner) => Some(owner),
                 Err(error) => {
-                    eprintln!("queue-focus: the service is not running: {error}");
+                    eprintln!("queue-focus: the service is not ready: {error}");
                     return glib::ExitCode::from(1);
                 }
             }
@@ -210,6 +210,17 @@ fn ready_service() -> Result<String, String> {
         gio::Cancellable::NONE,
     )
     .map_err(|mut error| {
+        // One still starting has not answered in time; one that stopped as
+        // it started leaves only the bus to say it went.
+        if error.matches(gio::IOErrorEnum::TimedOut)
+            || error.matches(gio::DBusError::Timeout)
+            || error.matches(gio::DBusError::TimedOut)
+        {
+            return "it did not finish starting in time; try again shortly".to_string();
+        }
+        if error.matches(gio::DBusError::NoReply) {
+            return "it stopped as it started; its log says why".to_string();
+        }
         gio::DBusError::strip_remote_error(&mut error);
         error.to_string()
     })?;
