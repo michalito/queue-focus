@@ -18,12 +18,14 @@ const IFACE_XML = `
     <method name="Promote"><arg type="t" name="id" direction="in"/></method>
     <method name="Show"><arg type="s" name="view" direction="in"/></method>
     <method name="GetSettings"><arg type="s" name="json" direction="out"/></method>
+    <method name="GetProblems"><arg type="s" name="json" direction="out"/></method>
     <signal name="Changed"><arg type="s" name="json"/></signal>
     <signal name="SyncStatusChanged"><arg type="s" name="json"/></signal>
     <signal name="CommandSettled"><arg type="s" name="json"/></signal>
     <signal name="SettingsChanged"><arg type="s" name="json"/></signal>
     <signal name="Flash"><arg type="s" name="json"/></signal>
     <signal name="DurabilityWarning"><arg type="s" name="message"/></signal>
+    <signal name="Problem"><arg type="s" name="json"/></signal>
     <signal name="Stopping"/>
   </interface>
 </node>`;
@@ -36,7 +38,7 @@ class DBusRuntime {
         this._proxy = new QueueFocusProxy(Gio.DBus.session, BUS_NAME, OBJ_PATH, (_proxy, error) => {
             if (!this._destroyed) events.ready(error);
         });
-        this._signals = ['Changed', 'SyncStatusChanged', 'CommandSettled', 'SettingsChanged', 'Flash', 'DurabilityWarning', 'Stopping']
+        this._signals = ['Changed', 'SyncStatusChanged', 'CommandSettled', 'SettingsChanged', 'Flash', 'DurabilityWarning', 'Problem', 'Stopping']
             .map(name => this._proxy.connectSignal(name, (_proxy, sender, args) => {
                 events.signal(sender, name, args[0]);
             }));
@@ -64,6 +66,10 @@ class DBusRuntime {
 
     isUnavailable(error) {
         return error.matches?.(Gio.DBusError, Gio.DBusError.SERVICE_UNKNOWN) ?? false;
+    }
+
+    isUnknownMethod(error) {
+        return error.matches?.(Gio.DBusError, Gio.DBusError.UNKNOWN_METHOD) ?? false;
     }
 
     pendingCommand(error) {

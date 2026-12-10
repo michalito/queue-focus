@@ -119,6 +119,15 @@ private final class Fixture {
         #expect(heard == [["could not save"]], "once, and not for nothing")
     }
 
+    @Test func dismissingAProblemShowsTheOneBeforeIt() throws {
+        let f = try Fixture()
+        f.model.report(["the credentials were refused", "the suspension is not crash-safe"])
+        f.model.dismissProblem()
+        #expect(f.model.problems == ["the credentials were refused"])
+        f.model.dismissProblem()
+        #expect(f.model.problems.isEmpty)
+    }
+
     /// The engine stamps the timer with the real clock, so this follows how
     /// the time moves, not what it reads.
     @Test func pausingFreezesTheClockAndSurvivesAReopen() throws {

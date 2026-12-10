@@ -26,27 +26,7 @@ if [ "${QF_SERVICE_TEST_INNER:-}" != 1 ]; then
 EOF
   # Fails fsync on a directory while the named file exists, so the service
   # commits a change it cannot make crash-safe.
-  cat >"$TEST_ROOT/fail-dir-sync.c" <<'EOF'
-#define _GNU_SOURCE
-#include <dlfcn.h>
-#include <errno.h>
-#include <stdlib.h>
-#include <sys/stat.h>
-#include <unistd.h>
-
-int fsync(int fd) {
-    static int (*real_fsync)(int);
-    if (!real_fsync) real_fsync = (int (*)(int))dlsym(RTLD_NEXT, "fsync");
-    const char *flag = getenv("QF_FAIL_DIR_SYNC");
-    struct stat st;
-    if (flag && access(flag, F_OK) == 0 && fstat(fd, &st) == 0 && S_ISDIR(st.st_mode)) {
-        errno = EIO;
-        return -1;
-    }
-    return real_fsync(fd);
-}
-EOF
-  cc -shared -fPIC -o "$TEST_ROOT/fail-dir-sync.so" "$TEST_ROOT/fail-dir-sync.c" -ldl
+  cc -shared -fPIC -o "$TEST_ROOT/fail-dir-sync.so" "$ROOT/scripts/fail-dir-sync.c" -ldl
   export QF_SERVICE_TEST_INNER=1 TEST_ROOT
   export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
   export HOME="$TEST_ROOT/home" XDG_DATA_HOME="$TEST_ROOT/data"
@@ -251,6 +231,16 @@ settings_written() {
     "$DATA/settings.json" 2>/dev/null
 }
 wait_for 10 "the settings reach the file" settings_written
+# A settings write that lands but cannot be made crash-safe is saved, and
+# says so, rather than that the change was lost. Its directory is synced
+# again half a minute on, well before the service is stopped below.
+touch "$FAIL_DIR_SYNC"
+call SetSettings '{"show_timer": false}' >/dev/null
+wait_for 10 "the settings write lands short of crash-safe" \
+  grep -q "saved [^ ]*settings.json but could not make it crash-safe" "$TEST_ROOT/service.log"
+rm "$FAIL_DIR_SYNC"
+python3 -c 'import json, sys; sys.exit(json.load(open(sys.argv[1]))["show_timer"] is not False)' \
+  "$DATA/settings.json" || fail "the settings that landed are not in the file"
 # The chosen bucket is where an unmarked task goes.
 expect_reply Add '(uint64 5,)' 'beside it' ''
 expect_state '[t["id"] for t in s["side"]]' '[5]'
@@ -273,6 +263,14 @@ rm "$FAIL_DIR_SYNC"
 wait_for 10 "DurabilityWarning is broadcast" signal_seen DurabilityWarning
 grep "$IFACE.DurabilityWarning " "$SIGNALS" | grep -q "could not make the change crash-safe" ||
   fail "the durability warning does not say what happened"
+# A client that was not listening yet can still read it back, and the
+# settings the service could not read when it started, which it told before
+# anyone could have been listening.
+problems=$(call GetProblems)
+grep -q '"message":"saved [^"]* could not make the change crash-safe' <<<"$problems" ||
+  fail "GetProblems does not keep the durability warning: $problems"
+grep -q '"message":"could not read [^"]*settings.json' <<<"$problems" ||
+  fail "GetProblems does not keep what was found at start: $problems"
 [ "$(signal_count Changed)" -gt "$changed" ] || fail "a committed change was not broadcast"
 expect_state '[t["id"] for t in s["later"]]' '[1, 7]'
 
@@ -303,9 +301,21 @@ PY
 
 # ---- stopping -------------------------------------------------------------------
 
-"$BIN" quit
+# Settings that cannot be written as the service stops are told to whoever
+# stopped it, and on the bus, rather than in a window about to close.
+"$BIN" settings
+mv "$DATA/settings.json" "$TEST_ROOT/settings.json.saved"
+mkdir "$DATA/settings.json"
+call SetSettings '{"interval_min": 2}' >/dev/null
+# The writer fails first, and tells the window; quitting tells it again.
+wait_for 10 "the settings write fails" grep -q "could not save .*settings.json" "$TEST_ROOT/service.log"
+quit_err=$("$BIN" quit 2>&1 >/dev/null) || fail "quit failed: $quit_err"
+grep -q "queue-focus: warning: the settings could not be saved" <<<"$quit_err" ||
+  fail "quit did not say the settings were not saved: $quit_err"
 wait_for 10 "the service exits" bash -c "! kill -0 $service_pid 2>/dev/null"
 signal_seen Stopping || fail "Stopping was not broadcast"
+grep "$IFACE.DurabilityWarning " "$SIGNALS" | grep -q "the settings could not be saved" ||
+  fail "the settings left unsaved at quit were not told on the bus"
 python3 - "$DATA/tasks.json" <<'PY' || fail "the task file does not hold the queue"
 import json, sys
 stored = json.load(open(sys.argv[1]))
