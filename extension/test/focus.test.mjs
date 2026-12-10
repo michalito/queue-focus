@@ -84,3 +84,23 @@ test('a refusal is put in words, and one this version does not know still is', (
     assert.match(refusal({code: 'capacity'}), /refused it/);
     assert.match(refusal(undefined), /refused it/);
 });
+
+test('a change sent before the screen locked is told by the indicator that comes after', () => {
+    const told = [];
+    const focus = new FocusCommands();
+    focus.attach({settled: what => told.push(['first', what]), lost: () => {}});
+    focus.sent('promote', {doing: 'make it current', waiting: {actor: true}}, null);
+    focus.sent('add', {entry: {actor: true}, text: ' draft '}, null);
+    // The indicator goes, and leaves its actors behind.
+    focus.detach(what => ({doing: what.doing ?? `add ${what.text.trim()}`}));
+    // Decided while nobody listened, kept in the status the next one reads.
+    focus.attach({
+        settled: (what, settlement) => told.push(['second', what, settlement.outcome.status]),
+        lost: what => told.push(['lost', what]),
+    });
+    focus.status(status(refused('promote'), null));
+    assert.deepEqual(told, [
+        ['second', {doing: 'make it current'}, 'rejected'],
+        ['lost', {doing: 'add draft'}],
+    ]);
+});

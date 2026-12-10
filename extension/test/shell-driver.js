@@ -435,6 +435,33 @@ export default class ShellTest extends Extension {
         check(titled('Sent, waiting for confirmation').length === 0, 'and the sent notice gives way to it');
         sync(null, refusedPromotion);
         check(titled(heading).length === 1 && !indicator._focus._waiting.has(promoted), 'told once');
+        const promote = async command => {
+            this._pendingPromote = command;
+            indicator.promote({id: target, title: refusedTitle});
+            await this._wait(() => indicator._focus._waiting.has(command), 'pending promotion is waited on');
+            this._pendingPromote = null;
+        };
+        const refuse = command => ({command, outcome: {status: 'rejected', reason: {code: 'conflict'}}});
+        // The sent notice dismissed before the refusal comes is left alone:
+        // touching it then would log an error from the extension.
+        const dismissed = '55555555-5555-4555-8555-555555555555';
+        await promote(dismissed);
+        titled('Sent, waiting for confirmation')[0].destroy();
+        const before = titled(heading).length;
+        sync(null, refuse(dismissed));
+        await this._wait(() => titled(heading).length === before + 1, 'the refusal after a dismissed notice is told');
+        // Locking the screen disables the extension while a promotion waits,
+        // and the refusal comes meanwhile: the indicator after tells it.
+        const locked = '66666666-6666-4666-8666-666666666666';
+        await promote(locked);
+        global.settings.set_strv('enabled-extensions', [this.uuid]);
+        await this._wait(() => !Main.panel.statusArea[UUID], 'disabled as the screen locks');
+        sync(null, refuse(locked));
+        global.settings.set_strv('enabled-extensions', [this.uuid, UUID]);
+        await this._wait(() => Main.panel.statusArea[UUID]?._state, 'enabled again as it unlocks');
+        indicator = Main.panel.statusArea[UUID];
+        await this._wait(() => titled(heading).length === 1, 'the refusal decided while locked is told after');
+        check(!indicator._focus._waiting.has(locked), 'and is settled');
         this._queue.sync = undefined;
         this._changed();
         await this._wait(() => !indicator._state.sync, 'fixture returns to standalone');

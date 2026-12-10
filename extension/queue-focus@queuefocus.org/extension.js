@@ -97,7 +97,12 @@ function column(styleClass, props = {}) {
 
 const Indicator = GObject.registerClass(
 class QueueFocusIndicator extends PanelMenu.Button {
-    _init() {
+    /**
+     * `focus` holds the changes to Now sent from the top bar. It outlives the
+     * indicator, which a locked screen destroys, so a change refused while
+     * the screen was locked is still told once it is unlocked.
+     */
+    _init(focus) {
         super._init(0.5, APP_NAME);
         this._state = null;
         // What the user chose on the app's Settings page. Until the service
@@ -105,8 +110,8 @@ class QueueFocusIndicator extends PanelMenu.Button {
         this._prefs = {show_timer: true};
         this._flash = new FlashOverlay();
         this._quickAddPending = false;
-        // Changes to Now sent from here, waiting for the server's receipt.
-        this._focus = new FocusCommands({
+        this._focus = focus;
+        this._focus.attach({
             settled: (what, settlement) => this._focusSettled(what, settlement),
             lost: what => this._focusLost(what),
         });
@@ -358,7 +363,11 @@ class QueueFocusIndicator extends PanelMenu.Button {
      */
     _fail(name, err, what = {doing: 'change Now'}) {
         if (err.pendingCommand) {
-            if (!this.menu.isOpen) what.waiting = this._notify('Sent, waiting for confirmation');
+            if (!this.menu.isOpen) {
+                what.waiting = this._notify('Sent, waiting for confirmation');
+                // Dismissed, it is gone, and nothing is left to take down.
+                what.waiting.connect('destroy', () => { what.waiting = null; });
+            }
             this._focus.sent(err.pendingCommand, what, this._state?.sync);
             return;
         }
@@ -768,6 +777,9 @@ class QueueFocusIndicator extends PanelMenu.Button {
     }
 
     destroy() {
+        // What waits on the server stays with the extension, without the
+        // actors and notifications that go with this indicator.
+        this._focus.detach(what => ({doing: what.doing ?? `add ${quoted(what.text.trim())}`}));
         this._flash.destroy();
         this._cancelTick();
         this._dropUndo();
@@ -784,7 +796,10 @@ class QueueFocusIndicator extends PanelMenu.Button {
 
 export default class QueueFocusExtension extends Extension {
     enable() {
-        this._indicator = new Indicator();
+        // Kept from one enabling to the next: locking the screen disables
+        // the extension, and the changes sent before it still wait.
+        this._focus ??= new FocusCommands();
+        this._indicator = new Indicator(this._focus);
         // Beside Activities, where a title can grow. The panel gives its left
         // box only the room up to the clock, so a long title is cut there by
         // the panel itself; in the centre it would push the clock about with

@@ -9,12 +9,31 @@ export class FocusCommands {
     /**
      * `observers.settled(what, settlement)` is told each command's receipt;
      * `observers.lost(what)` is told of a command whose receipt can no longer
-     * be known.
+     * be known. Commands outlive whoever tells of them: see `detach`.
      */
-    constructor(observers) {
+    constructor(observers = null) {
         this._observers = observers;
         this._waiting = new Map();
         this._reconnected = false;
+    }
+
+    /**
+     * Tell `observers` from now on. What was sent before they came may have
+     * been decided meanwhile, unheard, so the next status is taken as one
+     * from a service that took over.
+     */
+    attach(observers) {
+        this._observers = observers;
+        this._reconnected = true;
+    }
+
+    /**
+     * Keep waiting with nobody to tell, each command's `what` made over by
+     * `keep`: whoever told of them is going, and takes its actors with it.
+     */
+    detach(keep) {
+        for (const [command, what] of this._waiting) this._waiting.set(command, keep(what));
+        this._observers = null;
     }
 
     /**
@@ -31,7 +50,7 @@ export class FocusCommands {
         const what = this._waiting.get(settlement?.command);
         if (what === undefined) return;
         this._waiting.delete(settlement.command);
-        this._observers.settled(what, settlement);
+        this._observers?.settled(what, settlement);
     }
 
     /**
@@ -50,7 +69,7 @@ export class FocusCommands {
         for (const [command, what] of [...this._waiting]) {
             if (command === sync.focus_command) continue;
             this._waiting.delete(command);
-            this._observers.lost(what);
+            this._observers?.lost(what);
         }
     }
 
