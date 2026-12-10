@@ -231,6 +231,16 @@ settings_written() {
     "$DATA/settings.json" 2>/dev/null
 }
 wait_for 10 "the settings reach the file" settings_written
+# A settings write that lands but cannot be made crash-safe is saved, and
+# says so, rather than that the change was lost. Its directory is synced
+# again half a minute on, well before the service is stopped below.
+touch "$FAIL_DIR_SYNC"
+call SetSettings '{"show_timer": false}' >/dev/null
+wait_for 10 "the settings write lands short of crash-safe" \
+  grep -q "saved [^ ]*settings.json but could not make it crash-safe" "$TEST_ROOT/service.log"
+rm "$FAIL_DIR_SYNC"
+python3 -c 'import json, sys; sys.exit(json.load(open(sys.argv[1]))["show_timer"] is not False)' \
+  "$DATA/settings.json" || fail "the settings that landed are not in the file"
 # The chosen bucket is where an unmarked task goes.
 expect_reply Add '(uint64 5,)' 'beside it' ''
 expect_state '[t["id"] for t in s["side"]]' '[5]'
@@ -291,16 +301,6 @@ PY
 
 # ---- stopping -------------------------------------------------------------------
 
-# A settings write that lands but cannot be made crash-safe is saved, and
-# says so, rather than that the change was lost.
-touch "$FAIL_DIR_SYNC"
-call SetSettings '{"interval_min": 3}' >/dev/null
-wait_for 10 "the settings write lands short of crash-safe" \
-  grep -q "saved [^ ]*settings.json but could not make it crash-safe" "$TEST_ROOT/service.log"
-rm "$FAIL_DIR_SYNC"
-python3 -c 'import json, sys; sys.exit(json.load(open(sys.argv[1]))["interval_min"] != 3)' \
-  "$DATA/settings.json" || fail "the settings that landed are not in the file"
-
 # Settings that cannot be written as the service stops are told to whoever
 # stopped it, and on the bus, rather than in a window about to close.
 "$BIN" settings
@@ -310,11 +310,11 @@ call SetSettings '{"interval_min": 2}' >/dev/null
 # The writer fails first, and tells the window; quitting tells it again.
 wait_for 10 "the settings write fails" grep -q "could not save .*settings.json" "$TEST_ROOT/service.log"
 quit_err=$("$BIN" quit 2>&1 >/dev/null) || fail "quit failed: $quit_err"
-grep -q "queue-focus: warning: .*settings" <<<"$quit_err" ||
+grep -q "queue-focus: warning: the settings could not be saved" <<<"$quit_err" ||
   fail "quit did not say the settings were not saved: $quit_err"
 wait_for 10 "the service exits" bash -c "! kill -0 $service_pid 2>/dev/null"
 signal_seen Stopping || fail "Stopping was not broadcast"
-grep "$IFACE.DurabilityWarning " "$SIGNALS" | grep -q "settings" ||
+grep "$IFACE.DurabilityWarning " "$SIGNALS" | grep -q "the settings could not be saved" ||
   fail "the settings left unsaved at quit were not told on the bus"
 python3 - "$DATA/tasks.json" <<'PY' || fail "the task file does not hold the queue"
 import json, sys

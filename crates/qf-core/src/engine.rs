@@ -516,7 +516,7 @@ impl Engine {
     /// Whether a failure to write the settings was reported and no write
     /// has worked since: changes made meanwhile are not in the file.
     pub fn settings_unsaved(&self) -> bool {
-        self.settings.in_outage()
+        self.settings.unsaved()
     }
 
     // ---- the clock -----------------------------------------------------

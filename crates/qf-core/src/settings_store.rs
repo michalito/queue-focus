@@ -20,9 +20,12 @@ pub struct SettingsStore {
     path: PathBuf,
     /// Set while the file is behind the value in memory.
     dirty: bool,
+    /// Set while the file holds the value but its directory has not been
+    /// synced since it was put there: saved, but not crash-safe yet.
+    unsynced: bool,
     /// Set once a failure has been reported, so one outage is one complaint.
     reported: bool,
-    /// Ticks to sit out before trying a failed write again.
+    /// Ticks to sit out before trying a failed write, or sync, again.
     backoff: u32,
 }
 
@@ -46,6 +49,7 @@ impl SettingsStore {
             settings,
             path,
             dirty: false,
+            unsynced: false,
             reported: false,
             backoff: 0,
         };
@@ -91,10 +95,17 @@ impl SettingsStore {
         self.flush()
     }
 
-    /// Whether a failure to write was reported and no write has worked since:
-    /// an outage the user has been told of.
+    /// Whether a failure to write, or to make a write crash-safe, was
+    /// reported and has not come right since: an outage the user has been
+    /// told of.
     pub fn in_outage(&self) -> bool {
         self.reported
+    }
+
+    /// Whether changes are not in the file: a write failed, was reported,
+    /// and none has worked since.
+    pub fn unsaved(&self) -> bool {
+        self.dirty && self.reported
     }
 
     /// Write if the file is behind. Called on the writer's tick, and once more
@@ -102,34 +113,68 @@ impl SettingsStore {
     /// Returns a problem to report, only the first time in an outage: a
     /// dialog a second would be worse than the trouble it reports.
     pub fn flush(&mut self) -> Option<String> {
-        if !self.dirty {
-            return None;
+        if self.dirty {
+            self.write()
+        } else if self.unsynced {
+            self.sync_directory()
+        } else {
+            None
         }
+    }
+
+    fn write(&mut self) -> Option<String> {
         match crate::save_settings(&self.path, &self.settings) {
             Ok(()) => {
                 self.dirty = false;
-                self.reported = false;
-                self.backoff = 0;
+                self.unsynced = false;
+                self.come_right();
                 None
             }
             // In the file, though its directory could not be synced: saved,
-            // if not crash-safe yet, which is no outage of writing.
+            // but not crash-safe until a sync of the directory works.
             Err(e) if e.is_committed() => {
                 self.dirty = false;
-                self.reported = false;
-                self.backoff = 0;
-                Some(format!(
-                    "saved {} but could not make it crash-safe: {e}",
-                    self.path.display()
-                ))
+                self.unsynced = true;
+                self.backoff = RETRY_TICKS;
+                self.tell(|path| format!("saved {path} but could not make it crash-safe: {e}"))
             }
             Err(e) => {
                 // The change is still unsaved.
                 self.backoff = RETRY_TICKS;
-                (!std::mem::replace(&mut self.reported, true))
-                    .then(|| format!("could not save {}: {e}", self.path.display()))
+                self.tell(|path| format!("could not save {path}: {e}"))
             }
         }
+    }
+
+    /// Try again to make a write that landed crash-safe.
+    fn sync_directory(&mut self) -> Option<String> {
+        let directory = self
+            .path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        match std::fs::File::open(directory).and_then(|d| d.sync_all()) {
+            Ok(()) => {
+                self.unsynced = false;
+                self.come_right();
+                None
+            }
+            Err(e) => {
+                self.backoff = RETRY_TICKS;
+                self.tell(|path| format!("saved {path} but could not make it crash-safe: {e}"))
+            }
+        }
+    }
+
+    /// A problem, told the first time in an outage only.
+    fn tell(&mut self, problem: impl FnOnce(std::path::Display) -> String) -> Option<String> {
+        (!std::mem::replace(&mut self.reported, true)).then(|| problem(self.path.display()))
+    }
+
+    /// Whatever was wrong has come right: the next problem is news.
+    fn come_right(&mut self) {
+        self.reported = false;
+        self.backoff = 0;
     }
 }
 
@@ -175,6 +220,41 @@ mod tests {
         assert!(!crate::load_settings(&path).unwrap().vary);
         assert_eq!(settings.backoff, 0, "cleared by the write that worked");
 
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A write that landed but could not be made crash-safe is saved, not
+    /// unsaved, and its directory is synced again, on the same backoff and
+    /// once more at exit, until it works, which ends the outage.
+    #[test]
+    fn a_write_that_landed_is_synced_again_until_it_is_crash_safe() {
+        let dir = temp_dir("unsynced");
+        let path = dir.join("settings.json");
+        let (mut settings, _) = SettingsStore::load(path.clone());
+        assert!(settings.update(|s| s.vary = false));
+        assert!(settings.flush().is_none());
+        // As a write leaves it whose directory sync failed, once told.
+        settings.unsynced = true;
+        settings.reported = true;
+        settings.backoff = RETRY_TICKS;
+        assert!(
+            settings.in_outage() && !settings.unsaved(),
+            "saved, not lost"
+        );
+        for _ in 0..RETRY_TICKS {
+            assert!(settings.tick().is_none());
+            assert!(settings.unsynced, "the backoff is sat out");
+        }
+        assert!(settings.tick().is_none());
+        assert!(
+            !settings.unsynced && !settings.in_outage(),
+            "synced, the outage is over"
+        );
+        // At exit the backoff is not sat out.
+        settings.unsynced = true;
+        settings.backoff = RETRY_TICKS;
+        assert!(settings.flush().is_none());
+        assert!(!settings.unsynced);
         fs::remove_dir_all(dir).unwrap();
     }
 

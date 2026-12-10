@@ -279,7 +279,9 @@ with tempfile.TemporaryDirectory(prefix="qf-sync-native-") as temporary:
         bus_before = on_bus()
         server.send_signal(signal.SIGSTOP)
         try:
-            time.sleep(2.5)  # a poll goes out, and waits on the server
+            # The worker polls every two seconds: well within this, a poll
+            # goes out and waits on the held server.
+            time.sleep(3.5)
             a["marker"].touch()
             call(a, "Add", "'held reply'", "'later'")
         finally:
