@@ -219,7 +219,7 @@ fn ready_service() -> Result<String, String> {
             return "it did not finish starting in time; try again shortly".to_string();
         }
         if error.matches(gio::DBusError::NoReply) {
-            return "it stopped as it started; its log says why".to_string();
+            return "it stopped as it started; run `queue-focus service` to see why".to_string();
         }
         gio::DBusError::strip_remote_error(&mut error);
         error.to_string()
