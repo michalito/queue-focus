@@ -101,7 +101,7 @@ fn settle(settlement: &Settlement) {
             waiter
                 .line
                 .printerr_literal(&format!("queue-focus: the server refused it: {reason}\n"));
-            finish(&waiter.line, 1);
+            finish(&waiter.line, crate::REFUSED_STATUS);
         }
     }
 }

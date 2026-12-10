@@ -328,7 +328,7 @@ with tempfile.TemporaryDirectory(prefix="qf-sync-native-") as temporary:
         finally:
             server.send_signal(signal.SIGCONT)
         out, err = late.communicate(timeout=60)
-        assert late.returncode == 1 and "expired" in err and not out, (late.returncode, out, err)
+        assert late.returncode == 4 and "expired" in err and not out, (late.returncode, out, err)
         # A service lost while the command waits leaves the answer unknown,
         # not failed: the change it sent is in its journal, and applied once
         # it is back.

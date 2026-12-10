@@ -14,6 +14,10 @@ pub const APP_ID: &str = "org.queuefocus.QueueFocus";
 
 /// The exit status of a command whose change waits for the sync server.
 const PENDING_STATUS: i32 = 3;
+/// The exit status of a command that waited, and whose change the server
+/// refused. Not 1: the service gone mid-wait ends a command with 1, which
+/// says nothing of what the server decided.
+const REFUSED_STATUS: i32 = 4;
 
 const USAGE: &str = "\
 usage: queue-focus [COMMAND]
@@ -38,7 +42,7 @@ usage: queue-focus [COMMAND]
 With sync on, a change to Now waits for the server: `add` to Now and `done`
 print its id and exit with status 3. With --wait they print the id to stderr
 and wait for the server's answer, 30 seconds unless told: status 0 when it is
-done, 1 when the server refused it, and 3, with the id, when it is still
+done, 4 when the server refused it, and 3, with the id, when it is still
 waiting or the service stopped before the answer came.
 ";
 
@@ -102,9 +106,19 @@ fn main() -> glib::ExitCode {
         // command line open. A service lost meanwhile ends it with an error,
         // though the change it sent may still be applied: the answer is not
         // known, which is what status 3 says.
-        let serving = waits_for_answer().then(service_owner).flatten();
+        let waits = waits_for_answer();
+        let serving = waits.then(service_owner).flatten();
         let code = app.run();
-        if code == glib::ExitCode::from(1) && serving.is_some() && service_owner() != serving {
+        // Every answer the service gives a waiting command is its own status;
+        // 1 is what a lost one comes to, or a change refused before it was
+        // sent, by a service still there.
+        let lost = waits
+            && code == glib::ExitCode::from(1)
+            && match &serving {
+                Some(_) => service_owner() != serving,
+                None => service_owner().is_none(),
+            };
+        if lost {
             eprintln!(
                 "queue-focus: the service stopped before the server answered; the change it sent may still be applied"
             );
