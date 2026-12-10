@@ -23,8 +23,13 @@ pub struct SettingsStore {
     /// Set while the file holds the value but its directory has not been
     /// synced since it was put there: saved, but not crash-safe yet.
     unsynced: bool,
-    /// Set once a failure has been reported, so one outage is one complaint.
-    reported: bool,
+    /// Set once a failed write has been reported, so one outage is one
+    /// complaint; cleared once a write lands.
+    unsaved_told: bool,
+    /// Set once a write that landed short of crash-safe has been reported;
+    /// cleared once the directory is synced. A write that fails meanwhile is
+    /// other trouble, and told for itself.
+    unsynced_told: bool,
     /// Ticks to sit out before trying a failed write, or sync, again.
     backoff: u32,
 }
@@ -50,7 +55,8 @@ impl SettingsStore {
             path,
             dirty: false,
             unsynced: false,
-            reported: false,
+            unsaved_told: false,
+            unsynced_told: false,
             backoff: 0,
         };
         (store, warning)
@@ -99,13 +105,13 @@ impl SettingsStore {
     /// reported and has not come right since: an outage the user has been
     /// told of.
     pub fn in_outage(&self) -> bool {
-        self.reported
+        self.unsaved_told || self.unsynced_told
     }
 
     /// Whether changes are not in the file: a write failed, was reported,
     /// and none has worked since.
     pub fn unsaved(&self) -> bool {
-        self.dirty && self.reported
+        self.dirty && self.unsaved_told
     }
 
     /// Write if the file is behind. Called on the writer's tick, and once more
@@ -127,7 +133,9 @@ impl SettingsStore {
             Ok(()) => {
                 self.dirty = false;
                 self.unsynced = false;
-                self.come_right();
+                self.unsaved_told = false;
+                self.unsynced_told = false;
+                self.backoff = 0;
                 None
             }
             // In the file, though its directory could not be synced: saved,
@@ -135,13 +143,21 @@ impl SettingsStore {
             Err(e) if e.is_committed() => {
                 self.dirty = false;
                 self.unsynced = true;
+                self.unsaved_told = false;
                 self.backoff = RETRY_TICKS;
-                self.tell(|path| format!("saved {path} but could not make it crash-safe: {e}"))
+                tell(&mut self.unsynced_told, || {
+                    format!(
+                        "saved {} but could not make it crash-safe: {e}",
+                        self.path.display()
+                    )
+                })
             }
             Err(e) => {
                 // The change is still unsaved.
                 self.backoff = RETRY_TICKS;
-                self.tell(|path| format!("could not save {path}: {e}"))
+                tell(&mut self.unsaved_told, || {
+                    format!("could not save {}: {e}", self.path.display())
+                })
             }
         }
     }
@@ -156,26 +172,27 @@ impl SettingsStore {
         match std::fs::File::open(directory).and_then(|d| d.sync_all()) {
             Ok(()) => {
                 self.unsynced = false;
-                self.come_right();
+                self.unsynced_told = false;
+                self.backoff = 0;
                 None
             }
             Err(e) => {
                 self.backoff = RETRY_TICKS;
-                self.tell(|path| format!("saved {path} but could not make it crash-safe: {e}"))
+                tell(&mut self.unsynced_told, || {
+                    format!(
+                        "saved {} but could not make it crash-safe: {e}",
+                        self.path.display()
+                    )
+                })
             }
         }
     }
+}
 
-    /// A problem, told the first time in an outage only.
-    fn tell(&mut self, problem: impl FnOnce(std::path::Display) -> String) -> Option<String> {
-        (!std::mem::replace(&mut self.reported, true)).then(|| problem(self.path.display()))
-    }
-
-    /// Whatever was wrong has come right: the next problem is news.
-    fn come_right(&mut self) {
-        self.reported = false;
-        self.backoff = 0;
-    }
+/// A problem, told the first time in its outage only: `told` says whether
+/// it has been.
+fn tell(told: &mut bool, problem: impl FnOnce() -> String) -> Option<String> {
+    (!std::mem::replace(told, true)).then(problem)
 }
 
 #[cfg(test)]
@@ -235,7 +252,7 @@ mod tests {
         assert!(settings.flush().is_none());
         // As a write leaves it whose directory sync failed, once told.
         settings.unsynced = true;
-        settings.reported = true;
+        settings.unsynced_told = true;
         settings.backoff = RETRY_TICKS;
         assert!(
             settings.in_outage() && !settings.unsaved(),
@@ -255,6 +272,28 @@ mod tests {
         settings.backoff = RETRY_TICKS;
         assert!(settings.flush().is_none());
         assert!(!settings.unsynced);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A write that fails while a landed one is still short of crash-safe
+    /// is other trouble: it is told, though the first was told already, and
+    /// its change is unsaved.
+    #[test]
+    fn a_failed_write_is_told_in_an_outage_of_syncing() {
+        let dir = temp_dir("both");
+        let path = dir.join("settings.json");
+        let (mut settings, _) = SettingsStore::load(path.clone());
+        assert!(settings.update(|s| s.vary = false));
+        assert!(settings.flush().is_none());
+        settings.unsynced = true;
+        settings.unsynced_told = true;
+        // A directory where the file belongs makes the next write fail.
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(settings.update(|s| s.vary = true));
+        let problem = settings.flush().expect("told for itself");
+        assert!(problem.contains("could not save"), "{problem}");
+        assert!(settings.unsaved());
         fs::remove_dir_all(dir).unwrap();
     }
 
