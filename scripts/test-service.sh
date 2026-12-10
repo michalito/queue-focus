@@ -291,12 +291,22 @@ PY
 
 # ---- stopping -------------------------------------------------------------------
 
+# A settings write that lands but cannot be made crash-safe is saved, and
+# says so, rather than that the change was lost.
+touch "$FAIL_DIR_SYNC"
+call SetSettings '{"interval_min": 3}' >/dev/null
+wait_for 10 "the settings write lands short of crash-safe" \
+  grep -q "saved [^ ]*settings.json but could not make it crash-safe" "$TEST_ROOT/service.log"
+rm "$FAIL_DIR_SYNC"
+python3 -c 'import json, sys; sys.exit(json.load(open(sys.argv[1]))["interval_min"] != 3)' \
+  "$DATA/settings.json" || fail "the settings that landed are not in the file"
+
 # Settings that cannot be written as the service stops are told to whoever
 # stopped it, and on the bus, rather than in a window about to close.
 "$BIN" settings
-call SetSettings '{"interval_min": 2}' >/dev/null
 mv "$DATA/settings.json" "$TEST_ROOT/settings.json.saved"
 mkdir "$DATA/settings.json"
+call SetSettings '{"interval_min": 2}' >/dev/null
 # The writer fails first, and tells the window; quitting tells it again.
 wait_for 10 "the settings write fails" grep -q "could not save .*settings.json" "$TEST_ROOT/service.log"
 quit_err=$("$BIN" quit 2>&1 >/dev/null) || fail "quit failed: $quit_err"

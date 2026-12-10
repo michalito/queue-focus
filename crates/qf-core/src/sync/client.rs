@@ -515,12 +515,15 @@ impl Client {
                 self.open_outage = false;
                 None
             }
-            // Whoever asked for this save is handed the outage now, so the
-            // one found at open is theirs to tell.
+            // An outage is handed out once, by the save it begins with, or,
+            // found at open and told to nobody yet, by the first save in it.
+            // A save made during one already told, as by a reply that was on
+            // its way when it began, says nothing new.
             Err(error) if error.is_committed() => {
+                let news = self.durability.is_none() || self.open_outage;
                 self.durability = Some(error.to_string());
                 self.open_outage = false;
-                Some(DurabilityWarning::new(self.path.clone(), error.to_string()))
+                news.then(|| DurabilityWarning::new(self.path.clone(), error.to_string()))
             }
             Err(error) => return Err(io::Error::new(error.kind(), error.to_string())),
         };

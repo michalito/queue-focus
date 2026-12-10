@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import select
+import signal
 import subprocess
 import tempfile
 import time
@@ -272,6 +273,24 @@ with tempfile.TemporaryDirectory(prefix="qf-sync-native-") as temporary:
             a["app"].wait(timeout=5)
             relaunch(a)
         outage(a, restart, "a start")
+
+        # An outage begun by a change made over the bus is told with that
+        # change, and not again by the reply to a poll that was on its way.
+        bus_before = on_bus()
+        server.send_signal(signal.SIGSTOP)
+        try:
+            time.sleep(2.5)  # a poll goes out, and waits on the server
+            a["marker"].touch()
+            call(a, "Add", "'held reply'", "'later'")
+        finally:
+            server.send_signal(signal.SIGCONT)
+        wait_for(lambda: state(a)["sync"]["state"] == "durability", "the change short of storage")
+        for _ in range(5):
+            call(a, "SetSettings", "'{}'")
+        time.sleep(1)
+        assert on_bus() == bus_before + 1, ("a change and a reply", on_bus() - bus_before)
+        a["marker"].unlink()
+        wait_for(lambda: state(a)["sync"]["state"] == "online", "the change made crash-safe")
         print("native sync integration passed: two primary services, forwarded CLI, shared Now/pause/undo, offline restart and convergence, durability outages told once")
         succeeded = True
     finally:

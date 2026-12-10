@@ -112,6 +112,17 @@ impl SettingsStore {
                 self.backoff = 0;
                 None
             }
+            // In the file, though its directory could not be synced: saved,
+            // if not crash-safe yet, which is no outage of writing.
+            Err(e) if e.is_committed() => {
+                self.dirty = false;
+                self.reported = false;
+                self.backoff = 0;
+                Some(format!(
+                    "saved {} but could not make it crash-safe: {e}",
+                    self.path.display()
+                ))
+            }
             Err(e) => {
                 // The change is still unsaved.
                 self.backoff = RETRY_TICKS;

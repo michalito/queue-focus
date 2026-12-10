@@ -30,6 +30,9 @@ pub struct Worker {
     /// The thread that exchanges with the server is gone, and that has been
     /// told: every tick after finds it so, and says nothing new.
     unavailable: bool,
+    /// Seconds to wait before trying again to take in a reply the journal
+    /// could not be written for; 0 while it can be.
+    write_backoff: u64,
 }
 impl Worker {
     pub fn start(config: Config) -> io::Result<Self> {
@@ -71,6 +74,7 @@ impl Worker {
             discard_inflight: false,
             last_tick: None,
             unavailable: false,
+            write_backoff: 0,
         }
     }
 
@@ -138,6 +142,7 @@ impl Worker {
                             self.next = received.boot.saturating_add(2_000_000_000);
                             match client.accept(&work.request, response, received) {
                                 Ok(outcome) => {
+                                    self.write_backoff = 0;
                                     update.settlement = outcome.value;
                                     update
                                         .warnings
@@ -146,14 +151,25 @@ impl Worker {
                                         self.next = 0;
                                     }
                                 }
-                                Err(error) => {
+                                Err(error) if error.kind() == io::ErrorKind::InvalidData => {
                                     client.network_failed();
                                     update.warnings.push(error.to_string());
-                                    if error.kind() == io::ErrorKind::InvalidData {
-                                        self.halted = true;
-                                        let suspended = client.suspend("Sync could not reconcile the response. Check storage and server configuration, then retry; pending commands are retained.", false);
-                                        update.warnings.extend(saved(suspended));
+                                    self.halted = true;
+                                    let suspended = client.suspend("Sync could not reconcile the response. Check storage and server configuration, then retry; pending commands are retained.", false);
+                                    update.warnings.extend(saved(suspended));
+                                }
+                                // The journal could not be written. Told when
+                                // that begins; tried again less and less often,
+                                // saying nothing new, until a write works.
+                                Err(error) => {
+                                    client.network_failed();
+                                    if self.write_backoff == 0 {
+                                        update.warnings.push(error.to_string());
                                     }
+                                    self.write_backoff = (self.write_backoff * 2).clamp(1, 30);
+                                    self.next = received
+                                        .boot
+                                        .saturating_add(self.write_backoff * 1_000_000_000);
                                 }
                             }
                         }

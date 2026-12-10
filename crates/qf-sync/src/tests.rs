@@ -604,3 +604,39 @@ fn a_worker_that_died_sending_is_told_once() {
         assert!(after.is_empty(), "{after:?}");
     }
 }
+
+/// A journal that cannot be written is told once, and tried again less and
+/// less often, until a write works; it is told again if it fails again.
+#[test]
+fn a_journal_that_cannot_be_written_is_told_once() {
+    let mut server = Server::new();
+    let directory = server.initialize();
+    let state = directory.join(STATE_FILE);
+    let mut client = Client::open(&state, server.config.device).unwrap();
+    let mut worker = Worker::start(server.config.clone()).unwrap();
+    let pump = |worker: &mut Worker, client: &mut Client, secs: u64| {
+        let mut warnings = Vec::new();
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(secs) {
+            warnings.extend(worker.tick(client, ClockSample::now().unwrap()).warnings);
+            thread::sleep(Duration::from_millis(10));
+        }
+        warnings
+    };
+    // A directory where the journal belongs makes every write of it fail.
+    fs::remove_file(&state).unwrap();
+    fs::create_dir(&state).unwrap();
+    let blocked = pump(&mut worker, &mut client, 4);
+    assert_eq!(blocked.len(), 1, "{blocked:?}");
+    fs::remove_dir(&state).unwrap();
+    worker.wake();
+    let written = pump(&mut worker, &mut client, 1);
+    assert!(written.is_empty(), "{written:?}");
+    assert!(state.is_file(), "a write worked");
+    fs::remove_file(&state).unwrap();
+    fs::create_dir(&state).unwrap();
+    worker.wake();
+    let again = pump(&mut worker, &mut client, 1);
+    assert_eq!(again.len(), 1, "told again: {again:?}");
+    fs::remove_dir(&state).unwrap();
+}
