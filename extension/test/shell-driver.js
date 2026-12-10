@@ -190,6 +190,11 @@ export default class ShellTest extends Extension {
 
     _callsNamed(name) { return this._calls.filter(c => c.name === name); }
 
+    /** What the extension waits on, kept by it across its indicators. */
+    _focusOf() {
+        return Main.extensionManager.lookup(UUID).stateObj._focus._waiting;
+    }
+
     _result(result) {
         GLib.file_set_contents(GLib.getenv('QF_SHELL_TEST_RESULT'), JSON.stringify(result));
     }
@@ -462,6 +467,26 @@ export default class ShellTest extends Extension {
         indicator = Main.panel.statusArea[UUID];
         await this._wait(() => titled(heading).length === 1, 'the refusal decided while locked is told after');
         check(!indicator._focus._waiting.has(locked), 'and is settled');
+        // The screen locks after a quick add is sent and before the service
+        // replies: the reply that names it comes to a connection already gone,
+        // and the refusal is still told after.
+        indicator.menu.open();
+        const draft = 'added as the screen locked';
+        indicator._entry.set_text(draft);
+        const asked = this._requests.length;
+        indicator._entry.clutter_text.emit('activate');
+        await this._wait(() => this._requests.length === asked + 1, 'quick add reaches the service');
+        global.settings.set_strv('enabled-extensions', [this.uuid]);
+        await this._wait(() => !Main.panel.statusArea[UUID], 'disabled before the reply');
+        const named = '77777777-7777-4777-8777-777777777777';
+        this._requests[asked].invocation.return_dbus_error('org.queuefocus.Error.Pending',
+            `Sent, waiting for confirmation (${named})`);
+        await this._wait(() => this._focusOf().has(named), 'the late reply names the change');
+        sync(null, refuse(named));
+        global.settings.set_strv('enabled-extensions', [this.uuid, UUID]);
+        await this._wait(() => Main.panel.statusArea[UUID]?._state, 'enabled again');
+        indicator = Main.panel.statusArea[UUID];
+        await this._wait(() => titled(`Could not add “${draft}”`).length === 1, 'the late-named refusal is told');
         this._queue.sync = undefined;
         this._changed();
         await this._wait(() => !indicator._state.sync, 'fixture returns to standalone');

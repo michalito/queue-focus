@@ -287,7 +287,7 @@ class QueueFocusIndicator extends PanelMenu.Button {
             this._quickAddDone(what);
             this._refreshMenu();
         }
-        this._notify(`Could not confirm: ${doing}`, 'Queue Focus restarted before the server answered. Check the queue before trying again.');
+        this._notify(`Could not confirm: ${doing}`, 'The server\'s answer could not be confirmed. Check the queue before trying again.');
     }
 
     _quickAddDone(what) {
@@ -391,30 +391,32 @@ class QueueFocusIndicator extends PanelMenu.Button {
                 this._dropUndo();
                 this._refreshMenu();
             }
-        });
+        }, this._late(doing));
     }
 
     /** Make a listed task the current one. */
     promote(task) {
         if (!this._focusAvailable()) return;
+        const doing = `make ${quoted(task.title)} current`;
         this._connection.request('Promote', [task.id], (_res, err) => {
             if (err) {
-                this._fail('Promote', err, {doing: `make ${quoted(task.title)} current`});
+                this._fail('Promote', err, {doing});
                 return;
             }
             this._dropUndo();
             this._refreshMenu();
-        });
+        }, this._late(doing));
     }
 
     /** Complete the current task, then offer to undo that. */
     completeCurrent() {
         if (!this._focusAvailable()) return;
         // The task, as it was when sent: by a refusal it may have gone.
-        const title = this._state?.current?.title;
+        const current = this._state?.current?.title;
+        const doing = current ? `complete ${quoted(current)}` : 'complete the current task';
         this._connection.request('CompleteCurrent', [], (res, err) => {
             if (err) {
-                this._fail('CompleteCurrent', err, {doing: title ? `complete ${quoted(title)}` : 'complete the current task'});
+                this._fail('CompleteCurrent', err, {doing});
                 return;
             }
             const [id, title] = res;
@@ -423,18 +425,19 @@ class QueueFocusIndicator extends PanelMenu.Button {
                 return;
             }
             this._offerUndo(id, title);
-        });
+        }, this._late(doing));
     }
 
     /** Mark a listed task done, then offer to undo that. */
     completeTask(task) {
+        const doing = `complete ${quoted(task.title)}`;
         this._connection.request('Complete', [task.id], (_res, err) => {
             if (err) {
-                this._fail('Complete', err, {doing: `complete ${quoted(task.title)}`});
+                this._fail('Complete', err, {doing});
                 return;
             }
             this._offerUndo(task.id, task.title);
-        });
+        }, this._late(doing));
     }
 
     /**
@@ -478,15 +481,29 @@ class QueueFocusIndicator extends PanelMenu.Button {
 
     undoComplete(id) {
         const title = this._undo?.id === id ? this._undo.title : null;
+        const doing = title ? `undo completing ${quoted(title)}` : 'undo the completion';
         this._connection.request('UndoComplete', [id], (res, err) => {
             if (err) {
-                this._fail('UndoComplete', err, {doing: title ? `undo completing ${quoted(title)}` : 'undo the completion'});
+                this._fail('UndoComplete', err, {doing});
                 return;
             }
             if (!res[0]) this._notify('Nothing to undo', 'The queue changed since.');
             this._dropUndo();
             this._refreshMenu();
-        });
+        }, this._late(doing));
+    }
+
+    /**
+     * What to do with an answer that comes after this indicator has gone, as
+     * when the screen locked before the service replied: a change to Now it
+     * names still waits on the server, with the extension, which tells of it
+     * once there is an indicator again.
+     */
+    _late(doing) {
+        const focus = this._focus;
+        return (_result, err) => {
+            if (err?.pendingCommand) focus.sent(err.pendingCommand, {doing});
+        };
     }
 
     /** Show a transient banner from the extension's own source and return it. */
@@ -745,7 +762,7 @@ class QueueFocusIndicator extends PanelMenu.Button {
                 this._dropUndo();
                 entry.set_text('');
                 this.menu.close();
-            });
+            }, this._late(`add ${quoted(text)}`));
         });
         this._entry = this._focusable('entry', entry);
         return entry;

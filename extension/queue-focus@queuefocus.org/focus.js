@@ -38,9 +38,10 @@ export class FocusCommands {
 
     /**
      * Wait on `command`, sent for `what`. The receipt may have come before
-     * the answer that named the command, so the status in hand is asked too.
+     * the answer that named the command, so the status in hand is asked too:
+     * the latest seen, unless one is given.
      */
-    sent(command, what, sync) {
+    sent(command, what, sync = this._lastSync) {
         this._waiting.set(command, what);
         if (sync?.last_focus_settlement) this.settle(sync.last_focus_settlement);
     }
@@ -61,6 +62,8 @@ export class FocusCommands {
      */
     status(sync) {
         if (!sync) return;
+        // Asked again by a command named after this, whose answer came late.
+        this._lastSync = sync;
         if (sync.last_focus_settlement) this.settle(sync.last_focus_settlement);
         if (!this._reconnected) return;
         this._reconnected = false;

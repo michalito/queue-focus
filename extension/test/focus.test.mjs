@@ -104,3 +104,10 @@ test('a change sent before the screen locked is told by the indicator that comes
         ['lost', {doing: 'add draft'}],
     ]);
 });
+
+test('a command named late is held against the last status seen', () => {
+    const {focus, told} = tracker();
+    focus.status(status(refused('late')));
+    focus.sent('late', 'Named late');
+    assert.deepEqual(told, [['settled', 'Named late', 'rejected']]);
+});
