@@ -103,6 +103,22 @@ fn press_pointer(press: bool) {
     xtest(&[if press { "press" } else { "release" }.into()]);
 }
 
+/// Put the user in `window`, as a click on it would. With no window manager,
+/// GTK asks X for the focus itself: a window it shows asks dated now, but one
+/// already shown asks dated by the last real input. Once the real drag has
+/// been, that date is older than the focus the last window shown took, and X
+/// refuses it. On this test's display, asked for dated now, it is granted.
+fn activate(window: &impl IsA<gtk::Window>) {
+    let window = window.upcast_ref::<gtk::Window>();
+    window.present();
+    window
+        .surface()
+        .and_downcast::<gdk::Toplevel>()
+        .unwrap()
+        .focus(gdk::CURRENT_TIME);
+    settle();
+}
+
 /// The windows' `Ui`, told what the service has to say as the app has it.
 fn ui_for(app: adw::Application, service: &crate::service::SharedService) -> Rc<Ui> {
     let ui = Ui::new(app, service.clone());
@@ -2307,8 +2323,7 @@ fn a_shared_queue_takes_drops_and_adds_the_server_decides() {
     // With both windows shown, an alert goes over the one the user is in.
     ui.quick_add_dialog();
     settle();
-    window.present();
-    settle();
+    activate(&window);
     assert!(window.is_active() && !quick.window.is_active());
     ui.tell("Something to read", "Over the window the user is in.");
     settle();
