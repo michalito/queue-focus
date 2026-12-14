@@ -149,7 +149,6 @@ impl Ui {
             .child(&column)
             .vexpand(true)
             .build();
-        follow_scrolling(&scroll);
         page.append(&scroll);
 
         let (shelf, later) = self.build_later_shelf(&mut parts);
@@ -227,7 +226,6 @@ impl Ui {
             .max_content_height(180)
             .child(&body)
             .build();
-        follow_scrolling(&scroll);
         let revealer = gtk::Revealer::builder()
             .transition_type(gtk::RevealerTransitionType::SlideDown)
             .transition_duration(150)
@@ -328,7 +326,6 @@ impl Ui {
             .hscrollbar_policy(gtk::PolicyType::Never)
             .child(&body)
             .build();
-        follow_scrolling(&scroll);
         match bucket {
             // Side sits in the top row: it takes the room it needs, between a
             // card's worth and a screenful.
@@ -639,12 +636,4 @@ impl Ui {
         };
         rows[next].grab_focus();
     }
-}
-
-/// A view of lists scrolled under a drag withdraws what the drag was promised
-/// once its line scrolls out of sight.
-fn follow_scrolling(scroll: &gtk::ScrolledWindow) {
-    scroll
-        .vadjustment()
-        .connect_value_changed(|_| super::dnd::scrolled());
 }
