@@ -293,7 +293,77 @@ with tempfile.TemporaryDirectory(prefix="qf-sync-native-") as temporary:
         assert on_bus() == bus_before + 1, ("a change and a reply", on_bus() - bus_before)
         a["marker"].unlink()
         wait_for(lambda: state(a)["sync"]["state"] == "online", "the change made crash-safe")
-        print("native sync integration passed: two primary services, forwarded CLI, shared Now/pause/undo, offline restart and convergence, durability outages told once")
+        # Told to wait, a command line holds on to the server's answer for a
+        # change to Now, and ends on it: done, still waiting, or refused.
+        def cli(device, *argv):
+            return subprocess.run([str(BIN / "queue-focus"), *argv], env=device["env"],
+                                  text=True, capture_output=True, timeout=90)
+
+        def ready(device):
+            wait_for(lambda: state(device)["sync"]["focus_available"] is True
+                     and state(device)["sync"]["pending"] == 0, "Now can change")
+
+        def in_step():
+            """Both devices show the same queue, with nothing left to send:
+            a change to Now sent before one has seen the other's last change
+            would be refused for it."""
+            views = [state(d) for d in devices]
+            queues = [{bucket: [t["title"] for t in view[bucket]] for bucket in ("now", "side", "next", "later")}
+                      for view in views]
+            return queues[0] == queues[1] and all(view["sync"]["pending"] == 0 for view in views)
+
+        wait_for(in_step, "both devices in step")
+        ready(b)
+        title = state(b)["current"]["title"]
+        done = cli(b, "done", "--wait")
+        assert (done.returncode, done.stdout) == (0, f"done: {title}\n"), (done.returncode, done.stdout, done.stderr)
+        assert PENDING.search(done.stderr), "the id is said while it waits"
+        # With the server held still, it has waited as long as it was told.
+        ready(b)
+        server.send_signal(signal.SIGSTOP)
+        try:
+            held = cli(b, "add", "--wait=2", "!Held")
+        finally:
+            server.send_signal(signal.SIGCONT)
+        assert held.returncode == 3 and PENDING.search(held.stdout), (held.returncode, held.stdout, held.stderr)
+        wait_for(lambda: state(b)["current"] and state(b)["current"]["title"] == "Held"
+                 and state(b)["sync"]["pending"] == 0, "the held add applied once the server moves")
+        # Held still past a change to Now's lifetime, the server refuses it.
+        ready(b)
+        server.send_signal(signal.SIGSTOP)
+        try:
+            late = subprocess.Popen([str(BIN / "queue-focus"), "done", "--wait=60"], env=b["env"],
+                                    text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            time.sleep(12)
+        finally:
+            server.send_signal(signal.SIGCONT)
+        out, err = late.communicate(timeout=60)
+        assert late.returncode == 4 and "expired" in err and not out, (late.returncode, out, err)
+        # A service lost while the command waits leaves the answer unknown,
+        # not failed: the change it sent is in its journal, and applied once
+        # it is back.
+        ready(b)
+        before = state(b)["current"]["title"]
+        server.send_signal(signal.SIGSTOP)
+        try:
+            lost = subprocess.Popen([str(BIN / "queue-focus"), "done", "--wait=60"], env=b["env"],
+                                    text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            wait_for(lambda: state(b)["sync"]["focus_command"] is not None, "the completion sent")
+            b["app"].kill()
+            out, err = lost.communicate(timeout=30)
+        finally:
+            server.send_signal(signal.SIGCONT)
+        assert lost.returncode == 3 and PENDING.search(err) and "stopped" in err, (lost.returncode, out, err)
+        relaunch(b)
+        wait_for(lambda: state(b)["sync"]["pending"] == 0 and state(b)["current"]["title"] != before,
+                 "the completion applied once the service is back", timeout=40)
+        # Only `--wait` and `--wait=SECS` are options, and `--` ends them.
+        added = cli(b, "add", "--", "--waiting")
+        assert added.returncode == 0, (added.returncode, added.stdout, added.stderr)
+        assert any(t["title"] == "--waiting" for t in state(b)["next"]), "a title that looks like an option"
+        nothing = cli(b, "add", "--wait")
+        assert (nothing.returncode, nothing.stderr) == (1, "nothing to add\n"), (nothing.returncode, nothing.stderr)
+        print("native sync integration passed: two primary services, forwarded CLI, shared Now/pause/undo, offline restart and convergence, durability outages told once, commands that wait for the server's answer")
         succeeded = True
     finally:
         for process in reversed(processes):

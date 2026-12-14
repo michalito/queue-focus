@@ -389,3 +389,15 @@ test('a service found gone lets a late answer about its problems go', () => {
     runtime.reply('GetProblems', null, new Error('not installed'));
     assert.equal(runtime.timers.size, 0, 'nothing is polled');
 });
+
+test('an answer that comes after the connection is gone goes to whoever outlives it', () => {
+    const {runtime, connection} = setup();
+    healthy(runtime);
+    runtime.pendingCommand = error => error.command;
+    const told = [];
+    connection.request('Promote', [7], (...args) => told.push(['done', ...args]),
+        (_result, error) => told.push(['late', error.pendingCommand]));
+    connection.destroy();
+    runtime.latest('Promote').done(null, {command: 'late-command', message: 'Sent, waiting for confirmation'});
+    assert.deepEqual(told, [['late', 'late-command']]);
+});

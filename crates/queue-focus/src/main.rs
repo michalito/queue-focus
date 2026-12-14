@@ -2,6 +2,7 @@ mod app;
 mod dbus;
 mod service;
 mod ui;
+mod wait;
 
 use adw::prelude::*;
 use gtk::{gio, glib};
@@ -13,6 +14,10 @@ pub const APP_ID: &str = "org.queuefocus.QueueFocus";
 
 /// The exit status of a command whose change waits for the sync server.
 const PENDING_STATUS: i32 = 3;
+/// The exit status of a command that waited, and whose change the server
+/// refused. Not 1: the service gone mid-wait ends a command with 1, which
+/// says nothing of what the server decided.
+const REFUSED_STATUS: i32 = 4;
 
 const USAGE: &str = "\
 usage: queue-focus [COMMAND]
@@ -21,15 +26,24 @@ usage: queue-focus [COMMAND]
   queue | show    show the queue panel
   board           show the board
   settings        show the settings page
-  add [TEXT]      add a task (opens quick-add if TEXT omitted)
+  add [--wait[=SECS]] [--] [TEXT]
+                  add a task (opens quick-add if TEXT omitted)
                   syntax: '!title' -> Now, '#w'/'#p' tag, '@later'/'@side'
-  done            complete (delete) the current task
+                  `--` ends the options: what follows is the task
+  done [--wait[=SECS]]
+                  complete (delete) the current task
   status          print the current state as JSON
   hide            hide all windows
   service         start in the background only (used by D-Bus activation)
   restart         stop the background service and start it again
   quit            exit the background service until the next request
   version         print the version
+
+With sync on, a change to Now waits for the server: `add` to Now and `done`
+print its id and exit with status 3. With --wait they print the id to stderr
+and wait for the server's answer, 30 seconds unless told: status 0 when it is
+done, 4 when the server refused it, and 3, with the id, when it is still
+waiting or the service stopped before the answer came.
 ";
 
 fn main() -> glib::ExitCode {
@@ -57,6 +71,7 @@ fn main() -> glib::ExitCode {
         }
         ui::load_css();
         ui::apply_theme(app.service().settings().theme);
+        wait::listen(&app.service());
         // Writes changed settings and keeps the reminder's schedule.
         app.service().run_on_main_loop();
         gtk::Window::set_default_icon_name(APP_ID);
@@ -68,6 +83,7 @@ fn main() -> glib::ExitCode {
     // the process ends is the one time that wait cannot be afforded.
     app.connect_shutdown(|app| {
         if app.ready() {
+            wait::abandon();
             app.service().flush();
         }
     });
@@ -86,7 +102,38 @@ fn main() -> glib::ExitCode {
     });
 
     if !restart {
-        return app.run();
+        // A command waiting for the server's answer holds the service's
+        // command line open. A service lost meanwhile ends it with an error,
+        // though the change it sent may still be applied: the answer is not
+        // known, which is what status 3 says.
+        let waits = waits_for_answer();
+        let serving = if waits {
+            match ready_service() {
+                Ok(owner) => Some(owner),
+                Err(error) => {
+                    eprintln!("queue-focus: the service is not ready: {error}");
+                    return glib::ExitCode::from(1);
+                }
+            }
+        } else {
+            None
+        };
+        let code = app.run();
+        // Every answer the service gives a waiting command is its own status;
+        // 1 is what a lost one comes to, or a change refused before it was
+        // sent, by a service still there. Only a service known to have taken
+        // the command can have lost it: with none at first, nothing was sent.
+        let lost = waits
+            && code == glib::ExitCode::from(1)
+            && serving.is_some()
+            && service_owner() != serving;
+        if lost {
+            eprintln!(
+                "queue-focus: the service stopped before the server answered; the change it sent may still be applied"
+            );
+            return glib::ExitCode::from(PENDING_STATUS as u8);
+        }
+        return code;
     }
     // A restart is a `quit` sent to the running service, followed by starting
     // it again from here. The service announces that it is stopping on purpose,
@@ -140,6 +187,63 @@ fn name_has_owner(conn: &gio::DBusConnection) -> bool {
         .and_then(|v| v.get::<(bool,)>())
         .map(|(b,)| b)
         .unwrap_or(false)
+}
+
+/// The unique name of the process that owns the service's bus name.
+/// The process that serves the queue, once it has opened it, for a command
+/// that will wait on the server's answer. A service owns its bus name before
+/// it opens the queue, and one that cannot open it stops before it takes any
+/// command: asked for the queue, the process that owns the name answers once
+/// it has opened it, or says why it could not.
+fn ready_service() -> Result<String, String> {
+    let conn = session_bus().ok_or("no session bus")?;
+    // Started for this command and gone before it owned its name, or never
+    // started: either way its output was thrown away.
+    let owner = service_owner().ok_or("it is not running; run `queue-focus service` to see why")?;
+    conn.call_sync(
+        Some(&owner),
+        dbus::PATH,
+        dbus::IFACE,
+        "GetState",
+        None,
+        None,
+        gio::DBusCallFlags::NO_AUTO_START,
+        25_000,
+        gio::Cancellable::NONE,
+    )
+    .map_err(|mut error| {
+        // One still starting has not answered in time; one that stopped as
+        // it started leaves only the bus to say it went.
+        if error.matches(gio::IOErrorEnum::TimedOut)
+            || error.matches(gio::DBusError::Timeout)
+            || error.matches(gio::DBusError::TimedOut)
+        {
+            return "it did not finish starting in time; try again shortly".to_string();
+        }
+        if error.matches(gio::DBusError::NoReply) {
+            return "it stopped as it started; run `queue-focus service` to see why".to_string();
+        }
+        gio::DBusError::strip_remote_error(&mut error);
+        error.to_string()
+    })?;
+    Ok(owner)
+}
+
+fn service_owner() -> Option<String> {
+    let conn = session_bus()?;
+    bus_call(&conn, "GetNameOwner", (APP_ID,).to_variant())
+        .ok()?
+        .get::<(String,)>()
+        .map(|(owner,)| owner)
+}
+
+/// Whether this command line is a `done` or an `add` told to wait.
+fn waits_for_answer() -> bool {
+    let args: Vec<String> = std::env::args().skip(1).take(2).collect();
+    matches!(args.first().map(String::as_str), Some("done" | "add"))
+        && args
+            .get(1)
+            .is_some_and(|flag| flag == "--wait" || flag.starts_with("--wait="))
 }
 
 fn service_running() -> bool {
@@ -240,23 +344,40 @@ fn run_command(
         Some("version") | Some("--version") => {
             cmd.print_literal(concat!("queue-focus ", env!("CARGO_PKG_VERSION"), "\n"));
         }
-        Some("done") => match service.complete_current() {
-            Ok(Submitted::Applied(outcome)) => match warned(cmd, outcome) {
-                Some(t) => cmd.print_literal(&format!("done: {}\n", t.title)),
-                None => cmd.print_literal("nothing in Now\n"),
-            },
-            Ok(Submitted::Pending(command)) => return pending(cmd, command),
-            Err(e) => {
-                cmd.printerr_literal(&format!("queue-focus: {e}\n"));
-                return 1;
+        Some("done") => {
+            let Some((wait, _)) = waiting(cmd, &args[1..]) else {
+                return 2;
+            };
+            // The task, as it was when sent: by the server's answer it is gone.
+            let title = service.store().current().map(|t| t.title.clone());
+            match service.complete_current() {
+                Ok(Submitted::Applied(outcome)) => match warned(cmd, outcome) {
+                    Some(t) => cmd.print_literal(&format!("done: {}\n", t.title)),
+                    None => cmd.print_literal("nothing in Now\n"),
+                },
+                Ok(Submitted::Pending(command)) => {
+                    let done = format!("done: {}\n", title.unwrap_or_default());
+                    return sent(service, cmd, command, wait, done);
+                }
+                Err(e) => {
+                    cmd.printerr_literal(&format!("queue-focus: {e}\n"));
+                    return 1;
+                }
             }
-        },
+        }
         Some("status") => {
             let json = service.engine().state_json();
             cmd.print_literal(&format!("{json}\n"));
         }
         Some("add") => {
-            let text = args[1..].join(" ");
+            let Some((wait, words)) = waiting(cmd, &args[1..]) else {
+                return 2;
+            };
+            let text = words.join(" ");
+            if text.trim().is_empty() && wait.is_some() {
+                cmd.printerr_literal("nothing to add\n");
+                return 1;
+            }
             if text.trim().is_empty() {
                 ui.quick_add_dialog();
             } else {
@@ -265,7 +386,9 @@ fn run_command(
                         let id = warned(cmd, outcome);
                         cmd.print_literal(&format!("added #{id}\n"));
                     }
-                    Ok(Submitted::Pending(command)) => return pending(cmd, command),
+                    Ok(Submitted::Pending(command)) => {
+                        return sent(service, cmd, command, wait, "added to Now\n".into());
+                    }
                     Err(EngineError::InvalidArgument(message)) if message == "empty title" => {
                         cmd.printerr_literal("nothing to add\n");
                         return 1;
@@ -301,4 +424,49 @@ fn warned<R>(cmd: &gio::ApplicationCommandLine, outcome: Outcome<R>) -> R {
 fn pending(cmd: &gio::ApplicationCommandLine, command: qf_core::sync::Id) -> i32 {
     cmd.print_literal(&format!("{}\n", qf_core::pending_message(command)));
     PENDING_STATUS
+}
+
+/// A change to the shared Now was sent. Told to wait for `secs`, the command
+/// waits for the server's answer, saying `applied` if it is done; else it is
+/// pending. Waiting, the status returned stands until the answer replaces it.
+fn sent(
+    service: &service::SharedService,
+    cmd: &gio::ApplicationCommandLine,
+    command: qf_core::sync::Id,
+    wait: Option<u32>,
+    applied: String,
+) -> i32 {
+    match wait {
+        Some(secs) => {
+            wait::wait(service, cmd, command, secs, applied);
+            PENDING_STATUS
+        }
+        None => pending(cmd, command),
+    }
+}
+
+/// `--wait` or `--wait=SECS` at the head of `args`: how long to wait for the
+/// server's answer, if at all, and the arguments after it, past a `--` that
+/// ends the options. `None`, with the usage told, for a wait that is not a
+/// whole number of seconds.
+fn waiting<'a>(
+    cmd: &gio::ApplicationCommandLine,
+    args: &'a [String],
+) -> Option<(Option<u32>, &'a [String])> {
+    let (wait, rest) = match args.first().map(String::as_str) {
+        Some("--wait") => (Some(wait::WAIT_SECS), &args[1..]),
+        Some(flag) if flag.starts_with("--wait=") => match flag["--wait=".len()..].parse::<u32>() {
+            Ok(secs) if secs > 0 => (Some(secs), &args[1..]),
+            _ => {
+                cmd.printerr_literal(&format!("bad wait: {flag}\n\n{USAGE}"));
+                return None;
+            }
+        },
+        _ => (None, args),
+    };
+    let rest = match rest.first().map(String::as_str) {
+        Some("--") => &rest[1..],
+        _ => rest,
+    };
+    Some((wait, rest))
 }

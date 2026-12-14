@@ -126,6 +126,12 @@ case $output in
   *) fail "unexpected refusal: $output" ;;
 esac
 [ "$(cat "$DATA/tasks.json")" = '{ not a queue' ] || fail "the malformed task file was changed"
+# A command that would wait for the server's answer fails as plainly: with no
+# service to take it, nothing was sent that could still be applied.
+waited=0
+waited_err=$("$BIN" done --wait 2>&1 >/dev/null) || waited=$?
+[ "$waited" -eq 1 ] || fail "done --wait with no service exited $waited, not 1"
+grep -q "the service is not ready" <<<"$waited_err" || fail "done --wait did not say why: $waited_err"
 rm "$DATA/tasks.json"
 
 # ---- start it, with a settings file it cannot read ---------------------------
