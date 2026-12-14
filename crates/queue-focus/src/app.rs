@@ -75,6 +75,30 @@ glib::wrapper! {
         @implements gio::ActionGroup, gio::ActionMap;
 }
 
+/// How what the service has to say reaches the user. The service usually
+/// runs with no window at all, and says each problem once: a window shown
+/// later still shows it, and meanwhile it goes on the bus too, to the top
+/// bar, which is where a user with no window open looks.
+pub(crate) fn teller(ui: &Rc<Ui>, conn: Option<gio::DBusConnection>) -> impl Fn(&str, &str) {
+    let ui = Rc::downgrade(ui);
+    move |heading, message| {
+        let shown = ui.upgrade().is_some_and(|ui| ui.tell(heading, message));
+        if let Some(conn) = conn.as_ref().filter(|_| !shown) {
+            dbus::warn(conn, message);
+        }
+    }
+}
+
+/// Tell the user each problem the service reports, as `teller` does.
+pub(crate) fn listen_for_problems(
+    service: &SharedService,
+    ui: &Rc<Ui>,
+    conn: Option<gio::DBusConnection>,
+) {
+    let tell = teller(ui, conn);
+    service.on_problem(move |message| tell("Queue Focus needs attention", message));
+}
+
 impl QfApplication {
     pub fn new(app_id: &str) -> Self {
         glib::Object::builder()
@@ -105,12 +129,14 @@ impl QfApplication {
             .ok()
             .expect("service set once");
         self.imp().ui.set(ui.clone()).ok().expect("ui set once");
-        if let Some(conn) = self.dbus_connection() {
-            dbus::attach(&conn, &service);
+        let conn = self.dbus_connection();
+        if let Some(conn) = &conn {
+            dbus::attach(conn, &service);
         }
+        listen_for_problems(&service, &ui, conn.clone());
         if let Some(warning) = warning {
             eprintln!("queue-focus: {warning}");
-            ui.tell("Could not load your settings", &warning);
+            teller(&ui, conn)("Could not load your settings", &warning);
         }
         let pending = std::mem::take(&mut *self.imp().pending.borrow_mut());
         for call in pending {

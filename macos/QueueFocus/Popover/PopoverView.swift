@@ -575,7 +575,7 @@ struct MessageLine: View {
             }
         } else if let problem = model.problems.last {
             message(problem, color: .orange, systemImage: "exclamationmark.triangle") {
-                model.dismissProblems()
+                model.dismissProblem()
             }
         }
         if showsSync, let status = model.syncMessage {

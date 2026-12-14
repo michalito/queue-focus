@@ -1,0 +1,101 @@
+// Changes to Now and its timer sent from here, which the sync server decides.
+// Each waits for its receipt, which comes as an event and in the sync status,
+// which keeps the last one and repeats it with every change after. The first
+// receipt for a command settles it, whichever way it comes, so each is told
+// once; another client's receipts settle nothing here. Independent of GNOME
+// actors, so it is tested on its own.
+
+export class FocusCommands {
+    /**
+     * `observers.settled(what, settlement)` is told each command's receipt;
+     * `observers.lost(what)` is told of a command whose receipt can no longer
+     * be known. Commands outlive whoever tells of them: see `detach`.
+     */
+    constructor(observers = null) {
+        this._observers = observers;
+        this._waiting = new Map();
+        this._reconnected = false;
+        // Receipts that came with nobody to tell, kept for whoever comes next.
+        this._untold = [];
+    }
+
+    /**
+     * Tell `observers` from now on. What was sent before they came may have
+     * been decided meanwhile, unheard, so the next status is taken as one
+     * from a service that took over.
+     */
+    attach(observers) {
+        this._observers = observers;
+        this._reconnected = true;
+    }
+
+    /**
+     * Keep waiting with nobody to tell, each command's `what` made over by
+     * `keep`: whoever told of them is going, and takes its actors with it.
+     */
+    detach(keep) {
+        for (const [command, what] of this._waiting) this._waiting.set(command, keep(what));
+        this._observers = null;
+    }
+
+    /**
+     * Wait on `command`, sent for `what`. The receipt may have come before
+     * the answer that named the command, so the status in hand is asked too:
+     * the latest seen, unless one is given.
+     */
+    sent(command, what, sync = this._lastSync) {
+        this._waiting.set(command, what);
+        if (sync?.last_focus_settlement) this.settle(sync.last_focus_settlement);
+    }
+
+    /** A receipt: the first for a command sent from here settles it. */
+    settle(settlement) {
+        const what = this._waiting.get(settlement?.command);
+        if (what === undefined) return;
+        this._waiting.delete(settlement.command);
+        if (this._observers) this._observers.settled(what, settlement);
+        else this._untold.push([what, settlement]);
+    }
+
+    /**
+     * The sync status. Its last receipt settles a command whose event was
+     * missed. The first status from a service that took over says what it
+     * still waits on, and a command it neither waits on nor last decided was
+     * decided unseen, and another receipt has taken its place since.
+     */
+    status(sync) {
+        if (!sync) return;
+        // Asked again by a command named after this, whose answer came late.
+        this._lastSync = sync;
+        // A status comes to whoever is telling now, who tells what was
+        // settled while nobody was.
+        if (this._observers) {
+            for (const [what, settlement] of this._untold.splice(0)) this._observers.settled(what, settlement);
+        }
+        if (sync.last_focus_settlement) this.settle(sync.last_focus_settlement);
+        if (!this._reconnected) return;
+        this._reconnected = false;
+        // A service older than this extension does not say what it waits on.
+        if (!('focus_command' in sync)) return;
+        for (const [command, what] of [...this._waiting]) {
+            if (command === sync.focus_command) continue;
+            this._waiting.delete(command);
+            this._observers?.lost(what);
+        }
+    }
+
+    /** The service went away, or another took its place. */
+    disconnected() {
+        this._reconnected = true;
+    }
+}
+
+/** What the server's refusal of a change to Now means, in a sentence. */
+export function refusal(reason) {
+    switch (reason?.code) {
+    case 'conflict': return 'The queue changed on another device.';
+    case 'expired': return 'The request expired before it could be confirmed.';
+    case 'missing_task': return 'The task no longer exists.';
+    default: return 'The sync server refused it. It is kept for review in the app.';
+    }
+}

@@ -89,7 +89,9 @@ qf-sync status "/path/to/queue-focus"
 ```
 
 It shows pending and recoverable commands and any suspension. Current
-connection status belongs to the running app.
+connection status belongs to the running app. A change to Now sent from the
+command line without `--wait` prints its command ID; it is listed here while
+it is pending, and among the recoverable commands if the server refused it.
 
 After an operator rotates this device's token, quit the app and install the
 replacement using another private token JSON file:
