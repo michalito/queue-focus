@@ -31,6 +31,9 @@ pub(super) struct Shared {
     status: SyncStatus,
     /// Bumped when `status` changes.
     status_revision: u64,
+    /// A save that committed short of durable storage, which no answer had
+    /// room for: a focus command's, whose answer is only that it is pending.
+    untold: Option<String>,
 }
 
 impl Shared {
@@ -41,6 +44,7 @@ impl Shared {
             client,
             revision: 0,
             status_revision: 0,
+            untold: None,
         }
     }
 
@@ -62,6 +66,10 @@ impl Shared {
 
     pub(super) fn client(&self) -> &Client {
         &self.client
+    }
+
+    pub(super) fn take_untold(&mut self) -> Option<String> {
+        self.untold.take()
     }
 
     pub(super) fn client_mut(&mut self) -> &mut Client {
@@ -351,6 +359,8 @@ impl Shared {
     ///
     /// A save that committed but could not be made crash-safe is not lost:
     /// the status says so until it is, and holds the worker back meanwhile.
+    /// The pending answer has no room to say so, so it is kept for the host
+    /// to tell.
     fn focus_at<T>(
         &mut self,
         action: FocusAction,
@@ -359,6 +369,9 @@ impl Shared {
         let result = self.client.enqueue_focus(action, clock);
         self.refresh(clock);
         let outcome = result.map_err(command_error)?;
+        if let Some(warning) = outcome.warning {
+            self.untold = Some(warning.to_string());
+        }
         Ok(Submitted::Pending(outcome.value))
     }
 }

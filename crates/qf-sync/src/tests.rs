@@ -201,8 +201,8 @@ fn two_native_hosts_share_queue_now_pause_and_settlement() {
         loop {
             first.0.wake();
             second.0.wake();
-            assert!(first.0.pump(first.1).warning.is_none());
-            assert!(second.0.pump(second.1).warning.is_none());
+            assert!(first.0.pump(first.1).warnings.is_empty());
+            assert!(second.0.pump(second.1).warnings.is_empty());
             if ready(first.1, second.1) {
                 break;
             }
@@ -276,14 +276,14 @@ fn worker_reopen_discards_old_response_and_retries_durable_head_once() {
         .unwrap()
         .applied()
         .is_some());
-    assert!(host.pump(&mut engine).warning.is_none());
+    assert!(host.pump(&mut engine).warnings.is_empty());
     // The owned worker continues its first exchange while the recoverable
     // engine is reconstructed from the journal.
     engine = open_engine(&directory).unwrap().0;
     host.engine_reopened();
     let deadline = Instant::now() + Duration::from_secs(5);
     while engine.sync_status().unwrap().pending != 0 {
-        assert!(host.pump(&mut engine).warning.is_none());
+        assert!(host.pump(&mut engine).warnings.is_empty());
         assert!(Instant::now() < deadline);
         thread::sleep(Duration::from_millis(10));
     }
@@ -558,4 +558,85 @@ fn transport_rejects_wrong_device_and_exposes_history_recovery_without_queue_ove
         .unwrap_err();
     assert!(error.recovery_required());
     assert!(!error.retryable());
+}
+
+/// A worker whose thread has gone says so once, not on every tick it finds
+/// it gone, and again only once it has come back and gone again.
+#[test]
+fn a_worker_gone_is_told_once() {
+    let mut server = Server::new();
+    let directory = server.initialize();
+    let mut client = Client::open(&directory.join(STATE_FILE), server.config.device).unwrap();
+    let mut worker = Worker::without_thread(false);
+    let mut warnings = Vec::new();
+    for _ in 0..5 {
+        worker.wake();
+        warnings.extend(
+            worker
+                .tick(&mut client, ClockSample::now().unwrap())
+                .warnings,
+        );
+    }
+    assert_eq!(warnings, ["Sync worker is unavailable; restart the app."]);
+}
+
+/// A worker whose thread died with a request in hand says so, and a retry
+/// after finds it gone again with nothing new to say.
+#[test]
+fn a_worker_that_died_sending_is_told_once() {
+    let mut server = Server::new();
+    let directory = server.initialize();
+    let mut client = Client::open(&directory.join(STATE_FILE), server.config.device).unwrap();
+    let mut worker = Worker::without_thread(true);
+    let warnings = worker
+        .tick(&mut client, ClockSample::now().unwrap())
+        .warnings;
+    assert!(
+        warnings[0].starts_with("Sync worker stopped"),
+        "{warnings:?}"
+    );
+    client.resume_after_repair().unwrap();
+    worker.retry();
+    for _ in 0..3 {
+        let after = worker
+            .tick(&mut client, ClockSample::now().unwrap())
+            .warnings;
+        assert!(after.is_empty(), "{after:?}");
+    }
+}
+
+/// A journal that cannot be written is told once, and tried again less and
+/// less often, until a write works; it is told again if it fails again.
+#[test]
+fn a_journal_that_cannot_be_written_is_told_once() {
+    let mut server = Server::new();
+    let directory = server.initialize();
+    let state = directory.join(STATE_FILE);
+    let mut client = Client::open(&state, server.config.device).unwrap();
+    let mut worker = Worker::start(server.config.clone()).unwrap();
+    let pump = |worker: &mut Worker, client: &mut Client, secs: u64| {
+        let mut warnings = Vec::new();
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(secs) {
+            warnings.extend(worker.tick(client, ClockSample::now().unwrap()).warnings);
+            thread::sleep(Duration::from_millis(10));
+        }
+        warnings
+    };
+    // A directory where the journal belongs makes every write of it fail.
+    fs::remove_file(&state).unwrap();
+    fs::create_dir(&state).unwrap();
+    let blocked = pump(&mut worker, &mut client, 4);
+    assert_eq!(blocked.len(), 1, "{blocked:?}");
+    fs::remove_dir(&state).unwrap();
+    worker.wake();
+    let written = pump(&mut worker, &mut client, 1);
+    assert!(written.is_empty(), "{written:?}");
+    assert!(state.is_file(), "a write worked");
+    fs::remove_file(&state).unwrap();
+    fs::create_dir(&state).unwrap();
+    worker.wake();
+    let again = pump(&mut worker, &mut client, 1);
+    assert_eq!(again.len(), 1, "told again: {again:?}");
+    fs::remove_dir(&state).unwrap();
 }

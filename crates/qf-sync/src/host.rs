@@ -6,6 +6,9 @@ use std::{fs, io, path::Path};
 pub struct Host {
     _lock: DataLock,
     worker: Option<Worker>,
+    /// The clock could not be read, and that has been told: every pump after
+    /// finds it so, and says nothing new.
+    clock_failed: bool,
 }
 
 impl Host {
@@ -30,6 +33,7 @@ impl Host {
             Self {
                 _lock: lock,
                 worker,
+                clock_failed: false,
             },
             engine,
             warning,
@@ -71,21 +75,31 @@ impl Host {
     }
 
     /// Channel receive/send and local persistence only. The worker owns HTTP.
+    /// A host pumps on every request and every second, so a condition that
+    /// lasts, such as a clock that cannot be read, is told when it begins.
     pub fn pump(&mut self, engine: &mut Engine) -> WorkerUpdate {
-        let clock = match ClockSample::now() {
-            Ok(clock) => clock,
-            Err(error) => {
-                return WorkerUpdate {
-                    settlement: None,
-                    warning: Some(error.to_string()),
-                }
+        // A focus command saved short of durable storage was answered only
+        // that it is pending; the host tells the rest.
+        let untold = engine.take_untold_warning();
+        let mut update = match ClockSample::now() {
+            Ok(clock) => {
+                self.clock_failed = false;
+                let update = match (&mut self.worker, engine.sync_client_mut()) {
+                    (Some(worker), Some(client)) => worker.tick(client, clock),
+                    _ => WorkerUpdate::default(),
+                };
+                engine.refresh_sync(clock);
+                update
             }
+            Err(error) => WorkerUpdate {
+                settlement: None,
+                warnings: (!std::mem::replace(&mut self.clock_failed, true))
+                    .then(|| error.to_string())
+                    .into_iter()
+                    .collect(),
+            },
         };
-        let update = match (&mut self.worker, engine.sync_client_mut()) {
-            (Some(worker), Some(client)) => worker.tick(client, clock),
-            _ => WorkerUpdate::default(),
-        };
-        engine.refresh_sync(clock);
+        update.warnings.splice(0..0, untold);
         update
     }
 }

@@ -397,8 +397,11 @@ final class QueueModel {
         didReport(problems)
     }
 
-    func dismissProblems() {
-        problems = []
+    /// Put away the problem the message line shows, the latest; the one
+    /// before it, if any, shows next. Two can come in one tick, as a refused
+    /// credential and the warning from saving what that stopped.
+    func dismissProblem() {
+        _ = problems.popLast()
     }
 
     /// Put the settings problem away; it does not come back for this outage.
