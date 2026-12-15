@@ -295,17 +295,24 @@ enabled_at_installed() {
         END { exit !found }'
 }
 # Unless the installed copy is known to run, the copy started here would not
-# be refused: it would run, and take the login item for itself. Asked last,
-# just before the copy starts, so that nothing waits in between.
+# be refused: it would run, and take the login item for itself. Asked first,
+# so as not to ask for a password in vain, and again last, just before the
+# copy starts, so that nothing waits in between. Sets `count`, what was found.
+installed_runs() {
+    count=$(apps "$installed" count)
+    [[ "$count" =~ ^[1-9][0-9]*$ ]]
+}
 if ! [ -t 0 ]; then
     skip "a refused copy and the login item: no terminal for sudo to ask in"
+elif ! installed_runs; then
+    skip "a refused copy and the login item: the installed Queue Focus is not known to be running ($count)"
 elif ! sudo -v -p "check 4 reads the login items with sfltool, as an administrator. Password: " ||
     ! before=$(login_item); then
     skip "a refused copy and the login item: sfltool could not read the login items"
 elif ! enabled_at_installed <<<"$before"; then
     skip "a refused copy and the login item: sfltool shows no enabled login item at $installed_url"
-elif ! [[ "$(apps "$installed" count)" =~ ^[1-9][0-9]*$ ]]; then
-    skip "a refused copy and the login item: the installed Queue Focus is not known to be running"
+elif ! installed_runs; then
+    skip "a refused copy and the login item: the installed Queue Focus is not known to be running ($count)"
 else
     start second
     refused=no
