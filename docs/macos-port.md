@@ -133,8 +133,9 @@ because this Mac cannot build the GTK crate.
 - [x] 3. `scripts/release-mac.sh`: archive, sign, notarize, staple, DMG
       (dry run checked here; the real run needs the Developer ID), and an
       unsigned release (`--unsigned`) until there is one
-- [ ] 4. GitHub Release, unsigned, after the hand checks; Homebrew cask and
-      Sparkle later. 0.6.0 was never published: the first release is 0.7.0
+- [x] 4. GitHub Release, unsigned: 0.7.0, the first (0.6.0 was never
+      published), with the hand checks of Phase 9 still to make. A Homebrew
+      cask from 0.7.1, in michalito/homebrew-tap; Sparkle later
 - [x] 5. README macOS section and Source layout
 - [x] Review: GPT phase review green (third pass, with the unsigned release)
 
