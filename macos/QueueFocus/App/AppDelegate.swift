@@ -205,6 +205,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // A quit while this is up reaches the delegate, which lets the
         // system's go ahead; AppKit would otherwise turn it down unasked.
         alert.window.preventsApplicationTerminationWhenModal = false
+        log.notice("quitting waits: asking about the unsaved settings")
         NSApp.activate()
         switch alert.runModal() {
         case .alertFirstButtonReturn: return .tryAgain
@@ -261,6 +262,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func quitForSignal() {
         quitBySignal = true
         if askingAboutSettings {
+            log.notice("a signal answers the quit alert: quit anyway")
             NSApp.abortModal()
         } else {
             NSApp.terminate(nil)

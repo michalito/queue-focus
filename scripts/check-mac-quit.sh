@@ -11,10 +11,10 @@
 #      which macOS asks for the first time.
 #   4. While the installed Queue Focus runs, a second copy it refuses leaves the
 #      user's login item alone.
-# Each copy it starts is its own child, known by its PID from the start and
-# reaped at the end: nothing is looked up by name, path or bundle id, and the
-# user's own copy is never signalled. Checks 2 and 3 show the quit's alert for
-# a few seconds.
+# Each copy it starts is a background job of this script, signalled only while
+# bash still lists it as running, so never once its process id could belong to
+# anything else; nothing is looked up by name or path, and the user's own copy
+# is never signalled. Checks 2 and 3 show the quit's alert for a few seconds.
 set -u -o pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 2
 [ "$(uname)" = Darwin ] || { echo "check-mac-quit: macOS only" >&2; exit 2; }
@@ -24,14 +24,14 @@ exe="$app/Contents/MacOS/Queue Focus"
 installed="/Applications/Queue Focus.app"
 [ -x "$exe" ] || { echo "check-mac-quit: build it first: make mac-app" >&2; exit 2; }
 work=$(mktemp -d) || exit 2
-children=()
 pid=
+status=
 cleanup() {
-    local child
-    for child in "${children[@]+"${children[@]}"}"; do
-        kill -0 "$child" 2>/dev/null && kill -KILL "$child" 2>/dev/null
-        wait "$child" 2>/dev/null
+    local job
+    for job in $(jobs -pr); do
+        kill -KILL "$job" 2>/dev/null
     done
+    wait 2>/dev/null
     rm -rf "$work"
 }
 trap cleanup EXIT
@@ -40,51 +40,90 @@ pass() { echo "PASS: $*"; }
 fail() { echo "FAIL: $*"; failures=$((failures + 1)); }
 skip() { echo "SKIP: $*"; }
 
-# Start a Debug copy as a child, on data of its own, and set `pid` to it.
+# Whether $1 is one of this script's jobs, still running.
+running() {
+    jobs -pr | grep -x -- "$1" >/dev/null
+}
+
+# Start a Debug copy as a job, on data of its own, and set `pid` to it.
 start() {
     local name=$1
     shift
     mkdir -p "$work/$name" || return 1
     XDG_DATA_HOME="$work/$name" "$exe" -notifications off "$@" >"$work/$name.log" 2>&1 &
     pid=$!
-    children+=("$pid")
 }
 
-# Whether child $1 exits within $2 seconds; reaped if it does.
+# Whether job $1 ends within $2 seconds; if it does, `status` is its exit status.
 exits_within() {
-    local i
-    for ((i = 0; i < $2 * 10; i++)); do
-        if ! kill -0 "$1" 2>/dev/null; then
-            wait "$1" 2>/dev/null
-            return 0
-        fi
+    local deadline=$((SECONDS + $2))
+    while running "$1"; do
+        [ "$SECONDS" -lt "$deadline" ] || return 1
         sleep 0.1
     done
-    return 1
-}
-
-# Stop child $1 if it is still running, whatever its check made of it.
-stop() {
-    kill -0 "$1" 2>/dev/null && kill -KILL "$1" 2>/dev/null
     wait "$1" 2>/dev/null
+    status=$?
     return 0
 }
 
-# Whether child $1 logs a line holding $2 within $3 seconds.
+# Stop job $1 if it still runs, whatever its check made of it.
+stop() {
+    if [ -n "$1" ] && running "$1"; then
+        kill -KILL "$1" 2>/dev/null
+        wait "$1" 2>/dev/null
+    fi
+    return 0
+}
+
+# Whether process $1 logs a line holding $2 within $3 seconds. grep reads all
+# the log, so `log` is not cut off mid-write and taken for a failure.
 logs_within() {
-    local i
-    for ((i = 0; i < $3; i++)); do
-        if log show --last 3m --style compact --predicate "processID == $1" 2>/dev/null | grep -qF -- "$2"; then
+    local deadline=$((SECONDS + $3))
+    while :; do
+        if log show --last 3m --style compact --predicate "processID == $1" 2>/dev/null | grep -F -- "$2" >/dev/null; then
             return 0
         fi
+        [ "$SECONDS" -lt "$deadline" ] || return 1
         sleep 1
     done
-    return 1
 }
 
 show_timer() {
     plutil -extract show_timer raw -o - "$1/settings.json" 2>/dev/null || echo "missing"
 }
+
+cat >"$work/apps.js" <<'JS'
+// What runs of Queue Focus from argv[0], a bundle path; argv[1] "count", or
+// "activate", which brings it forward without starting it, or a quit event
+// to one process: argv[0] its PID, argv[1] "quit" and argv[2] a quit reason
+// such as "rlgo" (log out), or "" for none, as a menu or the Dock sends.
+ObjC.import('AppKit');
+function code(text) {
+    return text.split('').reduce((sum, c) => sum * 256 + c.charCodeAt(0), 0);
+}
+function run(argv) {
+    if (argv[1] === 'quit') {
+        const pid = Number(argv[0]);
+        if (!argv[2]) {
+            const app = $.NSRunningApplication.runningApplicationWithProcessIdentifier(pid);
+            return !app.isNil() && app.terminate ? 'sent' : 'refused';
+        }
+        const target = $.NSAppleEventDescriptor.descriptorWithProcessIdentifier(pid);
+        const event = $.NSAppleEventDescriptor.appleEventWithEventClassEventIDTargetDescriptorReturnIDTransactionID(
+            code('aevt'), code('quit'), target, -1, 0);
+        event.setAttributeDescriptorForKeyword($.NSAppleEventDescriptor.descriptorWithEnumCode(code(argv[2])), code('why?'));
+        // No reply asked for (kAENoReply); a nil descriptor means it was not sent.
+        const reply = event.sendEventWithOptionsTimeoutError(1, 10, null);
+        return reply.isNil() ? 'failed' : 'sent';
+    }
+    const want = $.NSURL.fileURLWithPath(argv[0]).URLByStandardizingPath.path.js;
+    const apps = ObjC.unwrap($.NSRunningApplication.runningApplicationsWithBundleIdentifier('org.queuefocus.QueueFocus'));
+    const theirs = apps.filter(a => !a.bundleURL.isNil() && a.bundleURL.URLByStandardizingPath.path.js === want);
+    if (argv[1] === 'activate') theirs.forEach(a => a.activateWithOptions(0));
+    return String(theirs.length);
+}
+JS
+apps() { osascript -l JavaScript "$work/apps.js" "$@" 2>&1; }
 
 # A Debug copy with a settings change it cannot write: once its engine has
 # read the settings, a folder takes the file's place, then the change is
@@ -107,48 +146,21 @@ unwritten_change() {
     fi
 }
 
-# The user quits child $1 as the Dock would: a quit event to it alone. Then
-# wait for the quit to begin and find the settings unsaved: the alert is up.
+# The user quits job $1 as the Dock would, a quit event to it alone, and it
+# asks about the unsaved settings: the alert is up.
 user_quits() {
     local sent
-    sent=$(osascript -l JavaScript "$work/quit.js" "$1" "" 2>&1)
+    running "$1" || return 1
+    sent=$(apps "$1" quit "")
     if [ "$sent" != sent ]; then
         echo "  the quit event was not sent: $sent"
         return 1
     fi
-    if ! logs_within "$1" "quitting, asked by user" 10; then
-        echo "  the quit did not begin"
-        return 1
-    fi
-    sleep 1
-    if ! kill -0 "$1" 2>/dev/null; then
-        echo "  it quit without asking about the unsaved settings"
+    if ! logs_within "$1" "asking about the unsaved settings" 10; then
+        echo "  the quit did not ask about the unsaved settings"
         return 1
     fi
 }
-
-cat >"$work/quit.js" <<'JS'
-// A quit event to one process: argv[0] its PID, argv[1] a quit reason such as
-// "logo" (log out), or "" for none, as a menu or the Dock sends.
-ObjC.import('AppKit');
-function code(text) {
-    return text.split('').reduce((sum, c) => sum * 256 + c.charCodeAt(0), 0);
-}
-function run(argv) {
-    const pid = Number(argv[0]);
-    if (!argv[1]) {
-        const app = $.NSRunningApplication.runningApplicationWithProcessIdentifier(pid);
-        return app.terminate ? 'sent' : 'refused';
-    }
-    const target = $.NSAppleEventDescriptor.descriptorWithProcessIdentifier(pid);
-    const event = $.NSAppleEventDescriptor.appleEventWithEventClassEventIDTargetDescriptorReturnIDTransactionID(
-        code('aevt'), code('quit'), target, -1, 0);
-    event.setAttributeDescriptorForKeyword($.NSAppleEventDescriptor.descriptorWithEnumCode(code(argv[1])), code('why?'));
-    // No reply asked for (kAENoReply); a nil descriptor means it was not sent.
-    const reply = event.sendEventWithOptionsTimeoutError(1, 10, null);
-    return reply.isNil() ? 'failed' : 'sent';
-}
-JS
 
 # 1. SIGTERM, with the change unwritten and the file writable again before the
 # writer's next try: only the quit's own write can save it.
@@ -157,10 +169,12 @@ if unwritten_change signal; then
     kill -TERM "$pid"
     if ! exits_within "$pid" 10; then
         fail "SIGTERM: still running 10 s later"
-    elif [ "$(show_timer "$data")" != false ]; then
-        fail "SIGTERM: the settings file says $(show_timer "$data")"
+    elif [ "$status" -ne 0 ]; then
+        fail "SIGTERM: it exited with status $status"
     elif ! logs_within "$pid" "quitting, asked by signal" 5; then
         fail "SIGTERM: it exited without going through the quit"
+    elif [ "$(show_timer "$data")" != false ]; then
+        fail "SIGTERM: the settings file says $(show_timer "$data")"
     else
         pass "SIGTERM quits through the quit, which writes the settings"
     fi
@@ -176,6 +190,10 @@ if unwritten_change alert && user_quits "$pid"; then
     kill -TERM "$pid"
     if ! exits_within "$pid" 10; then
         fail "SIGTERM during the alert: still running 10 s later"
+    elif [ "$status" -ne 0 ]; then
+        fail "SIGTERM during the alert: it exited with status $status"
+    elif ! logs_within "$pid" "a signal answers the quit alert" 5; then
+        fail "SIGTERM during the alert: the signal did not answer the alert"
     elif [ "$(show_timer "$data")" != false ]; then
         fail "SIGTERM during the alert: the settings file says $(show_timer "$data")"
     else
@@ -191,11 +209,13 @@ if [ "${CHECK_LOGOUT:-}" != 1 ]; then
     skip "a logout during the alert (CHECK_LOGOUT=1 runs it)"
 elif unwritten_change logout && user_quits "$pid"; then
     rmdir "$data/settings.json"
-    sent=$(osascript -l JavaScript "$work/quit.js" "$pid" logo 2>&1)
+    sent=$(apps "$pid" quit rlgo)
     if [ "$sent" != sent ]; then
         fail "a logout during the alert: the quit event was not sent: $sent"
     elif ! exits_within "$pid" 10; then
         fail "a logout during the alert: still running 10 s later"
+    elif ! logs_within "$pid" "quitting, asked by system" 5; then
+        fail "a logout during the alert: it was not taken for the system's quit"
     elif [ "$(show_timer "$data")" != false ]; then
         fail "a logout during the alert: the settings file says $(show_timer "$data")"
     else
@@ -207,39 +227,42 @@ fi
 stop "$pid"
 
 # 4. The login item is read only by the copy that runs. Only while the
-# installed copy runs, so the copy started here is refused.
+# installed copy runs, so the copy started here is refused. What sfltool
+# says of Queue Focus, before and after, whatever came of the copy.
 login_item() {
-    sfltool dumpbtm 2>/dev/null | grep -A12 "Name: Queue Focus" | grep -E "URL:|Generation:"
+    sfltool dumpbtm 2>/dev/null | grep -iE "queue ?focus|queuefocus"
 }
-installed_running=$(ps -axo comm= | grep -cxF "$installed/Contents/MacOS/Queue Focus")
 before=$(login_item)
-if [ "$installed_running" -eq 0 ]; then
-    skip "a refused copy and the login item: the installed Queue Focus is not running"
-elif ! grep -q "URL:" <<<"$before"; then
+running_installed=$(apps "$installed" count)
+# Unless the installed copy is known to run, the copy started here would not
+# be refused: it would run, and take the login item for itself.
+if ! [[ "$running_installed" =~ ^[1-9][0-9]*$ ]]; then
+    skip "a refused copy and the login item: the installed Queue Focus is not known to be running ($running_installed)"
+elif [ -z "$before" ]; then
     skip "a refused copy and the login item: sfltool shows no Queue Focus login item"
 else
     start second
-    if ! exits_within "$pid" 15; then
-        fail "a second copy was not refused"
-    elif ! logs_within "$pid" "another Queue Focus is already running" 5; then
-        fail "a second copy quit, but not as refused"
-    elif [ "$(login_item)" = "$before" ]; then
-        pass "a refused copy leaves the login item alone"
-    else
-        fail "a refused copy moved the login item"
+    refused=no
+    if exits_within "$pid" 15 && logs_within "$pid" "another Queue Focus is already running" 5; then
+        refused=yes
+    fi
+    stop "$pid"
+    if [ "$(login_item)" != "$before" ]; then
+        fail "a second copy moved the login item"
         # The installed copy reads it again as it comes forward, which points
-        # it back: only while that copy still runs, so as not to start it.
-        if [ "$(ps -axo comm= | grep -cxF "$installed/Contents/MacOS/Queue Focus")" -gt 0 ]; then
-            open "$installed"
-            sleep 3
-        fi
-        if login_item | grep -qF "URL: $installed"; then
+        # it back; brought forward as it runs, never started.
+        apps "$installed" activate >/dev/null
+        sleep 3
+        if [ "$(login_item)" = "$before" ]; then
             echo "  restored: the installed copy took it back"
         else
             echo "  NOT restored: open Queue Focus's Queue window once to take it back"
         fi
+    elif [ "$refused" != yes ]; then
+        fail "a second copy was not refused"
+    else
+        pass "a refused copy leaves the login item alone"
     fi
-    stop "$pid"
 fi
 
 [ "$failures" -eq 0 ]
