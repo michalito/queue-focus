@@ -513,10 +513,11 @@ impl Engine {
         self.settings.flush()
     }
 
-    /// Whether a failure to write the settings was reported and no write
-    /// has worked since: changes made meanwhile are not in the file.
-    pub fn settings_unsaved(&self) -> bool {
-        self.settings.unsaved()
+    /// Why the settings are not in their file: a failure to write them was
+    /// reported and no write has landed since, so changes made meanwhile
+    /// are not in the file. What the last failure said.
+    pub fn settings_unsaved_problem(&self) -> Option<&str> {
+        self.settings.unsaved_problem()
     }
 
     // ---- the clock -----------------------------------------------------

@@ -677,6 +677,56 @@ fn a_reload_ends_a_settings_outage() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+/// What quitting would lose: settings a write could not put in their file,
+/// with why, until a write lands. An engine that could not start over
+/// writes nothing, so it has nothing to try again.
+#[test]
+fn unsaved_settings_say_why_until_a_write_lands() {
+    let dir = temp_dir("unsaved");
+    let engine = open(&dir);
+    engine.add("kept".into(), Some(Bucket::Next)).unwrap();
+    assert_eq!(engine.settings_unsaved_problem(), None);
+    let blocker = dir.join("settings.json");
+    fs::create_dir_all(&blocker).unwrap();
+    let mut settings = engine.settings();
+    settings.vary = !settings.vary;
+    engine.set_settings(settings).unwrap();
+    assert_eq!(engine.settings_unsaved_problem(), None, "not tried yet");
+
+    let told = engine.flush();
+    let problem = engine.settings_unsaved_problem().expect("unsaved");
+    assert!(problem.contains("could not save"), "{problem}");
+    assert_eq!(told, std::slice::from_ref(&problem), "the words told");
+    assert!(engine.flush().is_empty(), "told once");
+    assert_eq!(
+        engine.settings_unsaved_problem(),
+        Some(problem),
+        "but still known"
+    );
+
+    fs::remove_dir_all(&blocker).unwrap();
+    assert!(engine.flush().is_empty());
+    assert_eq!(engine.settings_unsaved_problem(), None, "saved");
+
+    // Unsaved again, then the engine cannot start over: settings.json
+    // cannot be read.
+    fs::remove_file(&blocker).unwrap();
+    fs::create_dir_all(&blocker).unwrap();
+    let mut settings = engine.settings();
+    settings.vary = !settings.vary;
+    engine.set_settings(settings).unwrap();
+    engine.flush();
+    assert!(engine.settings_unsaved_problem().is_some());
+    panic_mid_change(&engine);
+    let _ = engine.settings();
+    assert_eq!(
+        engine.settings_unsaved_problem(),
+        None,
+        "nothing to try again"
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
 /// Settings that cannot be read at recovery would come back as the defaults
 /// and be written over the user's own, so they count as a failed recovery.
 #[test]

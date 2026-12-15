@@ -442,6 +442,18 @@ impl QueueEngine {
         }
         std::mem::take(&mut state.problems)
     }
+
+    /// Why the settings are not in their file: a write failed, was
+    /// reported, and none has landed since, so quitting now loses changes.
+    /// `None` once they are saved, and for an engine that could not start
+    /// over, which writes nothing and so cannot be asked to try again.
+    pub fn settings_unsaved_problem(&self) -> Option<String> {
+        let state = self.lock();
+        if state.damaged.is_some() {
+            return None;
+        }
+        state.engine.settings_unsaved_problem().map(str::to_owned)
+    }
 }
 
 /// Where the data lives: `$XDG_DATA_HOME/queue-focus` when that is set to an

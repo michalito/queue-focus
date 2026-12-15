@@ -382,6 +382,18 @@ final class QueueModel {
         engine.flush()
     }
 
+    /// Why the settings are not in their file, so quitting now would lose
+    /// changes: what the last failed write said. Nil once they are saved.
+    var settingsUnsavedProblem: String? {
+        engine.settingsUnsavedProblem()
+    }
+
+    /// Show the settings problem again: the user stayed rather than quit,
+    /// and the quit's write took the outage's one telling.
+    func showSettingsProblem(_ problem: String) {
+        settingsProblem = problem
+    }
+
     /// Show a problem the engine reported, and log it.
     func report(_ problems: [String]) {
         guard !problems.isEmpty else { return }
