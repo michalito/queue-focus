@@ -14,9 +14,11 @@
 #      copy started here is not refused: it takes the login item, and the script
 #      says so and how to take it back. Run it on a spare account to rule that out.
 # Each copy it starts is a background job of this script, signalled only while
-# bash still lists it as running, so never once its process id could belong to
-# anything else; nothing is looked up by name or path, and the user's own copy
-# is never signalled. Checks 2 and 3 show the quit's alert for a few seconds.
+# bash still lists it as running; nothing is looked up by name or path, and
+# the user's own copy is never signalled. (Bash could reap a copy between
+# listing it and signalling it, and macOS hand its process id to another
+# process in that instant; nothing here guards against that.) Checks 2 and 3
+# show the quit's alert for a few seconds.
 set -u -o pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 2
 [ "$(uname)" = Darwin ] || { echo "check-mac-quit: macOS only" >&2; exit 2; }
@@ -28,6 +30,7 @@ installed="/Applications/Queue Focus.app"
 work=$(mktemp -d) || exit 2
 pid=
 failed_at=0
+logged_at=0
 status=
 cleanup() {
     local job
@@ -83,12 +86,17 @@ stop() {
     return 0
 }
 
-# Whether process $1 logs a line holding $2 within $3 seconds. grep reads all
+# Whether process $1 logs a line holding $2 within $3 seconds. awk reads all
 # the log, so `log` is not cut off mid-write and taken for a failure.
+# `logged_at` is when it logged it, in seconds since the epoch, from the
+# line's own time rather than when it was found.
 logs_within() {
-    local deadline=$((SECONDS + $3))
+    local deadline=$((SECONDS + $3)) line
     while :; do
-        if log show --last 3m --style compact --predicate "processID == $1" 2>/dev/null | grep -F -- "$2" >/dev/null; then
+        line=$(log show --last 3m --style compact --predicate "processID == $1" 2>/dev/null |
+            awk -v want="$2" 'index($0, want) && !found { print; found = 1 }')
+        if [ -n "$line" ]; then
+            logged_at=$(date -j -f "%Y-%m-%d %H:%M:%S" "${line:0:19}" +%s 2>/dev/null) || logged_at=0
             return 0
         fi
         [ "$SECONDS" -lt "$deadline" ] || return 1
@@ -152,14 +160,14 @@ unwritten_change() {
         echo "  its write of the change did not fail"
         return 1
     fi
-    failed_at=$SECONDS
+    failed_at=$logged_at
 }
 
 # Make the settings file writable again for a quit to write it, only while
 # the writer still sits out its backoff (30 seconds from its failed write),
 # so that only the quit can write it.
 writable_for_the_quit() {
-    if [ $((SECONDS - failed_at)) -ge 20 ]; then
+    if [ "$failed_at" -eq 0 ] || [ $(($(date +%s) - failed_at)) -ge 20 ]; then
         echo "  too slow: the writer could have tried again by now"
         return 1
     fi
@@ -261,7 +269,7 @@ running_installed=$(apps "$installed" count)
 # be refused: it would run, and take the login item for itself.
 if ! [[ "$running_installed" =~ ^[1-9][0-9]*$ ]]; then
     skip "a refused copy and the login item: the installed Queue Focus is not known to be running ($running_installed)"
-elif ! grep -qF "$installed" <<<"$before" || ! grep -qi "enabled" <<<"$before"; then
+elif ! awk -v path="$installed" 'BEGIN { RS = "" } index($0, path) && tolower($0) ~ /enabled/ { found = 1 } END { exit !found }' <<<"$before"; then
     skip "a refused copy and the login item: sfltool shows no enabled login item at $installed"
 else
     start second
