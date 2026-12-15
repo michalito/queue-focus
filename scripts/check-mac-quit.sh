@@ -10,11 +10,13 @@
 #      control other apps (System Settings › Privacy & Security › Automation),
 #      which macOS asks for the first time.
 #   4. While the installed Queue Focus runs, a second copy it refuses leaves the
-#      user's login item alone. Should the installed copy quit between the
-#      script finding it running and the second copy deciding whether to run,
-#      the second copy is not refused: it takes the login item, and the script
-#      says so and how to take it back. A spare account keeps that away from
-#      the user's own login item.
+#      user's login item alone. sfltool reads the login items only for an
+#      administrator, so sudo asks for your password once, in this terminal;
+#      with no password, as with no terminal, the check is skipped. Should the
+#      installed copy quit between the script finding it running and the
+#      second copy deciding whether to run, the second copy is not refused: it
+#      takes the login item, and the script says so and how to take it back.
+#      A spare account keeps that away from the user's own login item.
 # Each copy it starts is a background job of this script, signalled only while
 # bash still lists it as running; nothing is looked up by name or path. Bash
 # could reap a copy between listing it and signalling it, and macOS hand its
@@ -53,12 +55,14 @@ running() {
     jobs -pr | grep -x -- "$1" >/dev/null
 }
 
-# Start a Debug copy as a job, on data of its own, and set `pid` to it.
+# Start a Debug copy as a job, on data of its own, and set `pid` to it. A
+# build the tests left measuring coverage writes its profile with the rest.
 start() {
     local name=$1
     shift
     mkdir -p "$work/$name" || return 1
-    XDG_DATA_HOME="$work/$name" "$exe" -notifications off -skipHotkeys YES "$@" >"$work/$name.log" 2>&1 &
+    XDG_DATA_HOME="$work/$name" LLVM_PROFILE_FILE="$work/$name.profraw" \
+        "$exe" -notifications off -skipHotkeys YES "$@" >"$work/$name.log" 2>&1 &
     pid=$!
 }
 
@@ -270,9 +274,10 @@ stop "$pid"
 # installed copy runs, so the copy started here is refused. The whole of
 # each record sfltool lists for Queue Focus, generation and all, before and
 # after, whatever came of the copy: a record moved and moved back differs in
-# its generation. Records stay apart, a blank line between them.
+# its generation. Records stay apart, a blank line between them. Fails when
+# sfltool cannot read them: sudo's password not given, or no longer held.
 login_item() {
-    sfltool dumpbtm 2>/dev/null | awk 'BEGIN { RS = ""; ORS = "\n\n" } /[Qq]ueue ?[Ff]ocus|queuefocus/'
+    sudo -n sfltool dumpbtm 2>/dev/null | awk 'BEGIN { RS = ""; ORS = "\n\n" } /[Qq]ueue ?[Ff]ocus|queuefocus/'
 }
 # Whether the records on standard input hold one for the installed copy, by
 # the URL sfltool gives it, whose disposition is enabled.
@@ -281,12 +286,14 @@ enabled_at_installed() {
         index($0, url) && /Disposition: *\[enabled/ { found = 1 }
         END { exit !found }'
 }
-before=$(login_item)
 running_installed=$(apps "$installed" count)
 # Unless the installed copy is known to run, the copy started here would not
 # be refused: it would run, and take the login item for itself.
 if ! [[ "$running_installed" =~ ^[1-9][0-9]*$ ]]; then
     skip "a refused copy and the login item: the installed Queue Focus is not known to be running ($running_installed)"
+elif ! sudo -v -p "check 4 reads the login items with sfltool, as an administrator. Password: " ||
+    ! before=$(login_item); then
+    skip "a refused copy and the login item: sfltool could not read the login items"
 elif ! enabled_at_installed <<<"$before"; then
     skip "a refused copy and the login item: sfltool shows no enabled login item at $installed_url"
 else
@@ -297,7 +304,9 @@ else
         refused=yes
     fi
     stop "$pid"
-    if [ "$(login_item)" != "$before" ]; then
+    if ! after=$(login_item); then
+        fail "a refused copy and the login item: sfltool could not read the login items again"
+    elif [ "$after" != "$before" ]; then
         fail "a second copy moved the login item"
         # The installed copy reads it again as it comes forward, which points
         # it back, under a new generation; brought forward as it runs, never
