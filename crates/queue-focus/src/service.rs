@@ -210,7 +210,7 @@ impl Service {
     pub fn write_settings(&self) -> Option<String> {
         let mut engine = self.engine.borrow_mut();
         engine.flush().or_else(|| {
-            engine.settings_unsaved().then(|| {
+            engine.settings_unsaved_problem().is_some().then(|| {
                 "the settings could not be saved: changes made since they last were are lost"
                     .to_string()
             })

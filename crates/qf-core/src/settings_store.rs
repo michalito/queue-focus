@@ -8,8 +8,8 @@
 //! The host owns the clock: it calls `tick` once a second and `flush` before
 //! it exits, and reports whatever problem either one returns.
 
-use crate::Settings;
-use std::path::PathBuf;
+use crate::{SaveError, Settings};
+use std::path::{Path, PathBuf};
 
 /// Ticks to sit out before trying a failed write again.
 const RETRY_TICKS: u32 = 30;
@@ -18,14 +18,18 @@ const RETRY_TICKS: u32 = 30;
 pub struct SettingsStore {
     settings: Settings,
     path: PathBuf,
+    /// How the file is written: `save_settings`, but where a test needs a
+    /// write that cannot be made crash-safe.
+    save: fn(&Path, &Settings) -> Result<(), SaveError>,
     /// Set while the file is behind the value in memory.
     dirty: bool,
     /// Set while the file holds the value but its directory has not been
     /// synced since it was put there: saved, but not crash-safe yet.
     unsynced: bool,
-    /// Set once a failed write has been reported, so one outage is one
-    /// complaint; cleared once a write lands.
-    unsaved_told: bool,
+    /// What a failed write said, kept until a write lands: the changes are
+    /// not in the file meanwhile. Told when it is first set only, so one
+    /// outage is one complaint.
+    unsaved_problem: Option<String>,
     /// Set once a write that landed short of crash-safe has been reported;
     /// cleared once the directory is synced. A write that fails meanwhile is
     /// other trouble, and told for itself.
@@ -53,9 +57,10 @@ impl SettingsStore {
         let store = SettingsStore {
             settings,
             path,
+            save: crate::save_settings,
             dirty: false,
             unsynced: false,
-            unsaved_told: false,
+            unsaved_problem: None,
             unsynced_told: false,
             backoff: 0,
         };
@@ -105,13 +110,13 @@ impl SettingsStore {
     /// reported and has not come right since: an outage the user has been
     /// told of.
     pub fn in_outage(&self) -> bool {
-        self.unsaved_told || self.unsynced_told
+        self.unsaved_problem.is_some() || self.unsynced_told
     }
 
-    /// Whether changes are not in the file: a write failed, was reported,
-    /// and none has worked since.
-    pub fn unsaved(&self) -> bool {
-        self.dirty && self.unsaved_told
+    /// Why changes are not in the file: a write failed, was reported, and
+    /// none has landed since. What the last failure said.
+    pub fn unsaved_problem(&self) -> Option<&str> {
+        self.unsaved_problem.as_deref()
     }
 
     /// Write if the file is behind. Called on the writer's tick, and once more
@@ -129,11 +134,11 @@ impl SettingsStore {
     }
 
     fn write(&mut self) -> Option<String> {
-        match crate::save_settings(&self.path, &self.settings) {
+        match (self.save)(&self.path, &self.settings) {
             Ok(()) => {
                 self.dirty = false;
                 self.unsynced = false;
-                self.unsaved_told = false;
+                self.unsaved_problem = None;
                 self.unsynced_told = false;
                 self.backoff = 0;
                 None
@@ -143,8 +148,13 @@ impl SettingsStore {
             Err(e) if e.is_committed() => {
                 self.dirty = false;
                 self.unsynced = true;
-                self.unsaved_told = false;
                 self.backoff = RETRY_TICKS;
+                // A change told unsaved is saved now. What was told no
+                // longer holds, so what does is told, though this outage
+                // told of it before the write failed.
+                if self.unsaved_problem.take().is_some() {
+                    self.unsynced_told = false;
+                }
                 tell(&mut self.unsynced_told, || {
                     format!(
                         "saved {} but could not make it crash-safe: {e}",
@@ -153,11 +163,12 @@ impl SettingsStore {
                 })
             }
             Err(e) => {
-                // The change is still unsaved.
+                // The change is still unsaved. A failure after the first
+                // keeps its own words, but is not told.
                 self.backoff = RETRY_TICKS;
-                tell(&mut self.unsaved_told, || {
-                    format!("could not save {}: {e}", self.path.display())
-                })
+                let problem = format!("could not save {}: {e}", self.path.display());
+                let first = self.unsaved_problem.replace(problem.clone()).is_none();
+                first.then_some(problem)
             }
         }
     }
@@ -255,7 +266,7 @@ mod tests {
         settings.unsynced_told = true;
         settings.backoff = RETRY_TICKS;
         assert!(
-            settings.in_outage() && !settings.unsaved(),
+            settings.in_outage() && settings.unsaved_problem().is_none(),
             "saved, not lost"
         );
         for _ in 0..RETRY_TICKS {
@@ -293,7 +304,51 @@ mod tests {
         assert!(settings.update(|s| s.vary = true));
         let problem = settings.flush().expect("told for itself");
         assert!(problem.contains("could not save"), "{problem}");
-        assert!(settings.unsaved());
+        assert_eq!(settings.unsaved_problem(), Some(problem.as_str()));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A write that lands, though its directory cannot be synced.
+    fn saved_but_not_synced(path: &Path, settings: &Settings) -> Result<(), SaveError> {
+        let json = serde_json::to_vec_pretty(settings).unwrap();
+        crate::store::save_bytes_with_sync(path, &json, |_| {
+            Err(std::io::Error::other("injected directory sync failure"))
+        })
+    }
+
+    /// A change told unsaved that then lands short of crash-safe is told
+    /// again, as saved: what was told no longer holds, though the outage
+    /// told of crash-safety before the write failed.
+    #[test]
+    fn a_change_told_unsaved_is_told_saved_when_it_lands() {
+        let dir = temp_dir("lands");
+        let path = dir.join("settings.json");
+        let (mut settings, _) = SettingsStore::load(path.clone());
+        settings.save = saved_but_not_synced;
+        assert!(settings.update(|s| s.vary = false));
+        let first = settings.flush().expect("the first write is told");
+        assert!(first.contains("crash-safe"), "{first}");
+
+        // The next write fails: a directory where the file belongs.
+        settings.save = crate::save_settings;
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(settings.update(|s| s.vary = true));
+        let failed = settings.flush().expect("the failure is told");
+        assert!(failed.contains("could not save"), "{failed}");
+        assert_eq!(settings.unsaved_problem(), Some(failed.as_str()));
+
+        // Then it lands, still short of crash-safe.
+        fs::remove_dir(&path).unwrap();
+        settings.save = saved_but_not_synced;
+        let landed = settings.flush().expect("what holds now is told");
+        assert!(
+            landed.starts_with("saved") && landed.contains("crash-safe"),
+            "{landed}"
+        );
+        assert_eq!(settings.unsaved_problem(), None, "the change is saved");
+        assert!(settings.in_outage(), "though not crash-safe yet");
+        assert!(crate::load_settings(&path).unwrap().vary);
         fs::remove_dir_all(dir).unwrap();
     }
 
