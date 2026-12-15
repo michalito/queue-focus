@@ -28,6 +28,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         log.notice("ignored a link it does not know: \(url.absoluteString, privacy: .private(mask: .hash))")
     }
     private var ticker: Timer?
+    /// SIGTERM's way into the main queue, kept while the app runs.
+    private var terminationSignal: DispatchSourceSignal?
+    /// Set by SIGTERM, whose quit asks nothing.
+    private var quitBySignal = false
+    /// Set while the user is asked about unsaved settings at quit.
+    private var askingAboutSettings = false
     private var theme: Theme?
     private let log = Logger(subsystem: "org.queuefocus.QueueFocus", category: "app")
 
@@ -83,6 +89,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.didChange = { [weak self] in self?.modelDidChange() }
         modelDidChange()
         startTicking(model)
+        quitOnTerminationSignal()
 
         if let warning = engine.openWarning() {
             Alerts.show("Queue Focus could not read its settings", warning, style: .warning)
@@ -147,14 +154,78 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        ticker?.invalidate()
-        notices?.withdrawDone()
+        // Asked to quit again while the user is asked about the settings:
+        // that answers for them, Quit Anyway, and the first quit goes on.
+        if askingAboutSettings {
+            NSApp.abortModal()
+            return .terminateCancel
+        }
+        guard let model else { return .terminateNow }
+        let cause: QuitGate.Cause = quitBySignal ? .signal : Launch.quitIsTheSystems ? .system : .user
+        log.notice("quitting, asked by \(cause.rawValue, privacy: .public)")
         // Settings are written a moment after they change; this is the one
         // time that wait cannot be afforded.
-        for problem in model?.flush() ?? [] {
-            log.error("\(problem, privacy: .public)")
+        let gate = QuitGate(
+            flush: { model.flush() },
+            unsavedProblem: { model.settingsUnsavedProblem },
+            ask: { [unowned self] problem in askAboutUnsavedSettings(problem) },
+            log: { [log] problem in log.error("\(problem, privacy: .public)") }
+        )
+        switch gate.decide(cause) {
+        case .stay(let problem, let others):
+            // The quit's write took the outage's one telling: show it again.
+            if let problem {
+                model.showSettingsProblem(problem)
+            }
+            model.report(others)
+            return .terminateCancel
+        case .quit:
+            ticker?.invalidate()
+            notices?.withdrawDone()
+            return .terminateNow
         }
-        return .terminateNow
+    }
+
+    /// Ask whether to quit with the settings unsaved. A quit asked for again
+    /// while this is up ends it as Quit Anyway.
+    private func askAboutUnsavedSettings(_ problem: String) -> QuitGate.Choice {
+        askingAboutSettings = true
+        defer { askingAboutSettings = false }
+        let alert = NSAlert()
+        alert.messageText = "Your settings could not be saved"
+        alert.informativeText = "\(problem)\n\nIf you quit now, the changes made since they were last saved are lost."
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "Try Again")
+        // A button named Cancel answers Escape.
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Quit Anyway").hasDestructiveAction = true
+        NSApp.activate()
+        switch alert.runModal() {
+        case .alertFirstButtonReturn: return .tryAgain
+        case .alertSecondButtonReturn: return .stay
+        default: return .quitAnyway
+        }
+    }
+
+    /// SIGTERM, from `kill`, an installer or launchd, quits as the menu's
+    /// Quit does, so the settings are written first; but it asks nothing,
+    /// and arriving while the user is asked, it answers Quit Anyway.
+    private func quitOnTerminationSignal() {
+        signal(SIGTERM, SIG_IGN)
+        let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        source.setEventHandler { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                quitBySignal = true
+                if askingAboutSettings {
+                    NSApp.abortModal()
+                } else {
+                    NSApp.terminate(nil)
+                }
+            }
+        }
+        source.resume()
+        terminationSignal = source
     }
 
     /// One tick a second, in every run loop mode so an open menu does not
@@ -192,6 +263,16 @@ enum Launch {
     /// and development builds run: `-allowSecondInstance YES`.
     static var allowsSecondInstance: Bool {
         UserDefaults.standard.bool(forKey: "allowSecondInstance")
+    }
+
+    /// A quit the system sends as the user logs out, restarts or shuts down
+    /// says why; one from a menu, the Dock or a script does not.
+    static var quitIsTheSystems: Bool {
+        guard let event = NSAppleEventManager.shared().currentAppleEvent,
+              event.eventClass == AEEventClass(kCoreEventClass),
+              event.eventID == AEEventID(kAEQuitApplication)
+        else { return false }
+        return event.attributeDescriptor(forKeyword: AEKeyword(kAEQuitReason)) != nil
     }
 
     /// Two copies would be two engines rewriting one task file. LaunchServices

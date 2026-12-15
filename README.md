@@ -308,6 +308,8 @@ Tasks and settings are stored at:
 
 They are the files described under [Task data](#task-data) and [Settings data](#settings-data). The settings only a Mac has, the menu bar title's width and place and the global shortcuts, are kept in the defaults domain `org.queuefocus.QueueFocus`.
 
+Settings are written a moment after they change. If they cannot be written when you quit, Queue Focus says why and offers to try again, to quit anyway and lose the changes, or to stay. Logging out, restarting or shutting down does not wait for an answer, and neither does a quit sent with `kill`; the changes are lost, and the log says so.
+
 For **standalone installations only**, quit Queue Focus on both machines before
 copying these two files. Never copy a sync installation's `tasks.json`, credentials
 or journal onto another device, and never point running apps at a shared folder.
