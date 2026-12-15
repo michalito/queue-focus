@@ -11,12 +11,13 @@
 #      which macOS asks for the first time.
 #   4. While the installed Queue Focus runs, a second copy it refuses leaves the
 #      user's login item alone. sfltool reads the login items only for an
-#      administrator, so sudo asks for your password once, in this terminal;
-#      with no password, as with no terminal, the check is skipped. Should the
-#      installed copy quit between the script finding it running and the
-#      second copy deciding whether to run, the second copy is not refused: it
-#      takes the login item, and the script says so and how to take it back.
-#      A spare account keeps that away from the user's own login item.
+#      administrator, so sudo asks once, for your password or Touch ID; run
+#      with no terminal, or refused, the check is skipped. Should the
+#      installed copy quit between the script finding it running, just before
+#      the second copy starts, and that copy deciding whether to run, the
+#      second copy is not refused: it takes the login item, and the script
+#      says so and how to take it back. A spare account keeps that away from
+#      the user's own login item.
 # Each copy it starts is a background job of this script, signalled only while
 # bash still lists it as running; nothing is looked up by name or path. Bash
 # could reap a copy between listing it and signalling it, and macOS hand its
@@ -293,16 +294,18 @@ enabled_at_installed() {
         index($0, url) && /Disposition: *\[enabled/ { found = 1 }
         END { exit !found }'
 }
-running_installed=$(apps "$installed" count)
 # Unless the installed copy is known to run, the copy started here would not
-# be refused: it would run, and take the login item for itself.
-if ! [[ "$running_installed" =~ ^[1-9][0-9]*$ ]]; then
-    skip "a refused copy and the login item: the installed Queue Focus is not known to be running ($running_installed)"
+# be refused: it would run, and take the login item for itself. Asked last,
+# just before the copy starts, so that nothing waits in between.
+if ! [ -t 0 ]; then
+    skip "a refused copy and the login item: no terminal for sudo to ask in"
 elif ! sudo -v -p "check 4 reads the login items with sfltool, as an administrator. Password: " ||
     ! before=$(login_item); then
     skip "a refused copy and the login item: sfltool could not read the login items"
 elif ! enabled_at_installed <<<"$before"; then
     skip "a refused copy and the login item: sfltool shows no enabled login item at $installed_url"
+elif ! [[ "$(apps "$installed" count)" =~ ^[1-9][0-9]*$ ]]; then
+    skip "a refused copy and the login item: the installed Queue Focus is not known to be running"
 else
     start second
     refused=no
@@ -313,6 +316,7 @@ else
     stop "$pid"
     if ! after=$(login_item); then
         fail "a refused copy and the login item: sfltool could not read the login items again"
+        echo "  if the second copy ran, open Queue Focus's Queue window once to take the login item back"
     elif [ "$after" != "$before" ]; then
         fail "a second copy moved the login item"
         # The installed copy reads it again as it comes forward, which points
