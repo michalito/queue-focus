@@ -146,8 +146,8 @@ apps() { osascript -l JavaScript "$work/apps.js" "$@" 2>&1; }
 # read the settings, a folder takes the file's place, then the change is
 # made, and the copy's write of it fails. Sets `pid`, `data`, and
 # `changed_at`, the time just before the change was asked for: the write
-# failed after it, so the writer's next try, 30 seconds after the failure,
-# cannot come before `changed_at` plus 30.
+# failed after it, and the writer's next try comes at least 29 seconds after
+# the failure.
 unwritten_change() {
     start "$1" -allowSecondInstance YES || return 1
     data="$work/$1/queue-focus"
@@ -181,14 +181,12 @@ writable_for_the_quit() {
     fi
 }
 
-# Called just after the quit is sent, so that a stall on the way to it
-# counts: the quit was sent before the writer's next try could come.
-# Whole seconds, so 28 leaves a second either side.
-sent_in_time() {
-    if [ $((SECONDS - changed_at)) -ge 28 ]; then
-        echo "  too slow: the writer could have tried again before the quit"
-        return 1
-    fi
+# Called once the copy has exited: it was gone, its quit's write and all,
+# before the writer's next try could come. Whole seconds, so 28 leaves a
+# second either side. (Seconds of the wall clock: a clock set back during the
+# check could hide a stall.)
+quit_in_time() {
+    [ $((SECONDS - changed_at)) -lt 28 ]
 }
 
 # The user quits job $1 as the Dock would, a quit event to it alone, and it
@@ -209,9 +207,11 @@ user_quits() {
 
 # 1. SIGTERM, with the change unwritten and the file writable again before the
 # writer's next try: only the quit's own write can save it.
-if unwritten_change signal && writable_for_the_quit && signal TERM "$pid" && sent_in_time; then
+if unwritten_change signal && writable_for_the_quit && signal TERM "$pid"; then
     if ! exits_within "$pid" 10; then
         fail "SIGTERM: still running 10 s later"
+    elif ! quit_in_time; then
+        fail "SIGTERM: exited too late to show that the quit wrote"
     elif [ "$status" -ne 0 ]; then
         fail "SIGTERM: it exited with status $status"
     elif ! logs_within "$pid" "quitting, asked by signal" 5; then
@@ -228,9 +228,11 @@ stop "$pid"
 
 # 2. The user quits with the change unwritten, and the alert asks. The file
 # comes right, and SIGTERM answers the alert.
-if unwritten_change alert && user_quits "$pid" && writable_for_the_quit && signal TERM "$pid" && sent_in_time; then
+if unwritten_change alert && user_quits "$pid" && writable_for_the_quit && signal TERM "$pid"; then
     if ! exits_within "$pid" 10; then
         fail "SIGTERM during the alert: still running 10 s later"
+    elif ! quit_in_time; then
+        fail "SIGTERM during the alert: exited too late to show that the quit wrote"
     elif [ "$status" -ne 0 ]; then
         fail "SIGTERM during the alert: it exited with status $status"
     elif ! logs_within "$pid" "a signal answers the quit alert" 5; then
@@ -252,10 +254,10 @@ elif unwritten_change logout && user_quits "$pid" && writable_for_the_quit && ru
     sent=$(apps "$pid" quit rlgo)
     if [ "$sent" != sent ]; then
         fail "a logout during the alert: the quit event was not sent: $sent"
-    elif ! sent_in_time; then
-        fail "a logout during the alert: sent too late to show the quit wrote"
     elif ! exits_within "$pid" 10; then
         fail "a logout during the alert: still running 10 s later"
+    elif ! quit_in_time; then
+        fail "a logout during the alert: exited too late to show that the quit wrote"
     elif [ "$status" -ne 0 ]; then
         fail "a logout during the alert: it exited with status $status"
     elif ! logs_within "$pid" "the system's quit goes ahead while asking" 5; then
@@ -274,10 +276,15 @@ stop "$pid"
 # installed copy runs, so the copy started here is refused. The whole of
 # each record sfltool lists for Queue Focus, generation and all, before and
 # after, whatever came of the copy: a record moved and moved back differs in
-# its generation. Records stay apart, a blank line between them. Fails when
-# sfltool cannot read them: sudo's password not given, or no longer held.
+# its generation. As root sfltool lists every account's, each under a
+# heading with its user id: only this account's are kept. Records stay apart,
+# a blank line between them. Fails when sfltool cannot read them: sudo's
+# password not given, or no longer held.
 login_item() {
-    sudo -n sfltool dumpbtm 2>/dev/null | awk 'BEGIN { RS = ""; ORS = "\n\n" } /[Qq]ueue ?[Ff]ocus|queuefocus/'
+    sudo -n sfltool dumpbtm 2>/dev/null | awk -v heading="Records for UID $(id -u) " '
+        BEGIN { RS = ""; ORS = "\n\n" }
+        /Records for UID/ { mine = index($0, heading) > 0; next }
+        mine && /[Qq]ueue ?[Ff]ocus|queuefocus/'
 }
 # Whether the records on standard input hold one for the installed copy, by
 # the URL sfltool gives it, whose disposition is enabled.
