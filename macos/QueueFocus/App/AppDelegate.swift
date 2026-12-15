@@ -97,6 +97,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         FlashPreview.schedule(FlashPreview.events(.standard), on: flash)
         #if DEBUG
         ShowAtLaunch.schedule(.standard, windows: windows, quickAdd: quickAdd, popover: { statusItem.showPopover() })
+        // `-changeSettingsAtLaunch YES`: a settings change made as the app
+        // starts and not yet written, for scripts/check-mac-quit.sh to quit on.
+        if UserDefaults.standard.bool(forKey: "changeSettingsAtLaunch") {
+            var settings = model.settings
+            settings.showTimer.toggle()
+            model.setSettings(settings)
+        }
         #endif
         links.open { [weak self] in self?.follow($0) }
     }
@@ -154,14 +161,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        // Asked to quit again while the user is asked about the settings:
-        // that answers for them, Quit Anyway, and the first quit goes on.
-        if askingAboutSettings {
+        guard let model else { return .terminateNow }
+        let cause: QuitGate.Cause = quitBySignal ? .signal : Launch.quitIsTheSystems ? .system : .user
+        // Asked to quit again while the user is asked about the settings.
+        // From a menu, the Dock or a script, that answers for them: Quit
+        // Anyway, and the first quit goes on. The system's quit goes ahead
+        // here and now, asking nothing, rather than turn a logout down.
+        if askingAboutSettings && cause == .user {
             NSApp.abortModal()
             return .terminateCancel
         }
-        guard let model else { return .terminateNow }
-        let cause: QuitGate.Cause = quitBySignal ? .signal : Launch.quitIsTheSystems ? .system : .user
         log.notice("quitting, asked by \(cause.rawValue, privacy: .public)")
         // Settings are written a moment after they change; this is the one
         // time that wait cannot be afforded.
@@ -209,23 +218,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// SIGTERM, from `kill`, an installer or launchd, quits as the menu's
     /// Quit does, so the settings are written first; but it asks nothing,
-    /// and arriving while the user is asked, it answers Quit Anyway.
+    /// and arriving while the user is asked, it answers Quit Anyway. It is
+    /// heard off the main queue and handed to the main run loop in its
+    /// common modes, which a quit alert's modal loop runs even when it was
+    /// entered from a block on the main queue, a queue not drained inside
+    /// one of its own blocks.
     private func quitOnTerminationSignal() {
         signal(SIGTERM, SIG_IGN)
-        let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
-        source.setEventHandler { [weak self] in
-            MainActor.assumeIsolated {
-                guard let self else { return }
-                quitBySignal = true
-                if askingAboutSettings {
-                    NSApp.abortModal()
-                } else {
-                    NSApp.terminate(nil)
-                }
+        let quit: @MainActor @Sendable () -> Void = { [weak self] in self?.quitForSignal() }
+        let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global(qos: .userInitiated))
+        source.setEventHandler {
+            CFRunLoopPerformBlock(CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue) {
+                MainActor.assumeIsolated { quit() }
             }
+            CFRunLoopWakeUp(CFRunLoopGetMain())
         }
         source.resume()
         terminationSignal = source
+    }
+
+    private func quitForSignal() {
+        quitBySignal = true
+        if askingAboutSettings {
+            NSApp.abortModal()
+        } else {
+            NSApp.terminate(nil)
+        }
     }
 
     /// One tick a second, in every run loop mode so an open menu does not

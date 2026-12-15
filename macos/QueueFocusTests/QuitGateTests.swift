@@ -89,6 +89,37 @@ private final class Quitting {
         #expect(q.logged.contains(QuitGate.lost))
     }
 
+    /// Quit Anyway writes once more before it goes: the file may have come
+    /// right while the user was asked, or the answer came from a quit that
+    /// could not wait, such as a signal. Nothing is lost then.
+    @Test func quittingAnywayWritesOnceMore() throws {
+        let q = try Quitting(blocked: true)
+        let outcome = q.gate { q in
+            try? FileManager.default.removeItem(at: q.blocker)
+            return .quitAnyway
+        }.decide(.user)
+        #expect(outcome == .quit)
+        #expect(q.model.settingsUnsavedProblem == nil)
+        #expect(!q.logged.contains(QuitGate.lost), "nothing was lost")
+    }
+
+    /// The user who stays sees the settings' trouble on the settings line,
+    /// and only the rest of what the quit told with the other problems,
+    /// though each attempt put the settings' trouble in its own words.
+    @Test func stayingKeepsEveryReasonOutOfTheOtherProblems() {
+        var flushes = [["could not save: first", "the journal is not crash-safe"], []]
+        var reasons = ["could not save: first", "could not save: second", "could not save: second"]
+        var answers: [QuitGate.Choice] = [.tryAgain, .stay]
+        let gate = QuitGate(
+            flush: { flushes.removeFirst() },
+            unsavedProblem: { reasons.removeFirst() },
+            ask: { _ in answers.removeFirst() },
+            log: { _ in Issue.record("nothing is logged for a quit that stays") }
+        )
+        #expect(gate.decide(.user) == .stay(problem: "could not save: second",
+                                            others: ["the journal is not crash-safe"]))
+    }
+
     @Test func quittingAnywayLeavesWhatIsLostInTheLog() throws {
         let q = try Quitting(blocked: true)
         #expect(q.gate { _ in .quitAnyway }.decide(.user) == .quit)

@@ -42,25 +42,31 @@ struct QuitGate {
     static let lost = "the settings could not be saved: changes made since they last were are lost"
 
     func decide(_ cause: Cause) -> Outcome {
-        var told: [String] = []
-        writing: while true {
-            told += flush()
-            guard let problem = unsavedProblem() else { break }
-            guard cause == .user else {
-                told.append(Self.lost)
-                break
+        var told = flush()
+        // Each reason the settings were unsaved, as the user was asked: the
+        // settings' own trouble, kept out of the rest of what was told.
+        var reasons: Set<String> = []
+        if cause == .user {
+            asking: while let problem = unsavedProblem() {
+                reasons.insert(problem)
+                switch ask(problem) {
+                case .tryAgain:
+                    told += flush()
+                case .quitAnyway:
+                    // One last write: the file may have come right while the
+                    // user was asked, or the answer came from a quit that
+                    // could not wait for one.
+                    told += flush()
+                    break asking
+                case .stay:
+                    // The clock goes on writing while the user is asked, and
+                    // a write may have landed since.
+                    return .stay(problem: unsavedProblem(), others: told.filter { !reasons.contains($0) })
+                }
             }
-            switch ask(problem) {
-            case .tryAgain:
-                continue writing
-            case .quitAnyway:
-                told.append(Self.lost)
-                break writing
-            case .stay:
-                // The clock goes on writing while the user is asked, and a
-                // write may have landed since.
-                return .stay(problem: unsavedProblem(), others: told.filter { $0 != problem })
-            }
+        }
+        if unsavedProblem() != nil {
+            told.append(Self.lost)
         }
         told.forEach(log)
         return .quit
