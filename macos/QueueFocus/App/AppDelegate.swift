@@ -97,13 +97,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         FlashPreview.schedule(FlashPreview.events(.standard), on: flash)
         #if DEBUG
         ShowAtLaunch.schedule(.standard, windows: windows, quickAdd: quickAdd, popover: { statusItem.showPopover() })
-        // `-changeSettingsAtLaunch YES`: a settings change made as the app
-        // starts and not yet written, for scripts/check-mac-quit.sh to quit on.
-        if UserDefaults.standard.bool(forKey: "changeSettingsAtLaunch") {
-            var settings = model.settings
-            settings.showTimer.toggle()
-            model.setSettings(settings)
-        }
+        changeSettingsOnSignal(model)
         #endif
         links.open { [weak self] in self?.follow($0) }
     }
@@ -208,6 +202,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // A button named Cancel answers Escape.
         alert.addButton(withTitle: "Cancel")
         alert.addButton(withTitle: "Quit Anyway").hasDestructiveAction = true
+        // A quit while this is up reaches the delegate, which lets the
+        // system's go ahead; AppKit would otherwise turn it down unasked.
+        alert.window.preventsApplicationTerminationWhenModal = false
         NSApp.activate()
         switch alert.runModal() {
         case .alertFirstButtonReturn: return .tryAgain
@@ -227,7 +224,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         signal(SIGTERM, SIG_IGN)
         let quit: @MainActor @Sendable () -> Void = { [weak self] in self?.quitForSignal() }
         let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global(qos: .userInitiated))
-        source.setEventHandler {
+        // Sendable, so it is not taken for main-actor code, which a check
+        // would stop on the queue it runs on.
+        source.setEventHandler { @Sendable in
             CFRunLoopPerformBlock(CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue) {
                 MainActor.assumeIsolated { quit() }
             }
@@ -236,6 +235,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         source.resume()
         terminationSignal = source
     }
+
+    #if DEBUG
+    private var settingsChange: DispatchSourceSignal?
+
+    /// Debug builds turn the timer's display over on SIGUSR1: a settings
+    /// change the writer has yet to write, made when a script says, for
+    /// scripts/check-mac-quit.sh to quit on.
+    private func changeSettingsOnSignal(_ model: QueueModel) {
+        signal(SIGUSR1, SIG_IGN)
+        let source = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: .main)
+        source.setEventHandler { @Sendable in
+            MainActor.assumeIsolated {
+                var settings = model.settings
+                settings.showTimer.toggle()
+                model.setSettings(settings)
+            }
+        }
+        source.resume()
+        settingsChange = source
+        log.notice("debug: SIGUSR1 changes a setting")
+    }
+    #endif
 
     private func quitForSignal() {
         quitBySignal = true

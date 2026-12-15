@@ -104,7 +104,7 @@ test-mac-ui:     ## the macOS app's UI tests; they drive the real menu bar, poin
 	scripts/build-mac-core.sh --archs $(MAC_ARCH) --if-changed
 	$(XCODETEST) -only-testing:QueueFocusUITests
 
-check-mac-quit: mac-app  ## a running Debug app: SIGTERM writes the settings and answers the quit alert; a refused copy leaves the login item
+check-mac-quit: mac-app  ## a running Debug app: SIGTERM writes the settings and answers the quit alert; a refused copy leaves the login item (CHECK_LOGOUT=1: a logout too)
 	scripts/check-mac-quit.sh
 
 release-mac:     ## the macOS release in dist/: universal, Developer ID, notarized, in a DMG
