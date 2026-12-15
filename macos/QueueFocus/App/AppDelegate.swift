@@ -85,7 +85,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.didReport = { problems in
             notices.report(problems)
         }
-        Hotkey.install { [weak self] in self?.perform($0) }
+        if Launch.installsHotkeys {
+            Hotkey.install { [weak self] in self?.perform($0) }
+        }
         model.didChange = { [weak self] in self?.modelDidChange() }
         modelDidChange()
         startTicking(model)
@@ -164,6 +166,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if askingAboutSettings && cause == .user {
             NSApp.abortModal()
             return .terminateCancel
+        }
+        if askingAboutSettings {
+            log.notice("the system's quit goes ahead while asking about the settings")
         }
         log.notice("quitting, asked by \(cause.rawValue, privacy: .public)")
         // Settings are written a moment after they change; this is the one
@@ -260,13 +265,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     #endif
 
     private func quitForSignal() {
-        quitBySignal = true
         if askingAboutSettings {
             log.notice("a signal answers the quit alert: quit anyway")
             NSApp.abortModal()
-        } else {
-            NSApp.terminate(nil)
+            return
         }
+        // Only for this quit: one AppKit turns down comes back here, and must
+        // not leave a later quit of the user's taken for a signal's.
+        quitBySignal = true
+        defer { quitBySignal = false }
+        NSApp.terminate(nil)
     }
 
     /// One tick a second, in every run loop mode so an open menu does not
@@ -306,6 +314,17 @@ enum Launch {
         UserDefaults.standard.bool(forKey: "allowSecondInstance")
     }
 
+    /// Debug builds started with `-skipHotkeys YES`, as scripts/check-mac-quit.sh
+    /// starts them, leave the global shortcuts alone: setting them up writes
+    /// any missing default to the defaults the user's own copy shares.
+    static var installsHotkeys: Bool {
+        #if DEBUG
+        !UserDefaults.standard.bool(forKey: "skipHotkeys")
+        #else
+        true
+        #endif
+    }
+
     /// A quit the system sends as the user logs out, restarts or shuts down
     /// says why; one from a menu, the Dock or a script does not.
     static var quitIsTheSystems: Bool {
@@ -338,6 +357,8 @@ enum Alerts {
         alert.messageText = message
         alert.informativeText = information
         alert.alertStyle = style
+        // A quit, a signal's or the system's, is not turned down for it.
+        alert.window.preventsApplicationTerminationWhenModal = false
         NSApp.activate()
         alert.runModal()
     }
