@@ -5,8 +5,11 @@ import os
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private(set) var model: QueueModel?
-    /// Launch at login, as the gear menu and Settings both show it.
-    let loginItem = LoginItem()
+    /// Launch at login, as the gear menu and Settings both show it. Read once
+    /// the launch is past its guards, and never by a copy that must leave the
+    /// user's login items alone.
+    let loginItem = LoginItem(service: LoginItem.service(unitTests: Launch.isRunningUnitTests,
+                                                         besideAnotherCopy: Launch.allowsSecondInstance))
     /// The one drag in progress, shared by the windows.
     let drag = DragState()
     /// The Queue and Board windows, for the global shortcuts and links.
@@ -55,6 +58,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let model = QueueModel(engine: engine)
         self.model = model
+        // This is the copy that runs: its login item can be read.
+        loginItem.refresh()
         IntentHost.model = model
         let statusItem = StatusItemController(model: model, loginItem: loginItem, windows: windows, display: display,
                                               defaults: .standard, quit: { NSApp.terminate(nil) })
@@ -134,8 +139,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         flash?.clear()
     }
 
-    /// System Settings can change the login item while the app is away.
+    /// System Settings can change the login item while the app is away. A
+    /// copy that stopped at a guard has no model, and must not read it.
     func applicationDidBecomeActive(_ notification: Notification) {
+        guard model != nil else { return }
         loginItem.refresh()
     }
 
@@ -181,12 +188,18 @@ enum Launch {
         ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
     }
 
+    /// Run beside the user's own copy, on data of its own, as the UI tests
+    /// and development builds run: `-allowSecondInstance YES`.
+    static var allowsSecondInstance: Bool {
+        UserDefaults.standard.bool(forKey: "allowSecondInstance")
+    }
+
     /// Two copies would be two engines rewriting one task file. LaunchServices
     /// stops a second launch of the same app bundle, but not of a second copy
     /// of it, such as a development build beside the installed one. UI tests
     /// use their own data and pass `-allowSecondInstance YES`.
     static var anotherInstanceIsRunning: Bool {
-        guard !UserDefaults.standard.bool(forKey: "allowSecondInstance"),
+        guard !allowsSecondInstance,
               let id = Bundle.main.bundleIdentifier
         else { return false }
         return NSRunningApplication.runningApplications(withBundleIdentifier: id)

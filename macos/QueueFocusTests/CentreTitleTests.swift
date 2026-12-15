@@ -1,5 +1,4 @@
 import AppKit
-import ServiceManagement
 import Testing
 @testable import QueueFocus
 
@@ -128,14 +127,6 @@ private func task(_ title: String, tag: TaskTag? = nil, paused: UInt64? = nil) -
         let empty = StatusTitle.make(current: nil, now: 0, showTimer: true, maxWidth: 200, measure: { Double($0.count) })
         #expect(StatusItemController.renderDot(empty, font: font, options: DisplayOptions(differentiateWithoutColor: true)).string == "●")
     }
-}
-
-/// Stands in for the system's login items, which a test leaves alone.
-@MainActor
-private final class NoLoginItems: LoginItemService {
-    let status = SMAppService.Status.notRegistered
-    func register() throws {}
-    func unregister() throws {}
 }
 
 /// Where the label goes, which a test can move.
