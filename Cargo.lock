@@ -1398,7 +1398,7 @@ dependencies = [
 
 [[package]]
 name = "qf-core"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "libc",
  "serde",
@@ -1409,7 +1409,7 @@ dependencies = [
 
 [[package]]
 name = "qf-ffi"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "qf-core",
  "qf-sync",
@@ -1418,7 +1418,7 @@ dependencies = [
 
 [[package]]
 name = "qf-sync"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "axum",
  "qf-core",
@@ -1431,7 +1431,7 @@ dependencies = [
 
 [[package]]
 name = "qf-sync-server"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "axum",
  "qf-core",
@@ -1444,7 +1444,7 @@ dependencies = [
 
 [[package]]
 name = "queue-focus"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "axum",
  "gio",
@@ -2297,7 +2297,7 @@ dependencies = [
 
 [[package]]
 name = "uniffi-bindgen"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "uniffi",
 ]

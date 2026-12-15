@@ -237,6 +237,18 @@ On a Mac, Queue Focus is an app in the menu bar. It runs on macOS 14 or newer, o
 
 ### Install on macOS
 
+With [Homebrew](https://brew.sh):
+
+```sh
+brew install --cask michalito/tap/queue-focus
+```
+
+The cask puts Queue Focus in Applications and `qf-sync` on the PATH. If Queue Focus is already in Applications, installed by hand, quit it and add `--force` to replace it; your tasks and settings are kept apart from the app and stay. `brew upgrade --cask queue-focus` updates it, quitting the app for the update; open it again if Homebrew does not. To uninstall, see [Uninstall on macOS](#uninstall-on-macos).
+
+The app is still not signed with a Developer ID or notarized. Homebrew checks the download against the checksum the cask records, which shows the file is the one published, not who published it, and the cask clears the quarantine flag, so macOS opens the app without asking.
+
+By hand:
+
 1. Download `QueueFocus-<version>.dmg` and `QueueFocus-<version>.dmg.sha256` from the GitHub release.
 
 2. Check the download:
@@ -256,7 +268,7 @@ The app is not yet signed with a Developer ID or notarized by Apple, so macOS ca
 
 macOS asks again for each new download. If it says the app is damaged, do not work around it: download it again and check the checksum.
 
-There is no automatic update yet. To update, quit Queue Focus and replace the app in Applications with the new one.
+There is no automatic update yet. To update by hand, quit Queue Focus and replace the app in Applications with the new one.
 
 ### First run on macOS
 
@@ -346,6 +358,8 @@ stay local. Linux installs the `qf-sync` setup utility; macOS bundles it at
 2. Quit Queue Focus from the same gear.
 3. Delete Queue Focus from Applications.
 4. To remove your tasks and settings too, delete `~/Library/Application Support/queue-focus` and run `defaults delete org.queuefocus.QueueFocus`.
+
+Installed with Homebrew, turn off Launch at Login, then run `brew uninstall --cask queue-focus`, which quits the app first; `--zap` deletes your tasks and settings too.
 
 ## Global shortcuts
 
@@ -715,6 +729,7 @@ A release goes:
 2. `DEVELOPER_TEAM=<team id> NOTARY_PROFILE=<profile> make release-mac`, or, without a Developer ID, `make release-mac-unsigned`. An unsigned release says in its notes how to open the app.
 3. The checks a machine cannot make: open the disk image on another Mac or account and start the app from Applications; start it once on an Intel Mac or under Rosetta; try the four shortcuts, a notification and its Undo, Launch at Login, and the Shortcuts actions; see that Get Info shows the version.
 4. Push the commit and the tag, then `gh release create v<version> --verify-tag dist/QueueFocus-<app version>.dmg dist/QueueFocus-<app version>.dmg.sha256 dist/QueueFocus-<app version>.dSYM.zip`, with the names `ls dist` shows. `--verify-tag` stops `gh` from making its own tag on another commit when the tag is not on GitHub.
+5. In michalito/homebrew-tap, set `version` and `sha256` in `Casks/queue-focus.rb` to the release's: the version the files in `dist/` are named by, and the checksum from the `.dmg.sha256` file. The cask's `url` builds both the tag and the file name from `version`, so a tag with `+` build metadata needs the tag written out in it.
 
 The GitHub workflows run `make check`, `make test`, `make test-ui`, and `make test-service` on Linux, in an Ubuntu 26.04 container for GTK 4.16 and libadwaita 1.6, and the engine, Swift, and app tests on Apple silicon and on Intel, with a release dry run. The macOS UI tests run when the workflow is started by hand; `make test-extension-shell` needs a GNOME session, and runs by hand.
 
