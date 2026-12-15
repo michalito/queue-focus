@@ -10,15 +10,17 @@
 #      control other apps (System Settings › Privacy & Security › Automation),
 #      which macOS asks for the first time.
 #   4. While the installed Queue Focus runs, a second copy it refuses leaves the
-#      user's login item alone. Quit the installed copy during the check and the
-#      copy started here is not refused: it takes the login item, and the script
-#      says so and how to take it back. Run it on a spare account to rule that out.
+#      user's login item alone. Should the installed copy quit between the
+#      script finding it running and the second copy deciding whether to run,
+#      the second copy is not refused: it takes the login item, and the script
+#      says so and how to take it back. A spare account keeps that away from
+#      the user's own login item.
 # Each copy it starts is a background job of this script, signalled only while
-# bash still lists it as running; nothing is looked up by name or path, and
-# the user's own copy is never signalled. (Bash could reap a copy between
-# listing it and signalling it, and macOS hand its process id to another
-# process in that instant; nothing here guards against that.) Checks 2 and 3
-# show the quit's alert for a few seconds.
+# bash still lists it as running; nothing is looked up by name or path. Bash
+# could reap a copy between listing it and signalling it, and macOS hand its
+# process id to another process, the user's own copy among them, in that
+# instant; nothing here guards against that. Checks 2 and 3 show the quit's
+# alert for a few seconds.
 set -u -o pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 2
 [ "$(uname)" = Darwin ] || { echo "check-mac-quit: macOS only" >&2; exit 2; }
@@ -26,11 +28,11 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 2
 app="$PWD/target/xcode/Build/Products/Debug/Queue Focus.app"
 exe="$app/Contents/MacOS/Queue Focus"
 installed="/Applications/Queue Focus.app"
+installed_url="file:///Applications/Queue%20Focus.app/"
 [ -x "$exe" ] || { echo "check-mac-quit: build it first: make mac-app" >&2; exit 2; }
 work=$(mktemp -d) || exit 2
 pid=
-failed_at=0
-logged_at=0
+changed_at=0
 status=
 cleanup() {
     local job
@@ -86,17 +88,12 @@ stop() {
     return 0
 }
 
-# Whether process $1 logs a line holding $2 within $3 seconds. awk reads all
+# Whether process $1 logs a line holding $2 within $3 seconds. grep reads all
 # the log, so `log` is not cut off mid-write and taken for a failure.
-# `logged_at` is when it logged it, in seconds since the epoch, from the
-# line's own time rather than when it was found.
 logs_within() {
-    local deadline=$((SECONDS + $3)) line
+    local deadline=$((SECONDS + $3))
     while :; do
-        line=$(log show --last 3m --style compact --predicate "processID == $1" 2>/dev/null |
-            awk -v want="$2" 'index($0, want) && !found { print; found = 1 }')
-        if [ -n "$line" ]; then
-            logged_at=$(date -j -f "%Y-%m-%d %H:%M:%S" "${line:0:19}" +%s 2>/dev/null) || logged_at=0
+        if log show --last 3m --style compact --predicate "processID == $1" 2>/dev/null | grep -F -- "$2" >/dev/null; then
             return 0
         fi
         [ "$SECONDS" -lt "$deadline" ] || return 1
@@ -143,7 +140,10 @@ apps() { osascript -l JavaScript "$work/apps.js" "$@" 2>&1; }
 
 # A Debug copy with a settings change it cannot write: once its engine has
 # read the settings, a folder takes the file's place, then the change is
-# made, and the copy's write of it fails. Sets `pid` and `data`.
+# made, and the copy's write of it fails. Sets `pid`, `data`, and
+# `changed_at`, the time just before the change was asked for: the write
+# failed after it, so the writer's next try, 30 seconds after the failure,
+# cannot come before `changed_at` plus 30.
 unwritten_change() {
     start "$1" -allowSecondInstance YES || return 1
     data="$work/$1/queue-focus"
@@ -155,25 +155,34 @@ unwritten_change() {
         echo "  could not block the settings file"
         return 1
     fi
+    changed_at=$SECONDS
     signal USR1 "$pid" || return 1
     if ! logs_within "$pid" "could not save" 15; then
         echo "  its write of the change did not fail"
         return 1
     fi
-    failed_at=$logged_at
 }
 
-# Make the settings file writable again for a quit to write it, only while
-# the writer still sits out its backoff (30 seconds from its failed write),
-# so that only the quit can write it.
+# Make the settings file writable again for a quit to write it, while the
+# writer still sits out its backoff, so that only the quit can write it.
 writable_for_the_quit() {
-    if [ "$failed_at" -eq 0 ] || [ $(($(date +%s) - failed_at)) -ge 20 ]; then
+    if [ $((SECONDS - changed_at)) -ge 20 ]; then
         echo "  too slow: the writer could have tried again by now"
         return 1
     fi
     rmdir "$data/settings.json" || return 1
     if [ -e "$data/settings.json" ]; then
         echo "  written before the quit"
+        return 1
+    fi
+}
+
+# Called just after the quit is sent, so that a stall on the way to it
+# counts: the quit was sent before the writer's next try could come.
+# Whole seconds, so 28 leaves a second either side.
+sent_in_time() {
+    if [ $((SECONDS - changed_at)) -ge 28 ]; then
+        echo "  too slow: the writer could have tried again before the quit"
         return 1
     fi
 }
@@ -196,7 +205,7 @@ user_quits() {
 
 # 1. SIGTERM, with the change unwritten and the file writable again before the
 # writer's next try: only the quit's own write can save it.
-if unwritten_change signal && writable_for_the_quit && signal TERM "$pid"; then
+if unwritten_change signal && writable_for_the_quit && signal TERM "$pid" && sent_in_time; then
     if ! exits_within "$pid" 10; then
         fail "SIGTERM: still running 10 s later"
     elif [ "$status" -ne 0 ]; then
@@ -215,7 +224,7 @@ stop "$pid"
 
 # 2. The user quits with the change unwritten, and the alert asks. The file
 # comes right, and SIGTERM answers the alert.
-if unwritten_change alert && user_quits "$pid" && writable_for_the_quit && signal TERM "$pid"; then
+if unwritten_change alert && user_quits "$pid" && writable_for_the_quit && signal TERM "$pid" && sent_in_time; then
     if ! exits_within "$pid" 10; then
         fail "SIGTERM during the alert: still running 10 s later"
     elif [ "$status" -ne 0 ]; then
@@ -239,6 +248,8 @@ elif unwritten_change logout && user_quits "$pid" && writable_for_the_quit && ru
     sent=$(apps "$pid" quit rlgo)
     if [ "$sent" != sent ]; then
         fail "a logout during the alert: the quit event was not sent: $sent"
+    elif ! sent_in_time; then
+        fail "a logout during the alert: sent too late to show the quit wrote"
     elif ! exits_within "$pid" 10; then
         fail "a logout during the alert: still running 10 s later"
     elif [ "$status" -ne 0 ]; then
@@ -259,9 +270,16 @@ stop "$pid"
 # installed copy runs, so the copy started here is refused. The whole of
 # each record sfltool lists for Queue Focus, generation and all, before and
 # after, whatever came of the copy: a record moved and moved back differs in
-# its generation.
+# its generation. Records stay apart, a blank line between them.
 login_item() {
-    sfltool dumpbtm 2>/dev/null | awk 'BEGIN { RS = "" } /[Qq]ueue ?[Ff]ocus|queuefocus/'
+    sfltool dumpbtm 2>/dev/null | awk 'BEGIN { RS = ""; ORS = "\n\n" } /[Qq]ueue ?[Ff]ocus|queuefocus/'
+}
+# Whether the records on standard input hold one for the installed copy, by
+# the URL sfltool gives it, whose disposition is enabled.
+enabled_at_installed() {
+    awk -v url="$installed_url" 'BEGIN { RS = "" }
+        index($0, url) && /Disposition: *\[enabled/ { found = 1 }
+        END { exit !found }'
 }
 before=$(login_item)
 running_installed=$(apps "$installed" count)
@@ -269,8 +287,8 @@ running_installed=$(apps "$installed" count)
 # be refused: it would run, and take the login item for itself.
 if ! [[ "$running_installed" =~ ^[1-9][0-9]*$ ]]; then
     skip "a refused copy and the login item: the installed Queue Focus is not known to be running ($running_installed)"
-elif ! awk -v path="$installed" 'BEGIN { RS = "" } index($0, path) && tolower($0) ~ /enabled/ { found = 1 } END { exit !found }' <<<"$before"; then
-    skip "a refused copy and the login item: sfltool shows no enabled login item at $installed"
+elif ! enabled_at_installed <<<"$before"; then
+    skip "a refused copy and the login item: sfltool shows no enabled login item at $installed_url"
 else
     start second
     refused=no
@@ -282,10 +300,11 @@ else
     if [ "$(login_item)" != "$before" ]; then
         fail "a second copy moved the login item"
         # The installed copy reads it again as it comes forward, which points
-        # it back; brought forward as it runs, never started.
+        # it back, under a new generation; brought forward as it runs, never
+        # started.
         apps "$installed" activate >/dev/null
         sleep 3
-        if [ "$(login_item)" = "$before" ]; then
+        if login_item | enabled_at_installed; then
             echo "  restored: the installed copy took it back"
         else
             echo "  NOT restored: open Queue Focus's Queue window once to take it back"
