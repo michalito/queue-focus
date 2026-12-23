@@ -3,6 +3,7 @@
 // actors, so it is tested on its own.
 
 export const PAUSE_GLYPH = '❚❚';
+const NO_TASKS = [];
 
 /** "12m" or "1h02" on the clock. */
 function elapsed(seconds) {
@@ -59,7 +60,8 @@ export function view({state, showTimer = true, completed = null, now}) {
         cardClock: time && (paused ? `${time} ${PAUSE_GLYPH}` : time),
         // Seconds until the clocks read differently; null if they never will.
         nextMinute: seconds === null || paused ? null : 60 - seconds % 60,
-        side: state?.side ?? [],
+        // The very list the state has, which tells one that did not change.
+        side: state?.side ?? NO_TASKS,
         focusAvailable: focusAvailable(sync),
         // The service's line for sync; an older service only has its message.
         syncLine: sync && (sync.summary ?? sync.message ?? ''),

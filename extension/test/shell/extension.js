@@ -104,8 +104,26 @@ export default class ShellTest extends Extension {
     /** Press and release over an actor, or what is under it there. */
     async _press(actor) {
         await this._point(actor);
-        this._mouse.notify_button(GLib.get_monotonic_time(), Clutter.BUTTON_PRIMARY, Clutter.ButtonState.PRESSED);
-        this._mouse.notify_button(GLib.get_monotonic_time(), Clutter.BUTTON_PRIMARY, Clutter.ButtonState.RELEASED);
+        this._mouseButton(Clutter.ButtonState.PRESSED);
+        this._mouseButton(Clutter.ButtonState.RELEASED);
+    }
+
+    _mouseButton(state) {
+        this._mouse.notify_button(GLib.get_monotonic_time(), Clutter.BUTTON_PRIMARY, state);
+    }
+
+    /**
+     * Press a control, let `change` come while it is held, and release it.
+     * `change` returns once what it did is shown.
+     */
+    async _hold(control, change) {
+        await this._point(control);
+        await this._wait(() => this._bar.usable(control), `"${control.label}" can be seen and used`);
+        this._mouseButton(Clutter.ButtonState.PRESSED);
+        await this._wait(() => control.pressed, 'the control is held');
+        await change();
+        this._mouseButton(Clutter.ButtonState.RELEASED);
+        await this._settle();
     }
 
     /** Press a control, once it can be seen and used with the pointer on it. */
@@ -172,6 +190,7 @@ export default class ShellTest extends Extension {
         await this._point(this._bar.titleLabel);
         await this._drafts();
         await this._steady();
+        await this._held();
         await this._menu();
         await this._widths();
         await this._shared();
@@ -270,6 +289,14 @@ export default class ShellTest extends Extension {
         check(!bar.sideCard('First').actions.contains(keys()), 'and to no other task');
         check(q.tasks.some(t => t.id === first), 'which is still there');
 
+        // The offer to undo runs out by itself, under someone typing.
+        await this._click(bar.sideCard('Third').done);
+        await this._wait(() => bar.undoText === 'Done · Third', 'undo is offered');
+        text.grab_key_focus();
+        text.set_selection(5, 8);
+        await this._wait(() => !bar.undo, 'the offer runs out');
+        check(selected() && bar.entry.contains(keys()), 'and leaves the selection');
+
         // The offer to undo ends with the service, which alone remembers it.
         bar.write('');
         await this._click(bar.sideCard('First').done);
@@ -289,6 +316,69 @@ export default class ShellTest extends Extension {
         await this._wait(() => bar.title === 'no task', 'the queue is empty');
         this._completeShortcut();
         await this._wait(() => bar.notices('Nothing in Now').length === 1, 'nothing to complete is told');
+    }
+
+    /**
+     * A press counts for what the button was for when it began. The buttons
+     * stay while another client changes what they are for, and a press let go
+     * after that must not reach a task the user never chose.
+     */
+    async _held() {
+        const {_bar: bar, _service: service} = this;
+        const q = service.queue;
+        const keys = () => global.stage.get_key_focus();
+        q.tasks = [];
+        q.add('Alpha', 'now');
+        for (const title of ['Bravo', 'Charlie']) q.add(title, 'next');
+        q.add('Side', 'side');
+        service.changed();
+        await this._wait(() => bar.title === 'Alpha', 'a queue to press on');
+        bar.open();
+        const asked = service.calls.length;
+        const next = title => async () => {
+            q.complete(q.current.id);
+            service.changed();
+            await this._wait(() => bar.cardTitle === title, 'another client completes the current task');
+        };
+        await this._hold(bar.done, next('Bravo'));
+        await this._hold(bar.pause, next('Charlie'));
+        await this._hold(bar.pause, async () => {
+            q.togglePause();
+            service.changed();
+            await this._wait(() => bar.pause.label === '▶ Resume', 'another client pauses');
+        });
+        check(service.calls.length === asked, `a press held through a change asks for nothing: ${JSON.stringify(service.calls.slice(asked))}`);
+
+        // The keyboard's Enter is as blind: it goes to the entry instead, but
+        // for a change of nothing but the button's own state.
+        bar.pause.grab_key_focus();
+        q.togglePause();
+        service.changed();
+        await this._wait(() => bar.pause.label.endsWith('Pause'), 'another client resumes');
+        check(bar.pause.contains(keys()), 'the same task keeps the key focus on its button');
+        const delta = q.add('Delta', 'next');
+        bar.done.grab_key_focus();
+        await next('Delta')();
+        check(bar.entry.contains(keys()), 'another task does not inherit the key focus on Done');
+
+        // A press that is let go in time is for the task it shows.
+        await this._click(bar.done);
+        await this._wait(() => bar.undoText === 'Done · Delta', 'Delta is completed');
+        const [{name, args}] = service.calls.slice(asked);
+        check(name === 'Complete' && args[0] === delta, 'by its id, not as whatever is current');
+
+        // The same holds for an offer to undo that another takes the place of.
+        await this._hold(bar.undo, async () => {
+            await this._completeOther('Side');
+        });
+        check(service.called('UndoComplete').length === 0, 'an offer pressed is not another one taken');
+        bar.close();
+    }
+
+    /** Complete a Side task from the menu's own button, the pointer being busy. */
+    async _completeOther(title) {
+        this._bar.sideCard(title).done.emit('clicked', 1);
+        await this._wait(() => this._bar.undoText === `Done · ${title}`, 'the next completion takes the offer over');
     }
 
     /** The focus card and Side with a populated queue, driven by pointer and actors. */
@@ -340,6 +430,7 @@ export default class ShellTest extends Extension {
         const adds = service.adds.length;
         bar.write('slow add @later', {enter: true});
         await this._wait(() => service.adds.length === adds + 1, 'slow add reaches the service');
+        check(service.adds.at(-1).text === 'slow add @later', 'with its marker');
         await this._click(bar.sideCard(ci).done);
         await this._wait(() => bar.undoText === `Done · ${ci}` && !bar.side.includes(ci),
             'completion during an add is shown, and offers undo');
@@ -403,6 +494,11 @@ export default class ShellTest extends Extension {
         await this._wait(() => bar.title === landlord && bar.notices('Done').length === 0,
             'undo takes the notification with the offer');
         bar.close();
+        this._completeShortcut();
+        await this._wait(() => bar.notices('Done').length === 1, 'completed once more');
+        bar.notices('Done')[0].actions[0].activate();
+        await this._wait(() => bar.title === landlord && bar.notices('Done').length === 0,
+            'the notification undoes it too');
     }
 
     /**
@@ -542,6 +638,18 @@ export default class ShellTest extends Extension {
         await this._wait(() => !bar.undo && bar.side.includes(longSide), 'the offer is taken');
         bar.close();
 
+        // A title that got shorter while the menu was closed leaves no width behind.
+        await show(long, [longSide]);
+        bar.open();
+        await this._settle();
+        check(menu.width > drawn, 'wide again');
+        bar.close();
+        await show('Fix login redirect loop', [ci]);
+        bar.open();
+        await this._settle();
+        check(menu.width === drawn, `opened again, the menu fits the short titles (${menu.width} vs ${drawn})`);
+        bar.close();
+
         await show(long, [ci]);
         q.add('Short next task', 'next');
         service.changed();
@@ -595,6 +703,14 @@ export default class ShellTest extends Extension {
         service.changed();
         await this._wait(() => bar.side.includes('arrived meanwhile') && bar.cardClock === '5m',
             'a waiting draft does not hold the menu still');
+        for (const [name, control] of Object.entries({
+            Done: bar.done, Pause: bar.pause, promote: bar.sideCard('arrived meanwhile').promote,
+        })) check(!control.reactive && !control.can_focus, `${name} is off while Now cannot change`);
+        check(bar.sideCard('arrived meanwhile').done.reactive, 'a Side task can still be completed');
+        // The clock goes on by itself.
+        q.current.started_at = unixNow() - 5 * 60 - 58;
+        service.changed();
+        await this._wait(() => bar.cardClock === '6m', 'and the clock passes its minute');
         // Deliberately omit CommandSettled: durable status is sufficient.
         service.syncChanged({last_focus_settlement: refused(command('1'))});
         await this._wait(() => !bar.locked, 'rejection releases pending draft');
@@ -688,7 +804,21 @@ export default class ShellTest extends Extension {
         await this._settle();
         service.syncChanged({last_focus_settlement: refused(command('7'))});
         await this._enabled(true);
-        await this._wait(() => bar.notices(`Could not add “${late}”`).length === 1, 'the late-named refusal is told');
+        await this._wait(() => bar.notices('Shared task was not added').length === 1, 'the late-named refusal is told');
+        bar.open();
+        check(bar.draft === late && !bar.locked, 'and the draft is there to try again');
+
+        // Unlocked while the server still has it, the draft waits as before.
+        await submit(command('d'));
+        await this._enabled(false);
+        await this._enabled(true);
+        bar.open();
+        check(bar.draft === late && bar.locked, 'a draft that waits is kept across the lock');
+        service.syncChanged({last_focus_settlement: applied(command('d'))});
+        await this._wait(() => !bar.isOpen, 'its receipt settles it');
+        bar.open();
+        check(bar.draft === '', 'and clears it');
+        bar.close();
 
         // A shortcut the server cannot take now is refused in the service's
         // words, rather than doing nothing.
@@ -768,6 +898,17 @@ export default class ShellTest extends Extension {
         done()[0].destroy();
         service.syncChanged({...offer(second, 0), undo: null});
         await this._settle();
+        // The receipt can come while the server withholds its offer, as when
+        // the connection drops: the completion is told when the offer stands.
+        const lateOffer = command('e');
+        await complete(lateOffer);
+        service.syncChanged({...offer(lateOffer, 8), undo: null, state: 'offline', focus_available: false});
+        await this._settle();
+        check(done().length === 0, 'nothing to offer yet');
+        service.syncChanged(offer(lateOffer, 5));
+        await this._wait(() => done().length === 1, 'the offer is told once it stands');
+        service.syncChanged();
+        await this._wait(() => done().length === 0, 'and goes');
         // One made in the app's own window is not told here.
         service.syncChanged(offer(elsewhere, 8));
         await this._settle();

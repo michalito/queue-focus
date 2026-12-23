@@ -94,6 +94,7 @@ test('a change sent before the screen locked is told by the indicator that comes
     focus.sent('promote', 'make it current');
     focus.sent('add', 'add a draft');
     focus.detach();
+    assert.deepEqual(focus.untold, ['make it current', 'add a draft']);
     // Decided while nobody listened, kept in the status the next one reads.
     focus.attach({
         settled: (what, settlement) => told.push(['second', what, settlement.outcome.status]),
@@ -134,6 +135,7 @@ test('a receipt that settles a change while nobody tells is told by whoever come
     focus.detach();
     focus.sent('late', {doing: 'make it current'});
     assert.deepEqual(told, []);
+    assert.deepEqual(focus.untold, [{doing: 'make it current'}], 'settled, and still to be told');
     focus.attach({settled: (what, s) => told.push(['second', what, s.outcome.status]), lost: () => {}});
     focus.status(status(refused('late')));
     assert.deepEqual(told, [['second', {doing: 'make it current'}, 'rejected']]);

@@ -213,7 +213,8 @@ export class Service {
     answerAdd(index, command = null) {
         const {text: draft, bucket, invocation} = this.adds[index];
         const [, bang, title, marker] = draft.match(/^(!?)(.*?)(?: @(next|later|side))?$/);
-        const target = bang ? 'now' : marker || bucket || (this.queue.current ? 'next' : 'now');
+        // Only a queue of this device's own puts a task in an empty Now unasked.
+        const target = bang ? 'now' : marker || bucket || (this.queue.current || this.sync ? 'next' : 'now');
         if (command) {
             if (!this.sync || !bang) throw new Error(`"${draft}" is not for the server to decide`);
             invocation.return_dbus_error('org.queuefocus.Error.Pending', pendingMessage(command));

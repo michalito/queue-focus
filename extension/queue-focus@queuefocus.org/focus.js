@@ -37,6 +37,11 @@ export class FocusCommands {
         this._observers = null;
     }
 
+    /** What each change sent and not yet told of was, for whoever comes next. */
+    get untold() {
+        return [...this._waiting.values(), ...this._untold.map(([what]) => what)];
+    }
+
     /**
      * Wait on `command`, sent for `what`. The receipt may have come before
      * the answer that named the command, so the last status is asked too.

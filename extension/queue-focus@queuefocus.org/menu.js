@@ -97,19 +97,23 @@ class SideCard {
 
 export class QueueMenu {
     /**
-     * Fill `popup`, the panel button's menu. `asks` is told what the user
-     * asked for: `completeCurrent()`, `togglePause()`, `undo(id)`,
-     * `promote(task)`, `complete(task)`, `add(draft)`, `show(view)` and
-     * `start()`.
+     * Fill `popup`, the panel button's menu, with `draft` in its entry. `asks`
+     * is told what the user asked for: `complete(task)`, `promote(task)`,
+     * `togglePause()`, `undo(id)`, `add(draft)`, `show(view)` and `start()`.
      */
-    constructor(popup, asks) {
+    constructor(popup, asks, draft = '') {
         this._popup = popup;
         this._asks = asks;
-        // Side task id → its card.
+        // What the menu shows: the current task, the id of the one that can be
+        // undone, and Side's tasks, with a card for each id.
+        this._task = null;
+        this._undoId = null;
+        this._sideTasks = null;
+        this._sideAvailable = null;
         this._cards = new Map();
         this._focusId = 0;
         this._left = this._focusColumn();
-        this._right = this._queueColumn();
+        this._right = this._queueColumn(draft);
         // The width each column is held to while the menu is open.
         this._floors = new Map();
         this._content = row('qf-columns', [this._left, this._right], {x_expand: true});
@@ -121,15 +125,27 @@ export class QueueMenu {
     }
 
     /**
-     * Draw `view`. `adding` is whether the draft was sent and its task is not
-     * in yet: it is kept as it is until then, and cannot be sent again.
+     * Draw `view`, for a menu that is open. `adding` is whether the draft was
+     * sent and its task is not in yet: it is kept as it is until then, and
+     * cannot be sent again.
      */
     update(view, adding) {
+        const {task, accent, paused, focusAvailable, undo} = view;
         const keys = global.stage.get_key_focus();
         const focused = !!keys && this._content.contains(keys);
         this._holdWidths();
 
-        const {task, accent, paused, focusAvailable, undo} = view;
+        // These buttons stay while what they act on changes. A press that
+        // began before the change was for what they showed then: let go of it,
+        // or it would land on a task the user never chose.
+        const otherTask = task?.id !== this._task?.id;
+        const otherUndo = (undo?.id ?? null) !== this._undoId;
+        if (otherTask) this._done.fake_release();
+        if (otherTask || paused !== !!this._task?.paused_at) this._pause.fake_release();
+        if (otherUndo) this._undoButton.fake_release();
+        this._task = task;
+        this._undoId = undo?.id ?? null;
+
         this._card.style_class = `qf-card qf-accent-${accent}`;
         showTag(this._cardTag, task?.tag);
         this._cardPaused.visible = paused;
@@ -151,7 +167,6 @@ export class QueueMenu {
 
         this._undoRow.visible = !!undo;
         this._undoText.text = undo ? `Done · ${undo.title}` : '';
-        this._undoId = undo?.id ?? null;
 
         this._syncLine.visible = view.syncLine !== null;
         this._syncLine.text = view.syncLine ?? '';
@@ -162,13 +177,16 @@ export class QueueMenu {
         this._list.visible = view.running;
         this._updateSide(view.side, focusAvailable);
 
-        // What had key focus went away with its task or its offer: the entry
-        // takes it, and never a button that would act on something else.
+        // Key focus is on a button for the sake of its task or its offer too:
+        // when that goes the entry takes it, and never a button that would
+        // act on another.
         const now = global.stage.get_key_focus();
-        if (focused && !(now && this._content.contains(now))) this._entry.grab_key_focus();
+        const on = part => !!now && part.contains(now);
+        if (focused && (!on(this._content) || (otherTask && on(this._actions)) || (otherUndo && on(this._undoRow))))
+            this._entry.grab_key_focus();
     }
 
-    /** The menu was opened: fit what it holds, and take what is typed. */
+    /** The menu was opened and drawn: fit what it holds, and take what is typed. */
     opened() {
         for (const col of [this._left, this._right]) col.style = null;
         this._floors.clear();
@@ -240,7 +258,7 @@ export class QueueMenu {
 
     /** Left: the current task as a card, its actions, and the view buttons. */
     _focusColumn() {
-        this._done = button('✓ Done', 'qf-btn qf-primary', () => this._asks.completeCurrent(), {x_expand: true});
+        this._done = button('✓ Done', 'qf-btn qf-primary', () => this._asks.complete(this._task), {x_expand: true});
         this._pause = button('', 'qf-btn qf-secondary', () => this._asks.togglePause(), {x_expand: true});
         this._actions = row('qf-actions', [this._done, this._pause]);
         this._start = button('Start the service', 'qf-btn qf-secondary', () => this._asks.start());
@@ -251,10 +269,8 @@ export class QueueMenu {
         // Both requests are forced together: on its own either could
         // cross the text's, which the shell does not survive.
         this._undoText = oneLine(label('', 'qf-undo-text', {x_expand: true, min_width: 0, natural_width: 0}));
-        this._undoRow = row('qf-undo', [
-            this._undoText,
-            button('↶ Undo', 'qf-undo-btn', () => this._asks.undo(this._undoId)),
-        ]);
+        this._undoButton = button('↶ Undo', 'qf-undo-btn', () => this._asks.undo(this._undoId));
+        this._undoRow = row('qf-undo', [this._undoText, this._undoButton]);
 
         this._syncLine = label('', 'qf-sync-status', {x_expand: true});
         this._syncLine.clutter_text.line_wrap = true;
@@ -291,8 +307,9 @@ export class QueueMenu {
     }
 
     /** Right: the quick-add entry, then Side. */
-    _queueColumn() {
+    _queueColumn(draft) {
         this._entry = new St.Entry({
+            text: draft,
             hint_text: 'Add…  !now  #w #p  @later @side',
             x_expand: true,
             style_class: 'qf-entry',
@@ -318,6 +335,11 @@ export class QueueMenu {
 
     /** One card for each task, in order; a task that stays keeps its card. */
     _updateSide(tasks, focusAvailable) {
+        // The minute and the sync status pass without a change to Side, which
+        // can hold a great many tasks.
+        if (tasks === this._sideTasks && focusAvailable === this._sideAvailable) return;
+        this._sideTasks = tasks;
+        this._sideAvailable = focusAvailable;
         const gone = new Set(this._cards.keys());
         for (const [i, task] of tasks.entries()) {
             gone.delete(task.id);
