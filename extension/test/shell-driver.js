@@ -290,7 +290,9 @@ export default class ShellTest extends Extension {
         // Start the actual extension only after the fixture owns its bus name.
         global.settings.set_strv('enabled-extensions', [this.uuid, UUID]);
         await this._wait(() => Main.panel.statusArea[UUID]?._state, 'indicator reads fixture');
-        // A fresh Shell can start in Overview, which captures panel presses.
+        // A fresh Shell starts in Overview, which captures panel presses. Until
+        // its startup animation is over it ignores a request to hide.
+        await this._wait(() => !Main.layoutManager._startingUp, 'the shell has started');
         Main.overview.hide();
         await this._wait(() => !Main.overview.visible, 'desktop is ready for pointer interaction');
         const indicator = Main.panel.statusArea[UUID];
