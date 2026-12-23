@@ -9,11 +9,14 @@ export class FocusCommands {
     /**
      * `observers.settled(what, settlement)` is told each command's receipt;
      * `observers.lost(what)` is told of a command whose receipt can no longer
-     * be known. Commands outlive whoever tells of them: see `detach`.
+     * be known. `what` is what the sender gave with the command, to tell of it
+     * by. Commands outlive whoever tells of them, so it holds nothing that
+     * goes with an indicator: see `detach`.
      */
     constructor(observers = null) {
         this._observers = observers;
         this._waiting = new Map();
+        this._lastSync = null;
         this._reconnected = false;
         // Receipts that came with nobody to tell, kept for whoever comes next.
         this._untold = [];
@@ -29,23 +32,18 @@ export class FocusCommands {
         this._reconnected = true;
     }
 
-    /**
-     * Keep waiting with nobody to tell, each command's `what` made over by
-     * `keep`: whoever told of them is going, and takes its actors with it.
-     */
-    detach(keep) {
-        for (const [command, what] of this._waiting) this._waiting.set(command, keep(what));
+    /** Keep waiting with nobody to tell: whoever told of them is going. */
+    detach() {
         this._observers = null;
     }
 
     /**
      * Wait on `command`, sent for `what`. The receipt may have come before
-     * the answer that named the command, so the status in hand is asked too:
-     * the latest seen, unless one is given.
+     * the answer that named the command, so the last status is asked too.
      */
-    sent(command, what, sync = this._lastSync) {
+    sent(command, what) {
         this._waiting.set(command, what);
-        if (sync?.last_focus_settlement) this.settle(sync.last_focus_settlement);
+        this.settle(this._lastSync?.last_focus_settlement);
     }
 
     /** A receipt: the first for a command sent from here settles it. */
@@ -58,13 +56,13 @@ export class FocusCommands {
     }
 
     /**
-     * The sync status. Its last receipt settles a command whose event was
-     * missed. The first status from a service that took over says what it
-     * still waits on, and a command it neither waits on nor last decided was
-     * decided unseen, and another receipt has taken its place since.
+     * The sync status, null when the queue is not shared. Its last receipt
+     * settles a command whose event was missed. The first status from a
+     * service that took over says what it still waits on, and a command it
+     * neither waits on nor last decided was decided unseen, and another
+     * receipt has taken its place since.
      */
     status(sync) {
-        if (!sync) return;
         // Asked again by a command named after this, whose answer came late.
         this._lastSync = sync;
         // A status comes to whoever is telling now, who tells what was
@@ -72,13 +70,22 @@ export class FocusCommands {
         if (this._observers) {
             for (const [what, settlement] of this._untold.splice(0)) this._observers.settled(what, settlement);
         }
-        if (sync.last_focus_settlement) this.settle(sync.last_focus_settlement);
+        if (!sync) {
+            // The device left the shared queue: no receipt will ever come.
+            this._lose();
+            return;
+        }
+        this.settle(sync.last_focus_settlement);
         if (!this._reconnected) return;
         this._reconnected = false;
         // A service older than this extension does not say what it waits on.
-        if (!('focus_command' in sync)) return;
+        if ('focus_command' in sync) this._lose(sync.focus_command);
+    }
+
+    /** Let go of every command but the one the service still waits on. */
+    _lose(waitedOn = null) {
         for (const [command, what] of [...this._waiting]) {
-            if (command === sync.focus_command) continue;
+            if (command === waitedOn) continue;
             this._waiting.delete(command);
             this._observers?.lost(what);
         }

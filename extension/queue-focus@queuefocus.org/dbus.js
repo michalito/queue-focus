@@ -2,6 +2,7 @@
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import {QueueConnection} from './connection.js';
+import * as timers from './timers.js';
 
 const BUS_NAME = 'org.queuefocus.QueueFocus';
 const OBJ_PATH = '/org/queuefocus/QueueFocus';
@@ -55,14 +56,9 @@ class DBusRuntime {
         }
     }
 
-    schedule(delay, callback) {
-        return GLib.timeout_add(GLib.PRIORITY_DEFAULT, delay, () => {
-            callback();
-            return GLib.SOURCE_REMOVE;
-        });
-    }
+    schedule(delay, callback) { return timers.schedule(delay, callback); }
 
-    cancel(id) { GLib.source_remove(id); }
+    cancel(id) { timers.cancel(id); }
 
     isUnavailable(error) {
         return error.matches?.(Gio.DBusError, Gio.DBusError.SERVICE_UNKNOWN) ?? false;

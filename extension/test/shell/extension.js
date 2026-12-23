@@ -111,7 +111,7 @@ export default class ShellTest extends Extension {
     /** Press a control, once it can be seen and used with the pointer on it. */
     async _click(control) {
         await this._point(control);
-        await this._wait(() => this._bar.usable(control), 'what is pressed can be seen and used');
+        await this._wait(() => this._bar.usable(control), `"${control.label ?? control.style_class}" can be seen and used`);
         await this._press(control);
     }
 
@@ -167,11 +167,17 @@ export default class ShellTest extends Extension {
         await this._wait(() => !Main.layoutManager._startingUp, 'the shell has started');
         Main.overview.hide();
         await this._wait(() => !Main.overview.visible, 'desktop is ready for pointer interaction');
+        // A new pointer comes in from the corner, over Activities, which takes
+        // an open menu's place as in any menu bar: bring it in before one is.
+        await this._point(this._bar.titleLabel);
         await this._drafts();
+        await this._steady();
         await this._menu();
         await this._widths();
         await this._shared();
+        await this._sharedUndo();
         await this._flashes();
+        await this._offWhileOpen();
     }
 
     /** What is typed survives the service going away, and is sent only once. */
@@ -216,6 +222,73 @@ export default class ShellTest extends Extension {
         service.answerAdd(2);
         await this._enabled(true);
         check(service.adds.length === 3, 'no automatic add replay');
+    }
+
+    /** What the user has in hand stays as it is while the queue changes under it. */
+    async _steady() {
+        const {_bar: bar, _service: service} = this;
+        const q = service.queue;
+        const keys = () => global.stage.get_key_focus();
+        q.tasks = [];
+        q.add('Current', 'now', 'work');
+        const first = q.add('First', 'side'), second = q.add('Second', 'side');
+        service.changed();
+        bar.open();
+        await this._wait(() => bar.side.join() === 'First,Second' && bar.entry.contains(keys()),
+            'an opened menu takes what is typed');
+
+        // The caret and the selection, when another client changes the queue.
+        const text = bar.entry.clutter_text;
+        bar.write('hello world');
+        text.set_selection(5, 8);
+        const selected = () => text.get_selection() === ' wo';
+        check(selected(), 'part of the draft is selected');
+        q.add('Third', 'side');
+        service.changed();
+        await this._wait(() => bar.side.length === 3, 'the change is shown');
+        await this._settle();
+        check(selected() && bar.entry.contains(keys()), 'the selection stays through another client\'s change');
+
+        // Cards follow their tasks: the pointer's stays revealed as it moves,
+        // and key focus stays on the button of the task it was on.
+        const {card, done, actions} = bar.sideCard('Second');
+        done.grab_key_focus();
+        await this._wait(() => actions.opacity === 255, 'key focus reveals the actions');
+        q.tasks = [q.current, ...['Third', 'Second', 'First'].map(title => q.tasks.find(t => t.title === title))];
+        service.changed();
+        await this._wait(() => bar.side.join() === 'Third,Second,First', 'the new order is shown');
+        check(bar.sideCard('Second').card === card && keys() === done, 'key focus stays with its task');
+        q.tasks.find(t => t.id === second).title = 'Second, renamed';
+        service.changed();
+        await this._wait(() => bar.side.join() === 'Third,Second, renamed,First', 'the new title is shown');
+        // When that task goes, the entry has the keys: the next Enter must
+        // not complete the task that took its place.
+        q.complete(second);
+        service.changed();
+        await this._wait(() => bar.side.join() === 'Third,First', 'the task leaves');
+        check(bar.entry.contains(keys()), 'key focus goes to the entry');
+        check(!bar.sideCard('First').actions.contains(keys()), 'and to no other task');
+        check(q.tasks.some(t => t.id === first), 'which is still there');
+
+        // The offer to undo ends with the service, which alone remembers it.
+        bar.write('');
+        await this._click(bar.sideCard('First').done);
+        await this._wait(() => bar.undoText === 'Done · First', 'undo is offered');
+        service.stop();
+        await this._wait(() => bar.start, 'the service is gone');
+        check(!bar.undo, 'and the offer with it');
+        await service.start();
+        await this._wait(() => !bar.start, 'the service is back');
+        check(!bar.undo, 'without the offer');
+        bar.close();
+
+        // A shortcut with nothing to complete says so, and one that is
+        // refused says why: there is no menu open to show it.
+        q.tasks = [];
+        service.changed();
+        await this._wait(() => bar.title === 'no task', 'the queue is empty');
+        this._completeShortcut();
+        await this._wait(() => bar.notices('Nothing in Now').length === 1, 'nothing to complete is told');
     }
 
     /** The focus card and Side with a populated queue, driven by pointer and actors. */
@@ -268,10 +341,10 @@ export default class ShellTest extends Extension {
         bar.write('slow add @later', {enter: true});
         await this._wait(() => service.adds.length === adds + 1, 'slow add reaches the service');
         await this._click(bar.sideCard(ci).done);
-        await this._wait(() => bar.undo || bar.notices('Done').length === 1, 'completion during an add offers undo');
+        await this._wait(() => bar.undoText === `Done · ${ci}` && !bar.side.includes(ci),
+            'completion during an add is shown, and offers undo');
         check(bar.draft === 'slow add @later', 'and leaves the draft');
-        if (bar.undo) await this._click(bar.undo);
-        else bar.notices('Done')[0].actions[0].activate();
+        await this._click(bar.undo);
         await this._wait(() => service.called('UndoComplete').length === 1 && q.list('side').length === 2,
             'undo during an add reaches the service');
         await this._settle();
@@ -516,6 +589,12 @@ export default class ShellTest extends Extension {
         bar.close();
         bar.open();
         check(bar.locked && bar.draft === draft, 'pending draft survives closing and reopening');
+        // The menu goes on showing the queue while the draft waits.
+        q.current.started_at = unixNow() - 5 * 60;
+        q.add('arrived meanwhile', 'side');
+        service.changed();
+        await this._wait(() => bar.side.includes('arrived meanwhile') && bar.cardClock === '5m',
+            'a waiting draft does not hold the menu still');
         // Deliberately omit CommandSettled: durable status is sufficient.
         service.syncChanged({last_focus_settlement: refused(command('1'))});
         await this._wait(() => !bar.locked, 'rejection releases pending draft');
@@ -611,11 +690,113 @@ export default class ShellTest extends Extension {
         await this._enabled(true);
         await this._wait(() => bar.notices(`Could not add “${late}”`).length === 1, 'the late-named refusal is told');
 
+        // A shortcut the server cannot take now is refused in the service's
+        // words, rather than doing nothing.
+        const wait = 'wait for sync before changing Now or the timer';
+        service.syncChanged({state: 'offline', focus_available: false});
+        await this._settle();
+        service.failing.set('CompleteCurrent', wait);
+        this._completeShortcut();
+        await this._wait(() => bar.notices(wait).length === 1, 'a shortcut that cannot be taken says why');
+        service.failing.clear();
+        service.syncChanged();
+
+        // The device leaves the shared queue while a draft waits: no receipt
+        // will come, so the draft is given back.
+        bar.open();
+        await this._settle();
+        bar.write('!never decided');
+        await submit(command('9'));
         service.sync = undefined;
         service.changed();
-        bar.open();
         await this._wait(() => bar.syncLine === null, 'the queue is standalone again');
+        await this._wait(() => !bar.locked, 'a draft no receipt can come for is given back');
+        check(bar.draft === '!never decided', 'as it was');
+        check(bar.notices('Could not confirm: add “!never decided”').length === 1, 'and that is told');
+        bar.write('');
         bar.close();
+    }
+
+    /** The server's offer to undo is shown for as long as the status carries it. */
+    async _sharedUndo() {
+        const {_bar: bar, _service: service} = this;
+        const q = service.queue;
+        q.tasks = [];
+        q.add('Shared current', 'now');
+        service.syncChanged();
+        service.changed();
+        await this._wait(() => bar.title === 'Shared current', 'a shared queue');
+        const done = () => bar.notices('Done');
+        const offer = (id, remaining) =>
+            ({undo: {command: id, task: q.current.id, title: 'Shared current', remaining}, last_focus_settlement: applied(id)});
+        const complete = async id => {
+            service.pending.set('CompleteCurrent', id);
+            this._completeShortcut();
+            await this._wait(() => bar.notices('Sent, waiting for confirmation').length === 1, 'the completion is sent');
+            service.pending.clear();
+            service.syncWaiting(id);
+        };
+        const first = command('a'), second = command('b'), elsewhere = command('c');
+        await complete(first);
+        service.syncChanged(offer(first, 8));
+        await this._wait(() => done().length === 1, 'an applied completion offers undo');
+        check(done()[0].body === 'Shared current', 'naming the task');
+        check(bar.notices('Sent, waiting for confirmation').length === 0, 'in place of the sent notice');
+
+        // Another change withholds the offer until the server has it. The
+        // completion is not told a second time when the offer comes back.
+        service.syncChanged({...offer(first, 7), undo: null, pending: 1, focus_available: false});
+        await this._wait(() => done().length === 0, 'the notification goes with the offer');
+        service.syncChanged(offer(first, 6));
+        await this._settle();
+        check(done().length === 0, 'the completion is told once');
+        bar.open();
+        await this._wait(() => bar.undoText === 'Done · Shared current', 'the menu has the offer back');
+        // An ordinary add leaves the server's offer to the server.
+        const adds = service.adds.length;
+        bar.write('plain @later', {enter: true});
+        await this._wait(() => service.adds.length === adds + 1, 'an ordinary add');
+        service.answerAdd(adds);
+        await this._wait(() => !bar.isOpen, 'is added at once');
+        await this._settle();
+        check(done().length === 0, 'and the completion is still told once');
+
+        // The user takes the notification down before the offer ends.
+        await complete(second);
+        service.syncChanged(offer(second, 8));
+        await this._wait(() => done().length === 1, 'the next completion is offered');
+        done()[0].destroy();
+        service.syncChanged({...offer(second, 0), undo: null});
+        await this._settle();
+        // One made in the app's own window is not told here.
+        service.syncChanged(offer(elsewhere, 8));
+        await this._settle();
+        check(done().length === 0, 'a completion made elsewhere is not told');
+        bar.open();
+        await this._wait(() => bar.undo, 'but can be undone from the menu');
+        bar.close();
+        service.sync = undefined;
+        service.changed();
+        await this._settle();
+    }
+
+    /**
+     * The extension is turned off with its menu open just before the clock's
+     * next minute: the closing menu must not leave a timer behind, which would
+     * log an error once it reached the actors that went with it.
+     */
+    async _offWhileOpen() {
+        const {_bar: bar, _service: service} = this;
+        service.queue.tasks = [];
+        service.queue.add('Clocked', 'now');
+        service.queue.current.started_at = unixNow() - 57;
+        service.changeSettings({show_timer: true});
+        service.changed();
+        await this._wait(() => bar.clock === '0m', 'the clock is shown');
+        bar.open();
+        await this._enabled(false);
+        await this._settle(4000);
+        await this._enabled(true);
     }
 
     /** Real compositor actors and timers, across both animation preferences. */

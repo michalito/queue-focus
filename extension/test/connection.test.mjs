@@ -45,7 +45,7 @@ const snapshot = title => ({current: {id: 1, title}, now: [], side: [], next: []
 function setup(owner = ':1.10') {
     const runtime = new Runtime();
     runtime.owner = owner;
-    const seen = {state: [], settings: [], flash: [], warning: [], status: [], settled: []};
+    const seen = {state: [], settings: [], flash: [], warning: [], settled: []};
     const connection = new QueueConnection(runtime, Object.fromEntries(
         Object.keys(seen).map(key => [key, value => seen[key].push(value)])));
     runtime.events.ready(null);
@@ -78,14 +78,20 @@ test('initial snapshots and live signals reach observers', () => {
     assert.deepEqual(seen.warning, ['saved, but not crash-safe']);
 });
 
-test('sync status supersedes an older state read without losing the queue', () => {
+test('a sync status is told in the state it belongs to, and supersedes an older read', () => {
     const {runtime, seen} = setup();
     const sync = {state: 'online', pending: 1, focus_command: 'command'};
     runtime.signal('SyncStatusChanged', sync);
     runtime.reply('GetState', {...snapshot('queue'), sync: {state: 'offline', pending: 0}});
     assert.equal(seen.state.at(-1).current.title, 'queue');
     assert.deepEqual(seen.state.at(-1).sync, sync);
-    assert.deepEqual(seen.status, [sync]);
+    assert.equal(seen.state.length, 1, 'a status alone, before any queue, is no state');
+    // A status after that comes with the queue it leaves as it was.
+    const synced = {state: 'online', pending: 0, focus_command: null};
+    runtime.signal('SyncStatusChanged', synced);
+    assert.equal(seen.state.at(-1).current.title, 'queue');
+    assert.deepEqual(seen.state.at(-1).sync, synced);
+    assert.deepEqual(seen.state.at(-2).sync, sync, 'the state told before is left alone');
     const settled = {command: 'command', outcome: {status: 'applied', revision: 3}};
     runtime.signal('CommandSettled', settled, ':old-owner');
     assert.deepEqual(seen.settled, []);
