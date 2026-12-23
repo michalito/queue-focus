@@ -22,7 +22,7 @@ EXTENSIONS="$XDG_DATA_HOME/gnome-shell/extensions"
 mkdir -p "$EXTENSIONS/$DRIVER"
 cp -a "$ROOT/extension/$UUID" "$EXTENSIONS/$UUID"
 glib-compile-schemas --strict "$EXTENSIONS/$UUID/schemas"
-cp "$ROOT/extension/test/shell-driver.js" "$EXTENSIONS/$DRIVER/extension.js"
+cp "$ROOT"/extension/test/shell/*.js "$EXTENSIONS/$DRIVER/"
 python3 - "$EXTENSIONS/$UUID/metadata.json" "$EXTENSIONS/$DRIVER/metadata.json" <<'PY'
 import json, sys
 source = json.load(open(sys.argv[1]))
