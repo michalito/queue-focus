@@ -61,6 +61,8 @@ export class FocusCommands {
     sentLate(command, what) {
         this._observers?.adopted(what);
         this.sent(command, what);
+        // The status that would have let go of it may have come already.
+        if (this._observers && !this._reconnected) this._reconcile();
     }
 
     /** A receipt: the first for a command sent from here settles it. */
@@ -100,23 +102,21 @@ export class FocusCommands {
         if (this._observers) {
             for (const [what, settlement] of this._untold.splice(0)) this._tell(what, settlement);
         }
-        if (!sync) {
-            // The device left the shared queue: no receipt will ever come.
-            this._lose();
-            return;
-        }
-        this.settle(sync.last_focus_settlement);
+        this.settle(sync?.last_focus_settlement);
         this._offer();
-        if (!this._reconnected) return;
+        if (sync && !this._reconnected) return;
         this._reconnected = false;
-        // A service older than this extension does not say what it waits on.
-        if ('focus_command' in sync) this._lose(sync.focus_command);
+        this._reconcile();
     }
 
     /** Let go of every command but the one the service still waits on. */
-    _lose(waitedOn = null) {
+    _reconcile() {
+        // A device that left the shared queue waits on nothing: no receipt
+        // will ever come. A service older than this extension does not say.
+        const sync = this._lastSync ?? {focus_command: null};
+        if (!('focus_command' in sync)) return;
         for (const [command, what] of [...this._waiting]) {
-            if (command === waitedOn) continue;
+            if (command === sync.focus_command) continue;
             this._waiting.delete(command);
             this._observers?.lost(what);
         }

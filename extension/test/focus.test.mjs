@@ -147,6 +147,34 @@ test('an answer that comes once the next indicator is there is adopted before it
     assert.deepEqual(told, [['second', 'adopted', 'add a draft'], ['second', 'settled', 'add a draft', 'rejected']]);
 });
 
+test('an answer that comes after the status that decided it unseen lets go of it', () => {
+    for (const [name, sync, kinds] of [
+        ['decided and forgotten', status(applied('newer'), null), ['adopted', 'lost']],
+        ['no longer shared', null, ['adopted', 'lost']],
+        ['still waited on', status(applied('newer'), 'late'), ['adopted']],
+        ['an older service', {state: 'online'}, ['adopted']],
+    ]) {
+        const {focus, told, observers} = tracker();
+        focus.detach();
+        focus.attach(observers());
+        focus.status(sync);
+        focus.sentLate('late', 'add a draft');
+        assert.deepEqual(told.map(([kind]) => kind), kinds, name);
+    }
+});
+
+test('an answer that comes before the first status waits for it', () => {
+    const {focus, told, observers} = tracker();
+    // Seen before the lock, this says nothing of what was sent since.
+    focus.status(status(null, null));
+    focus.detach();
+    focus.attach(observers());
+    focus.sentLate('late', 'add a draft');
+    assert.deepEqual(told.splice(0), [['adopted', 'add a draft']]);
+    focus.status(status(null, 'late'));
+    assert.deepEqual(told, []);
+});
+
 const undo = command => ({command, task: 7, title: 'done', remaining: 5});
 
 test('a completion sent from here is offered to be undone once, when the offer first stands', () => {

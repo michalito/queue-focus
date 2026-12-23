@@ -60,7 +60,7 @@ class QueueFocusIndicator extends PanelMenu.Button {
             complete: task => this._complete(task),
             promote: task => this._promote(task),
             togglePause: () => this._togglePause(),
-            undo: id => this._undoComplete(id),
+            undo: offer => this._undoComplete(offer),
             add: draft => this._add(draft),
             show: name => {
                 this.showView(name);
@@ -236,10 +236,11 @@ class QueueFocusIndicator extends PanelMenu.Button {
             () => this._undo.end());
     }
 
-    _undoComplete(id) {
-        const {undo} = this._shown;
-        const doing = undo?.id === id ? `undo completing ${quoted(undo.title)}` : 'undo the completion';
-        this._change('UndoComplete', [id], {doing}, ([undone]) => {
+    /** Take an offer to undo, unless another has taken its place. */
+    _undoComplete({key, id, title}) {
+        // The service only knows the task, which may have been completed again.
+        if (this._shown.undo?.key !== key) return;
+        this._change('UndoComplete', [id], {doing: `undo completing ${quoted(title)}`}, ([undone]) => {
             if (!undone) this._notices.show('Nothing to undo', 'The queue changed since.');
             this._undo.end();
         });
@@ -361,10 +362,10 @@ class QueueFocusIndicator extends PanelMenu.Button {
      * The menu shows the offer to undo while it is open; a completion made
      * from a shortcut is offered where the user is looking instead.
      */
-    _offerInNotice({key, id, title}) {
+    _offerInNotice(offer) {
         if (this.menu.isOpen) return;
         this._doneNotice?.dismiss();
-        this._doneNotice = {key, ...this._notices.show('Done', title,
-            {label: 'Undo', activate: () => this._undoComplete(id)})};
+        this._doneNotice = {key: offer.key, ...this._notices.show('Done', offer.title,
+            {label: 'Undo', activate: () => this._undoComplete(offer)})};
     }
 });

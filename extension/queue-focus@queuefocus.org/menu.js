@@ -36,43 +36,6 @@ function button(text, styleClass, onClick, props = {}) {
     return b;
 }
 
-/**
- * A button that stays while what it is for changes. A press that began before
- * the change was for what the button showed then, and asks for nothing when
- * it is let go: it would land on a task the user never chose.
- */
-class LastingButton {
-    constructor(text, styleClass, onClick, props = {}) {
-        this._keyHeld = false;
-        this._outdated = false;
-        this.actor = button(text, styleClass, () => {
-            if (!this._outdated) onClick();
-            this._outdated = false;
-        }, props);
-        this.actor.connect('notify::pressed', () => {
-            if (this.actor.pressed) this._outdated = false;
-        });
-        // From Shell 49 `pressed` says nothing of a key. One that repeats is
-        // still the same press.
-        this.actor.connect('key-press-event', () => {
-            if (!this._keyHeld) this._outdated = false;
-            this._keyHeld = true;
-            return Clutter.EVENT_PROPAGATE;
-        });
-        const letGo = () => {
-            this._keyHeld = false;
-            return Clutter.EVENT_PROPAGATE;
-        };
-        this.actor.connect('key-release-event', letGo);
-        this.actor.connect('key-focus-out', letGo);
-    }
-
-    /** What the button is for is no longer what it was. */
-    changed() {
-        if (this._keyHeld || this.actor.pressed) this._outdated = true;
-    }
-}
-
 function row(styleClass, children, props = {}) {
     const box = new St.BoxLayout({style_class: styleClass, ...props});
     for (const child of children) box.add_child(child);
@@ -92,6 +55,13 @@ function showTag(chip, tag) {
     if (!tag) return;
     chip.text = tag === 'work' ? 'W' : 'P';
     chip.style_class = `qf-chip qf-chip-${tag}`;
+}
+
+/** Put `fresh` in the place of `old`, which goes. */
+function replace(old, fresh) {
+    old.get_parent().replace_child(old, fresh);
+    old.destroy();
+    return fresh;
 }
 
 /** Whether a control takes the pointer and the keyboard's way round the menu. */
@@ -132,15 +102,51 @@ class SideCard {
     }
 }
 
+/**
+ * Keys held down in a menu. Key focus moves while a key is held, when what
+ * had it goes away, and the key would act on whatever has the focus next: by
+ * its repeats, and from Shell 49 by its release alone.
+ */
+class HeldKeys {
+    constructor(actor) {
+        this._held = new Set();
+        this._spent = new Set();
+        actor.connect('captured-event', (_actor, event) => {
+            const type = event.type();
+            if (type !== Clutter.EventType.KEY_PRESS && type !== Clutter.EventType.KEY_RELEASE)
+                return Clutter.EVENT_PROPAGATE;
+            const key = event.get_key_code();
+            const spent = this._spent.has(key);
+            if (type === Clutter.EventType.KEY_RELEASE) {
+                this._held.delete(key);
+                this._spent.delete(key);
+            } else {
+                this._held.add(key);
+            }
+            return spent ? Clutter.EVENT_STOP : Clutter.EVENT_PROPAGATE;
+        });
+    }
+
+    /** What the keys held now were pressed on is gone: until each is let go it does nothing. */
+    spend() { for (const key of this._held) this._spent.add(key); }
+
+    /** Forget keys let go where that was not seen. */
+    clear() {
+        this._held.clear();
+        this._spent.clear();
+    }
+}
+
 export class QueueMenu {
     /**
      * Fill `popup`, the panel button's menu. `asks` is told what the user
      * asked for: `complete(task)`, `promote(task)`, `togglePause()`,
-     * `undo(id)`, `add(draft)`, `show(view)` and `start()`.
+     * `undo(offer)`, `add(draft)`, `show(view)` and `start()`.
      */
     constructor(popup, asks) {
         this._popup = popup;
         this._asks = asks;
+        this._keys = new HeldKeys(popup.actor);
         // What the menu shows: the current task, the completion that can be
         // undone, and Side's tasks, with a card for each id.
         this._task = null;
@@ -172,11 +178,14 @@ export class QueueMenu {
         const focused = !!keys && this._content.contains(keys);
         this._holdWidths();
 
+        // A button goes with what it is for, and a press under way with the
+        // button: let go later, it would land on what the user never chose.
         const otherTask = task?.id !== this._task?.id;
-        const otherUndo = undo?.key !== this._undo?.key;
-        if (otherTask) this._done.changed();
-        if (otherTask || paused !== !!this._task?.paused_at) this._pause.changed();
-        if (otherUndo) this._undoButton.changed();
+        const pausing = !otherTask && paused !== !!this._task?.paused_at;
+        const pauseFocused = focused && this._pause.contains(keys);
+        if (otherTask) this._done = replace(this._done, this._doneButtonFor(task));
+        if (otherTask || pausing) this._pause = replace(this._pause, this._pauseButtonFor(paused));
+        if (undo?.key !== this._undo?.key) this._undoButton = replace(this._undoButton, this._undoButtonFor(undo));
         this._task = task;
         this._undo = undo;
 
@@ -193,10 +202,9 @@ export class QueueMenu {
         this._cardClock.style_class = paused ? 'qf-card-clock qf-card-clock-paused' : 'qf-card-clock';
 
         this._actions.visible = !!task;
-        this._done.actor.style_class = `qf-btn qf-primary qf-accent-${accent}`;
-        this._pause.actor.label = paused ? '▶ Resume' : `${PAUSE_GLYPH} Pause`;
-        setUsable(this._done.actor, focusAvailable);
-        setUsable(this._pause.actor, focusAvailable);
+        this._done.style_class = `qf-btn qf-primary qf-accent-${accent}`;
+        setUsable(this._done, focusAvailable);
+        setUsable(this._pause, focusAvailable);
         this._start.visible = !view.running;
 
         this._undoRow.visible = !!undo;
@@ -211,13 +219,14 @@ export class QueueMenu {
         this._list.visible = view.running;
         this._updateSide(view.side, focusAvailable);
 
-        // Key focus is on a button for the sake of its task or its offer too:
-        // when that goes the entry takes it, and never a button that would
-        // act on another.
+        // What had key focus went away with its task or its offer: the entry
+        // takes it, and never a button that would act on another. Pausing is
+        // still about the same task.
         const now = global.stage.get_key_focus();
-        const on = part => !!now && part.contains(now);
-        if (focused && (!on(this._content) || (otherTask && on(this._actions)) || (otherUndo && on(this._undoRow))))
-            this._entry.grab_key_focus();
+        if (focused && !(now && this._content.contains(now))) {
+            this._keys.spend();
+            (pausing && pauseFocused ? this._pause : this._entry).grab_key_focus();
+        }
     }
 
     /** The menu was opened and drawn: fit what it holds, and take what is typed. */
@@ -225,6 +234,7 @@ export class QueueMenu {
         for (const col of [this._left, this._right]) col.style = null;
         this._floors.clear();
         this._capWidth();
+        this._keys.clear();
         // The shell moves key focus itself while it opens a menu.
         this._cancelFocus();
         this._focusId = GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
@@ -295,11 +305,9 @@ export class QueueMenu {
 
     /** Left: the current task as a card, its actions, and the view buttons. */
     _focusColumn() {
-        this._done = new LastingButton('✓ Done', 'qf-btn qf-primary',
-            () => this._asks.complete(this._task), {x_expand: true});
-        this._pause = new LastingButton('', 'qf-btn qf-secondary',
-            () => this._asks.togglePause(), {x_expand: true});
-        this._actions = row('qf-actions', [this._done.actor, this._pause.actor]);
+        this._done = this._doneButtonFor(null);
+        this._pause = this._pauseButtonFor(false);
+        this._actions = row('qf-actions', [this._done, this._pause]);
         this._start = button('Start the service', 'qf-btn qf-secondary', () => this._asks.start());
 
         // The one line that is not a task but a report on one, arriving
@@ -308,8 +316,8 @@ export class QueueMenu {
         // Both requests are forced together: on its own either could
         // cross the text's, which the shell does not survive.
         this._undoText = oneLine(label('', 'qf-undo-text', {x_expand: true, min_width: 0, natural_width: 0}));
-        this._undoButton = new LastingButton('↶ Undo', 'qf-undo-btn', () => this._asks.undo(this._undo.id));
-        this._undoRow = row('qf-undo', [this._undoText, this._undoButton.actor]);
+        this._undoButton = this._undoButtonFor(null);
+        this._undoRow = row('qf-undo', [this._undoText, this._undoButton]);
 
         this._syncLine = label('', 'qf-sync-status', {x_expand: true});
         this._syncLine.clutter_text.line_wrap = true;
@@ -318,6 +326,19 @@ export class QueueMenu {
         return column('qf-left', [
             this._currentCard(), this._actions, this._start, this._undoRow, this._syncLine, this._footer(),
         ]);
+    }
+
+    _doneButtonFor(task) {
+        return button('✓ Done', 'qf-btn qf-primary', () => this._asks.complete(task), {x_expand: true});
+    }
+
+    _pauseButtonFor(paused) {
+        return button(paused ? '▶ Resume' : `${PAUSE_GLYPH} Pause`, 'qf-btn qf-secondary',
+            () => this._asks.togglePause(), {x_expand: true});
+    }
+
+    _undoButtonFor(offer) {
+        return button('↶ Undo', 'qf-undo-btn', () => this._asks.undo(offer));
     }
 
     /** The current task, washed with its tag's accent: NOW, title, clock. */

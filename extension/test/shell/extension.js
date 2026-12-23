@@ -133,7 +133,7 @@ export default class ShellTest extends Extension {
         await this._press(control);
     }
 
-    /** As `_hold`, with a key, on the control that has key focus. */
+    /** As `_hold`, with a key, for long enough after the change that it repeats. */
     async _holdKey(keyval, control, change) {
         control.grab_key_focus();
         await this._wait(() => this._bar.usable(control), `"${control.label}" can be seen and used`);
@@ -141,6 +141,7 @@ export default class ShellTest extends Extension {
         // Nothing says the same thing of a held key in every Shell version.
         await this._settle(100);
         await change();
+        await this._settle(900);
         this._key(keyval, Clutter.KeyState.RELEASED);
         await this._settle();
     }
@@ -343,7 +344,7 @@ export default class ShellTest extends Extension {
         const keys = () => global.stage.get_key_focus();
         q.tasks = [];
         q.add('Alpha', 'now');
-        for (const title of ['Bravo', 'Charlie', 'Delta']) q.add(title, 'next');
+        for (const title of ['Bravo', 'Charlie', 'Delta', 'Echo', 'Foxtrot']) q.add(title, 'next');
         q.add('Side', 'side');
         service.changed();
         await this._wait(() => bar.title === 'Alpha', 'a queue to press on');
@@ -356,6 +357,12 @@ export default class ShellTest extends Extension {
         };
         await this._hold(bar.done, next('Bravo'));
         await this._hold(bar.pause, next('Charlie'));
+        // Dragged off the button and back on, it is still the same press.
+        await this._hold(bar.done, async () => {
+            await next('Delta')();
+            await this._point(bar.pause);
+            await this._point(bar.done);
+        });
         const toggled = async () => {
             const was = bar.pause.label;
             q.togglePause();
@@ -363,9 +370,25 @@ export default class ShellTest extends Extension {
             await this._wait(() => bar.pause.label !== was, 'another client pauses or resumes');
         };
         await this._hold(bar.pause, toggled);
+        // Nor is it another press for a key tapped meanwhile.
+        await this._hold(bar.pause, async () => {
+            await toggled();
+            this._keys(Clutter.KEY_Shift_L);
+            await this._settle(100);
+        });
+        // A held key repeats, into whatever has key focus next.
+        const adds = service.adds.length;
+        bar.write('a draft in waiting');
         for (const key of [Clutter.KEY_Return, Clutter.KEY_space]) await this._holdKey(key, bar.pause, toggled);
-        await this._holdKey(Clutter.KEY_Return, bar.done, next('Delta'));
-        check(bar.draft === '' && !bar.locked, 'nor does the key end up in the entry');
+        await this._holdKey(Clutter.KEY_Return, bar.done, next('Echo'));
+        await this._holdKey(Clutter.KEY_space, bar.done, next('Foxtrot'));
+        await this._holdKey(Clutter.KEY_space, bar.pause, async () => {
+            await toggled();
+            bar.done.grab_key_focus();
+            bar.pause.grab_key_focus();
+        });
+        check(service.adds.length === adds && bar.draft === 'a draft in waiting', 'nor does a held key reach the draft');
+        bar.write('');
         check(service.calls.length === asked, `a press held through a change asks for nothing: ${JSON.stringify(service.calls.slice(asked))}`);
 
         // Key focus is as blind once the task has gone: the entry takes it. A
@@ -373,19 +396,28 @@ export default class ShellTest extends Extension {
         bar.pause.grab_key_focus();
         await toggled();
         check(bar.pause.contains(keys()), 'the same task keeps the key focus on its button');
-        const echo = q.add('Echo', 'next');
+        const golf = q.add('Golf', 'next');
         bar.done.grab_key_focus();
-        await next('Echo')();
+        await next('Golf')();
         check(bar.entry.contains(keys()), 'another task does not inherit the key focus on Done');
 
         // The next press is for the task the button shows, by key or pointer.
+        // Shift, held since before the last change, is no part of it.
         bar.pause.grab_key_focus();
+        this._key(Clutter.KEY_Shift_L, Clutter.KeyState.PRESSED);
+        await this._settle(100);
+        await toggled();
         this._keys(Clutter.KEY_Return);
+        this._key(Clutter.KEY_Shift_L, Clutter.KeyState.RELEASED);
         await this._wait(() => service.called('TogglePause').length === 1, 'a whole key press is taken');
+        await this._settle();
+        check(bar.pause.contains(keys()), 'pausing by key leaves the key focus on the button');
+        this._keys(Clutter.KEY_space);
+        await this._wait(() => service.called('TogglePause').length === 2, 'and the next one too');
         await this._click(bar.done);
-        await this._wait(() => bar.undoText === 'Done · Echo', 'Echo is completed');
+        await this._wait(() => bar.undoText === 'Done · Golf', 'Golf is completed');
         const {name, args} = service.calls.at(-1);
-        check(name === 'Complete' && args[0] === echo, 'by its id, not as whatever is current');
+        check(name === 'Complete' && args[0] === golf, 'by its id, not as whatever is current');
 
         // The same holds for an offer to undo that another takes the place of.
         await this._hold(bar.undo, async () => {
@@ -968,10 +1000,14 @@ export default class ShellTest extends Extension {
 
         // The same task completed again elsewhere is another offer: the
         // notification for this one goes, and a press on it takes neither.
+        const [stale] = done()[0].actions;
         service.syncChanged(offer(command('5'), 8));
         await this._wait(() => done().length === 0, 'the notification does not stay for another completion');
-        bar.open();
         const undone = service.called('UndoComplete').length;
+        stale.activate();
+        await this._settle();
+        check(service.called('UndoComplete').length === undone, 'nor does its action undo that one');
+        bar.open();
         await this._hold(bar.undo, async () => {
             service.syncChanged(offer(command('6'), 8));
             await this._settle();
