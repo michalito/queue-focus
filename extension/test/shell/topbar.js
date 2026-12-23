@@ -5,12 +5,16 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
 export const UUID = 'queue-focus@queuefocus.org';
 
-/** Every actor under `root`, in the order they are drawn, hidden ones left out. */
-function* shown(root) {
+/**
+ * Every actor under `root` that can be seen, in the order they are drawn.
+ * `faint` takes in what is there but transparent, as the actions of a Side
+ * card are until the pointer is on it.
+ */
+function* shown(root, faint = false) {
     for (const child of root.get_children()) {
-        if (!child.visible) continue;
+        if (!child.visible || (child.opacity === 0 && !faint)) continue;
         yield child;
-        yield* shown(child);
+        yield* shown(child, faint);
     }
 }
 
@@ -20,7 +24,7 @@ export function styled(root, styleClass) {
 }
 
 const labelsIn = root => [...shown(root)].filter(a => a instanceof St.Label);
-const buttonsIn = root => [...shown(root)].filter(a => a instanceof St.Button);
+const buttonsIn = (root, faint) => [...shown(root, faint)].filter(a => a instanceof St.Button);
 
 export class TopBar {
     /** The panel button, or null while the extension is off. */
@@ -77,7 +81,7 @@ export class TopBar {
         const card = styled(this.menu, 'qf-side-card').find(c => labelsIn(c).some(l => l.text === title));
         if (!card) return null;
         const [promote, done] = ['Make current', 'Done']
-            .map(name => buttonsIn(card).find(b => b.accessible_name === name));
+            .map(name => buttonsIn(card, true).find(b => b.accessible_name === name));
         return {card, promote, done, actions: done.get_parent()};
     }
 
@@ -89,8 +93,8 @@ export class TopBar {
         return ['qf-card-title', 'qf-side-title', 'qf-undo-text'].flatMap(c => styled(this.menu, c));
     }
 
-    /** Whether a control takes the pointer; one that cannot be used does not. */
-    usable(control) { return control.reactive; }
+    /** Whether a control can be seen and takes the pointer. */
+    usable(control) { return control.reactive && control.mapped && control.get_paint_opacity() === 255; }
 
     // ---- notifications and flashes -------------------------------------------
 
@@ -102,5 +106,3 @@ export class TopBar {
 
     get flash() { return styled(Main.uiGroup, 'qf-flash-card')[0] ?? null; }
 }
-
-export const click = button => button.emit('clicked', 1);

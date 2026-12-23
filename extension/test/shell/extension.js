@@ -9,7 +9,7 @@ import St from 'gi://St';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import {Service, unixNow} from './service.js';
-import {TopBar, UUID, click, styled} from './topbar.js';
+import {TopBar, UUID, styled} from './topbar.js';
 
 const check = (value, message) => { if (!value) throw new Error(message); };
 const command = digit => `${digit.repeat(8)}-${digit.repeat(4)}-4${digit.repeat(3)}-8${digit.repeat(3)}-${digit.repeat(12)}`;
@@ -76,11 +76,11 @@ export default class ShellTest extends Extension {
     // ---- the user -----------------------------------------------------------
 
     /**
-     * Move a virtual pointer over an actor, optionally pressing and releasing.
+     * Move a virtual pointer over an actor.
      * Where the actor is only means something once the layout it is part of
      * has caught up with the change that came before, so wait for that.
      */
-    async _pointer(actor, press = false) {
+    async _point(actor) {
         await this._wait(() => {
             for (let a = actor; a && a !== global.stage; a = a.get_parent())
                 if (!a.has_allocation()) return false;
@@ -99,9 +99,20 @@ export default class ShellTest extends Extension {
             this._mouse.notify_absolute_motion(GLib.get_monotonic_time(), x + w / 2, y + h / 2);
             return false;
         }, 'virtual pointer reaches the actor');
-        if (!press) return;
+    }
+
+    /** Press and release over an actor, or what is under it there. */
+    async _press(actor) {
+        await this._point(actor);
         this._mouse.notify_button(GLib.get_monotonic_time(), Clutter.BUTTON_PRIMARY, Clutter.ButtonState.PRESSED);
         this._mouse.notify_button(GLib.get_monotonic_time(), Clutter.BUTTON_PRIMARY, Clutter.ButtonState.RELEASED);
+    }
+
+    /** Press a control, once it can be seen and used with the pointer on it. */
+    async _click(control) {
+        await this._point(control);
+        await this._wait(() => this._bar.usable(control), 'what is pressed can be seen and used');
+        await this._press(control);
     }
 
     /** Press keys together, as a shortcut is. */
@@ -170,7 +181,8 @@ export default class ShellTest extends Extension {
         bar.open();
         bar.write(draft, {enter: true});
         await this._wait(() => service.adds.length === 1, 'first add reaches the service');
-        check(service.adds[0].text === draft, 'the draft was submitted');
+        check(service.adds[0].text === draft && service.adds[0].bucket === '',
+            'the draft was submitted, for the service to place');
         bar.enter();
 
         // Lose the actual bus owner while Add is unresolved. The entry must be
@@ -185,7 +197,7 @@ export default class ShellTest extends Extension {
         service.answerAdd(0);
         service.queue.add('after the old answer', 'side');
         service.changed();
-        await this._wait(() => bar.side.length === 1, 'late reply and fresh change drain');
+        await this._wait(() => bar.side.includes('after the old answer'), 'late reply and fresh change drain');
         check(bar.draft === draft, 'obsolete success did not clear draft');
         check(bar.isOpen, 'obsolete success did not close menu');
 
@@ -204,7 +216,6 @@ export default class ShellTest extends Extension {
         service.answerAdd(2);
         await this._enabled(true);
         check(service.adds.length === 3, 'no automatic add replay');
-        service.queue.complete(service.queue.list('side')[0].id);
     }
 
     /** The focus card and Side with a populated queue, driven by pointer and actors. */
@@ -212,6 +223,7 @@ export default class ShellTest extends Extension {
         const {_bar: bar, _service: service} = this;
         const q = service.queue;
         const ci = 'CI run for main', landlord = 'Wait for landlord reply';
+        q.tasks = [];
         q.add('Fix login redirect loop', 'now', 'work');
         q.add('Write release notes 0.2.0', 'next', 'work');
         q.add(ci, 'side', 'work');
@@ -225,14 +237,14 @@ export default class ShellTest extends Extension {
 
         // The clock pill pauses the clock instead of opening the menu.
         check(!bar.isOpen, 'menu starts closed');
-        await this._pointer(bar.pill, true);
+        await this._click(bar.pill);
         await this._wait(() => service.called('TogglePause').length === 1, 'pill press reaches TogglePause');
         await this._wait(() => bar.clock === '❚❚ 47m', 'panel shows the paused clock');
         check(!bar.isOpen, 'pill press did not open the menu');
         check(bar.pill.has_style_class_name('qf-pill-paused'), 'paused pill is styled as such');
 
         // The rest of the panel button opens the menu as before.
-        await this._pointer(bar.titleLabel, true);
+        await this._press(bar.titleLabel);
         await this._wait(() => bar.isOpen, 'title press opens the menu');
         await this._wait(() => bar.cardClock === '47m ❚❚', 'card clock trails the pause glyph');
         check(bar.done && bar.pause && bar.entry, 'the menu offers Done, Resume and quick add');
@@ -240,50 +252,71 @@ export default class ShellTest extends Extension {
         check(bar.side.join() === [ci, landlord].join(), 'Side is listed, and Next is left to the Queue and Board views');
         check(bar.headings.join() === 'NOW,PAUSED,SIDE', `the menu lists Now as one task, then Side: ${bar.headings}`);
         const side = bar.sideCard(ci);
-        await this._pointer(side.card);
+        await this._point(side.card);
         await this._wait(() => side.card.hover, 'pointer hovers the side card');
         check(side.actions.opacity === 255, 'hover reveals the actions');
         await this._shot('menu-paused');
 
         // Resume from the menu.
-        click(bar.pause);
+        await this._click(bar.pause);
         await this._wait(() => service.called('TogglePause').length === 2, 'pause button reaches TogglePause');
         await this._wait(() => bar.cardClock === '47m', 'card clock resumes');
 
+        // A task completed while an add is under way can be undone too, and
+        // the add goes on.
+        const adds = service.adds.length;
+        bar.write('slow add @later', {enter: true});
+        await this._wait(() => service.adds.length === adds + 1, 'slow add reaches the service');
+        await this._click(bar.sideCard(ci).done);
+        await this._wait(() => bar.undo || bar.notices('Done').length === 1, 'completion during an add offers undo');
+        check(bar.draft === 'slow add @later', 'and leaves the draft');
+        if (bar.undo) await this._click(bar.undo);
+        else bar.notices('Done')[0].actions[0].activate();
+        await this._wait(() => service.called('UndoComplete').length === 1 && q.list('side').length === 2,
+            'undo during an add reaches the service');
+        await this._settle();
+        check(!bar.undo && bar.notices('Done').length === 0, 'and takes the offer back');
+        service.answerAdd(adds);
+        await this._wait(() => !bar.isOpen, 'slow add finishes');
+        bar.open();
+        await this._wait(() => bar.side.includes(ci), 'the task is back on the side');
+
         // Done on a Side card: the menu offers to undo, no notification.
-        click(bar.sideCard(ci).done);
+        await this._click(bar.sideCard(ci).done);
         await this._wait(() => bar.undoText === `Done · ${ci}`, 'menu offers undo');
         check(bar.notices('Done').length === 0, 'completion from the open menu shows no notification');
         check(!bar.side.includes(ci), 'the done task left the list');
         // Definitive service failures are told, and leave the offer intact.
-        const failures = () => bar.notices('fixture: could not save').length;
-        service.failing.set('TogglePause', 'fixture: could not save');
-        click(bar.pause);
-        await this._wait(() => failures() === 1, 'a failed pause is told');
-        service.failing.set('Promote', 'fixture: could not save');
-        click(bar.sideCard(landlord).promote);
-        await this._wait(() => failures() === 2, 'a failed promotion is told');
-        service.failing.clear();
+        const failed = async (method, press) => {
+            service.failing.set(method, `fixture: ${method} was not saved`);
+            await press();
+            await this._wait(() => bar.notices(`fixture: ${method} was not saved`).length === 1, `a failed ${method} is told`);
+            service.failing.clear();
+        };
+        await failed('TogglePause', () => this._click(bar.pause));
+        await failed('Promote', () => this._click(bar.sideCard(landlord).promote));
+        const landlordId = q.list('side').find(t => t.title === landlord).id;
+        check(service.called('Promote').at(-1).args[0] === landlordId, 'the task pressed is the one promoted');
         await this._settle();
         check(bar.undoText === `Done · ${ci}`, 'failures preserve undo');
-        await this._pointer(bar.sideCard(landlord).card);
+        await this._point(bar.sideCard(landlord).card);
         await this._shot('menu-undo');
-        click(bar.undo);
-        await this._wait(() => service.called('UndoComplete').length === 1, 'undo reaches UndoComplete');
+        await this._click(bar.undo);
+        await this._wait(() => service.called('UndoComplete').length === 2, 'undo reaches UndoComplete');
         await this._wait(() => !bar.undo && bar.side.includes(ci), 'undo restores the task');
 
         // Done on the card completes the current task; promoting drops the offer.
-        click(bar.done);
+        await this._click(bar.done);
         await this._wait(() => bar.undoText === 'Done · Fix login redirect loop', 'card done offers undo');
         check(bar.title === 'Write release notes 0.2.0', 'the head of Next was pulled into Now');
-        click(bar.sideCard(landlord).promote);
+        await this._click(bar.sideCard(landlord).promote);
         await this._wait(() => bar.title === landlord && !bar.undo,
             'promotion makes the task current and withdraws undo');
         check(bar.cardTitle === landlord && !bar.side.includes(landlord), 'the card and Side follow it');
         check(bar.dot.has_style_class_name('qf-dot-personal'), 'dot follows the current tag');
 
         // The gear opens Settings and closes the menu.
-        click(bar.view('⚙'));
+        await this._click(bar.view('⚙'));
         await this._wait(() => service.called('Show').some(c => c.args[0] === 'settings'), 'gear shows settings');
         await this._wait(() => !bar.isOpen, 'view buttons close the menu');
 
@@ -293,7 +326,7 @@ export default class ShellTest extends Extension {
         check(bar.notices('Done')[0].body === landlord, 'naming the task');
         bar.open();
         await this._wait(() => bar.undoText === `Done · ${landlord}`, 'the menu offers it too, once opened');
-        click(bar.undo);
+        await this._click(bar.undo);
         await this._wait(() => bar.title === landlord && bar.notices('Done').length === 0,
             'undo takes the notification with the offer');
         bar.close();
@@ -364,7 +397,7 @@ export default class ShellTest extends Extension {
         panelIntact('long');
         onScreen(menu, 'long: the menu');
         const {card} = bar.sideCard(longSide);
-        await this._pointer(card);
+        await this._point(card);
         await this._wait(() => card.hover, 'pointer hovers the long side card');
         await this._shot('menu-long');
 
@@ -374,7 +407,8 @@ export default class ShellTest extends Extension {
         await show(absurd, [absurd]);
         check(cut(bar.titleLabel), 'a title that would reach the clock is cut short');
         check(left.width < natural(left), 'by the panel, which gives the left box no more than that');
-        check(bar.titleLabels.every(l => cut(l) && lines(l) === 1), 'a title wider than the screen is cut short, never wrapped');
+        check(bar.titleLabels.length === 2 && bar.titleLabels.every(l => cut(l) && lines(l) === 1),
+            'a title wider than the screen is cut short, never wrapped');
         panelIntact('absurd');
         onScreen(menu, 'absurd: the menu');
         check(menu.width <= monitor.width, 'the menu is no wider than the monitor');
@@ -391,12 +425,12 @@ export default class ShellTest extends Extension {
         onScreen(bar.done, 'consecutive oversized changes: Done');
         onScreen(bar.pause, 'consecutive oversized changes: Pause');
 
-        click(bar.pause);
-        await this._wait(() => q.current.paused_at, 'pause the oversized current task');
+        await this._click(bar.pause);
+        await this._wait(() => bar.cardClock.endsWith('❚❚') && bar.clock.startsWith('❚❚'), 'pause the oversized current task');
         await this._settle();
         onScreen(menu, 'oversized task paused: the menu');
         await show('Short current task', [absurd]);
-        click(bar.sideCard(absurd).promote);
+        await this._click(bar.sideCard(absurd).promote);
         await this._wait(() => bar.title === absurd, 'promote the oversized Side task');
         await this._settle();
         onScreen(menu, 'oversized Side task promoted: the menu');
@@ -417,7 +451,7 @@ export default class ShellTest extends Extension {
         // could narrow, and the offer to undo names that title in a column
         // too narrow for it. Neither may move the button beside the pointer.
         const before = left_of(bar.sideCard(ci).done);
-        click(bar.sideCard(longSide).done);
+        await this._click(bar.sideCard(longSide).done);
         await this._wait(() => bar.undo, 'menu offers undo for the long task');
         await this._settle();
         check(menu.width === reopened, `done left the menu its width (${reopened} -> ${menu.width})`);
@@ -431,6 +465,8 @@ export default class ShellTest extends Extension {
         bar.open();
         await this._settle();
         check(menu.width === drawn, `reopened, the menu is back to the size drawn (${menu.width} vs ${drawn})`);
+        await this._click(bar.undo);
+        await this._wait(() => !bar.undo && bar.side.includes(longSide), 'the offer is taken');
         bar.close();
 
         await show(long, [ci]);
@@ -440,15 +476,15 @@ export default class ShellTest extends Extension {
         await this._settle();
         const edges = () => [bar.done, bar.pause].flatMap(control => [left_of(control), right_of(control)]);
         const stood = edges();
-        click(bar.done);
-        await this._wait(() => bar.title === 'Short next task' && bar.undo,
+        await this._click(bar.done);
+        await this._wait(() => bar.title === 'Short next task' && bar.undoText === `Done · ${long}`,
             'completing the long current task pulls the short next task');
         await this._settle();
         check(edges().every((edge, i) => Math.abs(edge - stood[i]) <= 1),
             `Done and Pause stay put after completing a long current task (${stood} -> ${edges()})`);
         onScreen(menu, 'short replacement: the menu');
-        click(bar.undo);
-        await this._wait(() => !bar.undo, 'the offer is taken');
+        await this._click(bar.undo);
+        await this._wait(() => bar.title === long && !bar.undo, 'undo brings the long task back');
         bar.close();
     }
 
@@ -500,7 +536,7 @@ export default class ShellTest extends Extension {
         q.add('queued completion has no undo', 'side');
         service.changed();
         await this._wait(() => bar.side.includes('queued completion has no undo'), 'shared queued task appears');
-        click(bar.sideCard('queued completion has no undo').done);
+        await this._click(bar.sideCard('queued completion has no undo').done);
         await this._wait(() => !bar.side.includes('queued completion has no undo'), 'queued task completes');
         await this._settle();
         check(!bar.undo && bar.notices('Done').length === 0, 'a shared queued completion never offers local undo');
@@ -518,8 +554,8 @@ export default class ShellTest extends Extension {
             service.pending.clear();
         };
         await complete(command('4'));
+        // The event alone is enough, as the status alone was above.
         service.settled(refused(command('4')));
-        service.syncChanged({last_focus_settlement: refused(command('4'))});
         await this._wait(() => bar.notices(heading).length === 1, 'the refusal is told');
         check(bar.notices(heading)[0].body === 'The queue changed on another device.', 'in its own words');
         check(sent().length === 0, 'and the sent notice gives way to it');
@@ -527,12 +563,30 @@ export default class ShellTest extends Extension {
         await this._settle();
         check(bar.notices(heading).length === 1, 'told once');
 
+        // A promotion from the open menu waits on the sync line, and its
+        // refusal names it.
+        bar.open();
+        const target = 'refused promotion';
+        q.add(target, 'side');
+        service.changed();
+        await this._wait(() => bar.side.includes(target), 'task to promote appears');
+        service.pending.set('Promote', command('8'));
+        await this._click(bar.sideCard(target).promote);
+        await this._wait(() => service.called('Promote').at(-1)?.args[0] === q.list('side').at(-1).id, 'promotion reaches the service');
+        await this._settle();
+        service.pending.clear();
+        check(sent().length === 0, 'with the menu open, no notification says it was sent');
+        service.syncChanged({last_focus_settlement: refused(command('8'))});
+        await this._wait(() => bar.notices(`Could not make “${target}” current`).length === 1, 'the refused promotion is told');
+        bar.close();
+
         // The sent notice dismissed before the refusal comes is left alone:
         // touching it then would log an error from the extension.
         await complete(command('5'));
+        const told = bar.notices(heading).length;
         sent()[0].destroy();
         service.syncChanged({last_focus_settlement: refused(command('5'))});
-        await this._wait(() => bar.notices(heading).length === 2, 'the refusal after a dismissed notice is told');
+        await this._wait(() => bar.notices(heading).length === told + 1, 'the refusal after a dismissed notice is told');
 
         // Locking the screen disables the extension while a completion waits,
         // and the refusal comes meanwhile: the top bar after tells it.
@@ -545,10 +599,10 @@ export default class ShellTest extends Extension {
         // The screen locks after a quick add is sent and before the service
         // replies: the reply that names it comes to a connection already gone,
         // and the refusal is still told after.
-        const late = 'added as the screen locked';
+        const late = '!added as the screen locked';
         bar.open();
-        bar.write(late, {enter: true});
         const asked = service.adds.length;
+        bar.write(late, {enter: true});
         await this._wait(() => service.adds.length === asked + 1, 'quick add reaches the service');
         await this._enabled(false);
         service.answerAdd(asked, command('7'));

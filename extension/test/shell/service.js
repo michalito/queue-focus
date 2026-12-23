@@ -121,7 +121,7 @@ export class Service {
         this.sync = undefined;
         // Every request but the reads, as `{name, args}`, in order.
         this.calls = [];
-        // Each Add waits here until the test answers its invocation.
+        // Each Add waits here, as `{text, bucket}`, until the test answers it.
         this.adds = [];
         // Method → what to answer it with instead of doing it: a failure's
         // message, or the id of the command it is sent to the server as.
@@ -134,7 +134,7 @@ export class Service {
             GetState: () => this._snapshot(),
             GetSettings: () => JSON.stringify(this.settings),
             GetProblems: () => JSON.stringify({problems: []}),
-            AddAsync: (args, invocation) => this.adds.push({text: args[0], invocation}),
+            AddAsync: ([title, bucket], invocation) => this.adds.push({text: title, bucket, invocation}),
             CompleteCurrentAsync: doing('CompleteCurrent', () => {
                 const done = this.queue.current && this.queue.complete(this.queue.current.id);
                 return new GLib.Variant('(ts)', done ? [done.id, done.title] : [0, '']);
@@ -206,11 +206,22 @@ export class Service {
 
     flash(event) { this._emit('Flash', text(JSON.stringify(event))); }
 
-    /** Answer the `index`th Add: added, or sent to the server as `command`. */
+    /**
+     * Answer the `index`th Add: add its task, or send it to the server as
+     * `command`, as the service does with one for a shared Now and no other.
+     */
     answerAdd(index, command = null) {
-        const {invocation} = this.adds[index];
-        if (command) invocation.return_dbus_error('org.queuefocus.Error.Pending', pendingMessage(command));
-        else invocation.return_value(new GLib.Variant('(t)', [1000 + index]));
+        const {text: draft, bucket, invocation} = this.adds[index];
+        const [, bang, title, marker] = draft.match(/^(!?)(.*?)(?: @(next|later|side))?$/);
+        const target = bang ? 'now' : marker || bucket || (this.queue.current ? 'next' : 'now');
+        if (command) {
+            if (!this.sync || !bang) throw new Error(`"${draft}" is not for the server to decide`);
+            invocation.return_dbus_error('org.queuefocus.Error.Pending', pendingMessage(command));
+            return;
+        }
+        const id = this.queue.add(title, target);
+        this.changed();
+        invocation.return_value(new GLib.Variant('(t)', [id]));
     }
 
     _answer(name, args, invocation, act) {
