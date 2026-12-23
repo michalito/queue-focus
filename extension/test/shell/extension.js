@@ -133,14 +133,28 @@ export default class ShellTest extends Extension {
         await this._press(control);
     }
 
-    /** Press keys together, as a shortcut is. */
-    _keys(...keyvals) {
+    /** As `_hold`, with a key, on the control that has key focus. */
+    async _holdKey(keyval, control, change) {
+        control.grab_key_focus();
+        await this._wait(() => this._bar.usable(control), `"${control.label}" can be seen and used`);
+        this._key(keyval, Clutter.KeyState.PRESSED);
+        // Nothing says the same thing of a held key in every Shell version.
+        await this._settle(100);
+        await change();
+        this._key(keyval, Clutter.KeyState.RELEASED);
+        await this._settle();
+    }
+
+    _key(keyval, state) {
         this._keyboard ??= Clutter.get_default_backend().get_default_seat()
             .create_virtual_device(Clutter.InputDeviceType.KEYBOARD_DEVICE);
-        const send = (keyval, state) =>
-            this._keyboard.notify_keyval(GLib.get_monotonic_time(), keyval, state);
-        for (const keyval of keyvals) send(keyval, Clutter.KeyState.PRESSED);
-        for (const keyval of [...keyvals].reverse()) send(keyval, Clutter.KeyState.RELEASED);
+        this._keyboard.notify_keyval(GLib.get_monotonic_time(), keyval, state);
+    }
+
+    /** Press keys together, as a shortcut is. */
+    _keys(...keyvals) {
+        for (const keyval of keyvals) this._key(keyval, Clutter.KeyState.PRESSED);
+        for (const keyval of [...keyvals].reverse()) this._key(keyval, Clutter.KeyState.RELEASED);
     }
 
     /** The global shortcut that completes the current task, menu or no menu. */
@@ -329,7 +343,7 @@ export default class ShellTest extends Extension {
         const keys = () => global.stage.get_key_focus();
         q.tasks = [];
         q.add('Alpha', 'now');
-        for (const title of ['Bravo', 'Charlie']) q.add(title, 'next');
+        for (const title of ['Bravo', 'Charlie', 'Delta']) q.add(title, 'next');
         q.add('Side', 'side');
         service.changed();
         await this._wait(() => bar.title === 'Alpha', 'a queue to press on');
@@ -342,30 +356,36 @@ export default class ShellTest extends Extension {
         };
         await this._hold(bar.done, next('Bravo'));
         await this._hold(bar.pause, next('Charlie'));
-        await this._hold(bar.pause, async () => {
+        const toggled = async () => {
+            const was = bar.pause.label;
             q.togglePause();
             service.changed();
-            await this._wait(() => bar.pause.label === '▶ Resume', 'another client pauses');
-        });
+            await this._wait(() => bar.pause.label !== was, 'another client pauses or resumes');
+        };
+        await this._hold(bar.pause, toggled);
+        for (const key of [Clutter.KEY_Return, Clutter.KEY_space]) await this._holdKey(key, bar.pause, toggled);
+        await this._holdKey(Clutter.KEY_Return, bar.done, next('Delta'));
+        check(bar.draft === '' && !bar.locked, 'nor does the key end up in the entry');
         check(service.calls.length === asked, `a press held through a change asks for nothing: ${JSON.stringify(service.calls.slice(asked))}`);
 
-        // The keyboard's Enter is as blind: it goes to the entry instead, but
-        // for a change of nothing but the button's own state.
+        // Key focus is as blind once the task has gone: the entry takes it. A
+        // change of nothing but the button's own state leaves it.
         bar.pause.grab_key_focus();
-        q.togglePause();
-        service.changed();
-        await this._wait(() => bar.pause.label.endsWith('Pause'), 'another client resumes');
+        await toggled();
         check(bar.pause.contains(keys()), 'the same task keeps the key focus on its button');
-        const delta = q.add('Delta', 'next');
+        const echo = q.add('Echo', 'next');
         bar.done.grab_key_focus();
-        await next('Delta')();
+        await next('Echo')();
         check(bar.entry.contains(keys()), 'another task does not inherit the key focus on Done');
 
-        // A press that is let go in time is for the task it shows.
+        // The next press is for the task the button shows, by key or pointer.
+        bar.pause.grab_key_focus();
+        this._keys(Clutter.KEY_Return);
+        await this._wait(() => service.called('TogglePause').length === 1, 'a whole key press is taken');
         await this._click(bar.done);
-        await this._wait(() => bar.undoText === 'Done · Delta', 'Delta is completed');
-        const [{name, args}] = service.calls.slice(asked);
-        check(name === 'Complete' && args[0] === delta, 'by its id, not as whatever is current');
+        await this._wait(() => bar.undoText === 'Done · Echo', 'Echo is completed');
+        const {name, args} = service.calls.at(-1);
+        check(name === 'Complete' && args[0] === echo, 'by its id, not as whatever is current');
 
         // The same holds for an offer to undo that another takes the place of.
         await this._hold(bar.undo, async () => {
@@ -373,6 +393,13 @@ export default class ShellTest extends Extension {
         });
         check(service.called('UndoComplete').length === 0, 'an offer pressed is not another one taken');
         bar.close();
+
+        // A menu closed as soon as it opened does not take the keys after.
+        bar.open();
+        bar.close();
+        await this._settle();
+        check(!keys() || !bar.button.menu.actor.contains(keys()), 'a closed menu has no key focus');
+        service.calls = [];
     }
 
     /** Complete a Side task from the menu's own button, the pointer being busy. */
@@ -714,6 +741,8 @@ export default class ShellTest extends Extension {
         // Deliberately omit CommandSettled: durable status is sufficient.
         service.syncChanged({last_focus_settlement: refused(command('1'))});
         await this._wait(() => !bar.locked, 'rejection releases pending draft');
+        check([bar.done, bar.pause, bar.sideCard('arrived meanwhile').promote].every(c => c.reactive && c.can_focus),
+            'and Now can be changed again');
         check(bar.draft === draft, 'rejected draft is retained');
         check(bar.notices('Shared task was not added').length === 1, 'and the refusal told');
         await submit(command('2'));
@@ -777,11 +806,14 @@ export default class ShellTest extends Extension {
 
         // The sent notice dismissed before the refusal comes is left alone:
         // touching it then would log an error from the extension.
+        // The task has a title of its own, as notices expire on their own.
+        q.current.title = 'dismissed';
+        service.changed();
+        await this._wait(() => bar.title === 'dismissed', 'a title to tell this refusal by');
         await complete(command('5'));
-        const told = bar.notices(heading).length;
         sent()[0].destroy();
         service.syncChanged({last_focus_settlement: refused(command('5'))});
-        await this._wait(() => bar.notices(heading).length === told + 1, 'the refusal after a dismissed notice is told');
+        await this._wait(() => bar.notices('Could not complete “dismissed”').length === 1, 'the refusal after a dismissed notice is told');
 
         // Locking the screen disables the extension while a completion waits,
         // and the refusal comes meanwhile: the top bar after tells it.
@@ -789,7 +821,7 @@ export default class ShellTest extends Extension {
         await this._enabled(false);
         service.syncChanged({last_focus_settlement: refused(command('6'))});
         await this._enabled(true);
-        await this._wait(() => bar.notices(heading).length === 1, 'the refusal decided while locked is told after');
+        await this._wait(() => bar.notices('Could not complete “dismissed”').length === 1, 'the refusal decided while locked is told after');
 
         // The screen locks after a quick add is sent and before the service
         // replies: the reply that names it comes to a connection already gone,
@@ -807,6 +839,20 @@ export default class ShellTest extends Extension {
         await this._wait(() => bar.notices('Shared task was not added').length === 1, 'the late-named refusal is told');
         bar.open();
         check(bar.draft === late && !bar.locked, 'and the draft is there to try again');
+
+        // The service replies only once the screen is unlocked again.
+        const again = service.adds.length;
+        bar.enter();
+        await this._wait(() => service.adds.length === again + 1, 'the draft is sent again');
+        await this._enabled(false);
+        service.syncWaiting(command('f'));
+        await this._enabled(true);
+        service.answerAdd(again, command('f'));
+        bar.open();
+        await this._wait(() => bar.draft === late && bar.locked, 'a draft named late goes back to wait in the entry');
+        service.syncChanged({last_focus_settlement: refused(command('f'))});
+        await this._wait(() => !bar.locked, 'and is given back when it is refused');
+        check(bar.draft === late, 'as it was');
 
         // Unlocked while the server still has it, the draft waits as before.
         await submit(command('d'));
@@ -886,6 +932,7 @@ export default class ShellTest extends Extension {
         const adds = service.adds.length;
         bar.write('plain @later', {enter: true});
         await this._wait(() => service.adds.length === adds + 1, 'an ordinary add');
+        check(service.adds.at(-1).bucket === '', 'which the service places');
         service.answerAdd(adds);
         await this._wait(() => !bar.isOpen, 'is added at once');
         await this._settle();
@@ -909,6 +956,28 @@ export default class ShellTest extends Extension {
         await this._wait(() => done().length === 1, 'the offer is told once it stands');
         service.syncChanged();
         await this._wait(() => done().length === 0, 'and goes');
+        // Also when the screen was locked in between.
+        const lockedOffer = command('4');
+        await complete(lockedOffer);
+        service.syncChanged({...offer(lockedOffer, 8), undo: null, focus_available: false});
+        await this._settle();
+        await this._enabled(false);
+        service.syncChanged(offer(lockedOffer, 5));
+        await this._enabled(true);
+        await this._wait(() => done().length === 1, 'an offer that stands after the lock is told');
+
+        // The same task completed again elsewhere is another offer: the
+        // notification for this one goes, and a press on it takes neither.
+        service.syncChanged(offer(command('5'), 8));
+        await this._wait(() => done().length === 0, 'the notification does not stay for another completion');
+        bar.open();
+        const undone = service.called('UndoComplete').length;
+        await this._hold(bar.undo, async () => {
+            service.syncChanged(offer(command('6'), 8));
+            await this._settle();
+        });
+        check(service.called('UndoComplete').length === undone, 'the offer pressed is not another completion\'s');
+        bar.close();
         // One made in the app's own window is not told here.
         service.syncChanged(offer(elsewhere, 8));
         await this._settle();
@@ -935,6 +1004,7 @@ export default class ShellTest extends Extension {
         service.changed();
         await this._wait(() => bar.clock === '0m', 'the clock is shown');
         bar.open();
+        await this._settle();
         await this._enabled(false);
         await this._settle(4000);
         await this._enabled(true);

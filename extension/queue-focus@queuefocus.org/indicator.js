@@ -41,26 +41,19 @@ class QueueFocusIndicator extends PanelMenu.Button {
         // What the service said last; undefined until it is known.
         this._state = undefined;
         this._showTimer = true;
-        // The add sent from the menu's entry whose task is not in yet: maybe
-        // from the last indicator's, before the screen was locked.
-        this._adding = focus.untold.find(what => what.draft !== undefined) ?? null;
-        // Notices that something else can end: a completion's, with the id of
-        // its task, and the one that says a change waits for the server. The
-        // server takes one change to Now at a time, so there is one of each.
+        // The add sent from the menu's entry whose task is not in yet.
+        this._adding = null;
+        // Notices that something else can end: a completion's, with the key of
+        // the offer it makes, and the one that says a change waits for the
+        // server. The server takes one change to Now at a time, so there is
+        // one of each.
         this._doneNotice = null;
         this._sentNotice = null;
-        // The command of a shared completion made here and applied, until the
-        // server's offer to undo it is told.
-        this._applied = null;
         this._tick = null;
         this._undo = new UndoOffer(timers, () => this._render());
         this._notices = new Notices(APP_NAME, APP_ICON);
         this._flash = new FlashOverlay();
         this._focus = focus;
-        this._focus.attach({
-            settled: (what, settlement) => this._settled(what, settlement),
-            lost: what => this._lost(what),
-        });
 
         this._buildPanel();
         this._menu = new QueueMenu(this.menu, {
@@ -74,7 +67,7 @@ class QueueFocusIndicator extends PanelMenu.Button {
                 this.menu.close();
             },
             start: () => this._connection.refresh(),
-        }, this._adding?.draft);
+        });
         this.menu.connect('open-state-changed', (_menu, open) => {
             if (!open) return;
             // It is only drawn while it is open.
@@ -83,6 +76,12 @@ class QueueFocusIndicator extends PanelMenu.Button {
         });
         this._render();
 
+        this._focus.attach({
+            settled: (what, settlement) => this._settled(what, settlement),
+            lost: what => this._lost(what),
+            offered: undo => this._offerInNotice({key: undo.command, id: undo.task, title: undo.title}),
+            adopted: what => this._adopt(what),
+        });
         this._connection = connectQueue({
             state: state => this._stateChanged(state),
             settled: settlement => this._focus.settle(settlement),
@@ -171,7 +170,11 @@ class QueueFocusIndicator extends PanelMenu.Button {
         this._pill.accessible_name = paused ? 'Resume' : 'Pause';
         this._clock.text = panelClock ?? '';
         if (this.menu.isOpen) this._menu.update(shown, this._adding !== null);
-        this._tellOffer(shown.undo);
+        // The notice goes with the offer it makes.
+        if (this._doneNotice && this._doneNotice.key !== shown.undo?.key) {
+            this._doneNotice.dismiss();
+            this._doneNotice = null;
+        }
 
         this._cancelTick();
         if (shown.nextMinute !== null && (panelClock !== null || this.menu.isOpen)) {
@@ -247,7 +250,8 @@ class QueueFocusIndicator extends PanelMenu.Button {
         const text = draft.trim();
         if (!text || this._adding) return;
         this._adding = {doing: `add ${quoted(text)}`, draft};
-        // An empty bucket means "Now if it is empty, else wherever Settings says".
+        // An empty bucket leaves it to the service: wherever Settings says, or
+        // an empty Now when the queue is this device's own.
         this._change('Add', [text, ''], this._adding, () => {
             this._undo.end();
             this._added();
@@ -275,7 +279,7 @@ class QueueFocusIndicator extends PanelMenu.Button {
             }
             this._render();
         }, (_result, error) => {
-            if (error?.pendingCommand) this._focus.sent(error.pendingCommand, what);
+            if (error?.pendingCommand) this._focus.sentLate(error.pendingCommand, what);
         });
     }
 
@@ -311,8 +315,6 @@ class QueueFocusIndicator extends PanelMenu.Button {
             }
         } else if (!applied) {
             this._notices.show(`Could not ${what.doing}`, refusal(settlement.outcome?.reason));
-        } else if (what.completes) {
-            this._applied = settlement.command;
         }
         this._render();
     }
@@ -330,6 +332,17 @@ class QueueFocusIndicator extends PanelMenu.Button {
         this._render();
     }
 
+    /**
+     * A change sent before the screen was locked still waits. A draft goes
+     * back in the entry to wait there, unless there is a newer one.
+     */
+    _adopt(what) {
+        if (what.draft === undefined || this._adding || this._menu.draft) return;
+        this._adding = what;
+        this._menu.draft = what.draft;
+        this._render();
+    }
+
     /** The task the entry named is in: empty it, and close the menu it was typed in. */
     _added() {
         const {draft} = this._adding;
@@ -341,33 +354,17 @@ class QueueFocusIndicator extends PanelMenu.Button {
     _completed(task) {
         if (this._state?.sync) return;
         this._undo.make({id: task.id, title: task.title});
-        this._offerInNotice(task);
-    }
-
-    /**
-     * Keep the notice in step with the offer to undo: it goes with the offer
-     * it makes. The server can withhold its offer when it applies a
-     * completion, so one sent from here is told once its offer first stands.
-     */
-    _tellOffer(undo) {
-        if (this._doneNotice && this._doneNotice.id !== undo?.id) {
-            this._doneNotice.dismiss();
-            this._doneNotice = null;
-        }
-        const offered = this._state?.sync?.undo?.command;
-        if (!offered || offered !== this._applied) return;
-        this._applied = null;
-        this._offerInNotice(undo);
+        this._offerInNotice({key: task.id, id: task.id, title: task.title});
     }
 
     /**
      * The menu shows the offer to undo while it is open; a completion made
      * from a shortcut is offered where the user is looking instead.
      */
-    _offerInNotice({id, title}) {
+    _offerInNotice({key, id, title}) {
         if (this.menu.isOpen) return;
         this._doneNotice?.dismiss();
-        this._doneNotice = {id, ...this._notices.show('Done', title,
+        this._doneNotice = {key, ...this._notices.show('Done', title,
             {label: 'Undo', activate: () => this._undoComplete(id)})};
     }
 });

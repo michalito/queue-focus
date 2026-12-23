@@ -7,11 +7,17 @@
 
 export class FocusCommands {
     /**
-     * `observers.settled(what, settlement)` is told each command's receipt;
-     * `observers.lost(what)` is told of a command whose receipt can no longer
-     * be known. `what` is what the sender gave with the command, to tell of it
-     * by. Commands outlive whoever tells of them, so it holds nothing that
-     * goes with an indicator: see `detach`.
+     * `observers` are told, by name:
+     * - `settled(what, settlement)`: a command's receipt.
+     * - `lost(what)`: a command's receipt can no longer be known.
+     * - `offered(undo)`: the server's offer to undo a completion sent from
+     *   here, once, when it first stands.
+     * - `adopted(what)`: a change sent by whoever told of them before, and
+     *   still to be told of.
+     *
+     * `what` is what the sender gave with the command, to tell of it by; its
+     * `completes` says that it completes a task. Commands outlive whoever
+     * tells of them, so it holds nothing that goes with an indicator.
      */
     constructor(observers = null) {
         this._observers = observers;
@@ -20,6 +26,9 @@ export class FocusCommands {
         this._reconnected = false;
         // Receipts that came with nobody to tell, kept for whoever comes next.
         this._untold = [];
+        // The last completion applied, until the server offers to undo it. It
+        // can withhold the offer at first, as while the connection is down.
+        this._completion = null;
     }
 
     /**
@@ -30,16 +39,13 @@ export class FocusCommands {
     attach(observers) {
         this._observers = observers;
         this._reconnected = true;
+        for (const what of this._waiting.values()) observers.adopted(what);
+        for (const [what] of this._untold) observers.adopted(what);
     }
 
     /** Keep waiting with nobody to tell: whoever told of them is going. */
     detach() {
         this._observers = null;
-    }
-
-    /** What each change sent and not yet told of was, for whoever comes next. */
-    get untold() {
-        return [...this._waiting.values(), ...this._untold.map(([what]) => what)];
     }
 
     /**
@@ -51,13 +57,32 @@ export class FocusCommands {
         this.settle(this._lastSync?.last_focus_settlement);
     }
 
+    /** As `sent`, for an answer that came once whoever asked had gone. */
+    sentLate(command, what) {
+        this._observers?.adopted(what);
+        this.sent(command, what);
+    }
+
     /** A receipt: the first for a command sent from here settles it. */
     settle(settlement) {
         const what = this._waiting.get(settlement?.command);
         if (what === undefined) return;
         this._waiting.delete(settlement.command);
-        if (this._observers) this._observers.settled(what, settlement);
+        if (this._observers) this._tell(what, settlement);
         else this._untold.push([what, settlement]);
+    }
+
+    _tell(what, settlement) {
+        if (what.completes && settlement.outcome?.status === 'applied') this._completion = settlement.command;
+        this._observers.settled(what, settlement);
+        this._offer();
+    }
+
+    _offer() {
+        const undo = this._lastSync?.undo;
+        if (!this._observers || !undo || undo.command !== this._completion) return;
+        this._completion = null;
+        this._observers.offered(undo);
     }
 
     /**
@@ -73,7 +98,7 @@ export class FocusCommands {
         // A status comes to whoever is telling now, who tells what was
         // settled while nobody was.
         if (this._observers) {
-            for (const [what, settlement] of this._untold.splice(0)) this._observers.settled(what, settlement);
+            for (const [what, settlement] of this._untold.splice(0)) this._tell(what, settlement);
         }
         if (!sync) {
             // The device left the shared queue: no receipt will ever come.
@@ -81,6 +106,7 @@ export class FocusCommands {
             return;
         }
         this.settle(sync.last_focus_settlement);
+        this._offer();
         if (!this._reconnected) return;
         this._reconnected = false;
         // A service older than this extension does not say what it waits on.

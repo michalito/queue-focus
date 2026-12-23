@@ -36,6 +36,43 @@ function button(text, styleClass, onClick, props = {}) {
     return b;
 }
 
+/**
+ * A button that stays while what it is for changes. A press that began before
+ * the change was for what the button showed then, and asks for nothing when
+ * it is let go: it would land on a task the user never chose.
+ */
+class LastingButton {
+    constructor(text, styleClass, onClick, props = {}) {
+        this._keyHeld = false;
+        this._outdated = false;
+        this.actor = button(text, styleClass, () => {
+            if (!this._outdated) onClick();
+            this._outdated = false;
+        }, props);
+        this.actor.connect('notify::pressed', () => {
+            if (this.actor.pressed) this._outdated = false;
+        });
+        // From Shell 49 `pressed` says nothing of a key. One that repeats is
+        // still the same press.
+        this.actor.connect('key-press-event', () => {
+            if (!this._keyHeld) this._outdated = false;
+            this._keyHeld = true;
+            return Clutter.EVENT_PROPAGATE;
+        });
+        const letGo = () => {
+            this._keyHeld = false;
+            return Clutter.EVENT_PROPAGATE;
+        };
+        this.actor.connect('key-release-event', letGo);
+        this.actor.connect('key-focus-out', letGo);
+    }
+
+    /** What the button is for is no longer what it was. */
+    changed() {
+        if (this._keyHeld || this.actor.pressed) this._outdated = true;
+    }
+}
+
 function row(styleClass, children, props = {}) {
     const box = new St.BoxLayout({style_class: styleClass, ...props});
     for (const child of children) box.add_child(child);
@@ -97,23 +134,23 @@ class SideCard {
 
 export class QueueMenu {
     /**
-     * Fill `popup`, the panel button's menu, with `draft` in its entry. `asks`
-     * is told what the user asked for: `complete(task)`, `promote(task)`,
-     * `togglePause()`, `undo(id)`, `add(draft)`, `show(view)` and `start()`.
+     * Fill `popup`, the panel button's menu. `asks` is told what the user
+     * asked for: `complete(task)`, `promote(task)`, `togglePause()`,
+     * `undo(id)`, `add(draft)`, `show(view)` and `start()`.
      */
-    constructor(popup, asks, draft = '') {
+    constructor(popup, asks) {
         this._popup = popup;
         this._asks = asks;
-        // What the menu shows: the current task, the id of the one that can be
+        // What the menu shows: the current task, the completion that can be
         // undone, and Side's tasks, with a card for each id.
         this._task = null;
-        this._undoId = null;
+        this._undo = null;
         this._sideTasks = null;
         this._sideAvailable = null;
         this._cards = new Map();
         this._focusId = 0;
         this._left = this._focusColumn();
-        this._right = this._queueColumn(draft);
+        this._right = this._queueColumn();
         // The width each column is held to while the menu is open.
         this._floors = new Map();
         this._content = row('qf-columns', [this._left, this._right], {x_expand: true});
@@ -135,16 +172,13 @@ export class QueueMenu {
         const focused = !!keys && this._content.contains(keys);
         this._holdWidths();
 
-        // These buttons stay while what they act on changes. A press that
-        // began before the change was for what they showed then: let go of it,
-        // or it would land on a task the user never chose.
         const otherTask = task?.id !== this._task?.id;
-        const otherUndo = (undo?.id ?? null) !== this._undoId;
-        if (otherTask) this._done.fake_release();
-        if (otherTask || paused !== !!this._task?.paused_at) this._pause.fake_release();
-        if (otherUndo) this._undoButton.fake_release();
+        const otherUndo = undo?.key !== this._undo?.key;
+        if (otherTask) this._done.changed();
+        if (otherTask || paused !== !!this._task?.paused_at) this._pause.changed();
+        if (otherUndo) this._undoButton.changed();
         this._task = task;
-        this._undoId = undo?.id ?? null;
+        this._undo = undo;
 
         this._card.style_class = `qf-card qf-accent-${accent}`;
         showTag(this._cardTag, task?.tag);
@@ -159,10 +193,10 @@ export class QueueMenu {
         this._cardClock.style_class = paused ? 'qf-card-clock qf-card-clock-paused' : 'qf-card-clock';
 
         this._actions.visible = !!task;
-        this._done.style_class = `qf-btn qf-primary qf-accent-${accent}`;
-        this._pause.label = paused ? '▶ Resume' : `${PAUSE_GLYPH} Pause`;
-        setUsable(this._done, focusAvailable);
-        setUsable(this._pause, focusAvailable);
+        this._done.actor.style_class = `qf-btn qf-primary qf-accent-${accent}`;
+        this._pause.actor.label = paused ? '▶ Resume' : `${PAUSE_GLYPH} Pause`;
+        setUsable(this._done.actor, focusAvailable);
+        setUsable(this._pause.actor, focusAvailable);
         this._start.visible = !view.running;
 
         this._undoRow.visible = !!undo;
@@ -195,15 +229,18 @@ export class QueueMenu {
         this._cancelFocus();
         this._focusId = GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
             this._focusId = 0;
-            this._entry.grab_key_focus();
+            if (this._popup.isOpen) this._entry.grab_key_focus();
             return GLib.SOURCE_REMOVE;
         });
     }
 
+    get draft() { return this._entry.get_text(); }
+    set draft(draft) { this._entry.set_text(draft); }
+
     /** The task `draft` named is in. Whether the draft was still that, and was cleared. */
     clearDraft(draft) {
-        if (this._entry.get_text() !== draft) return false;
-        this._entry.set_text('');
+        if (this.draft !== draft) return false;
+        this.draft = '';
         return true;
     }
 
@@ -258,9 +295,11 @@ export class QueueMenu {
 
     /** Left: the current task as a card, its actions, and the view buttons. */
     _focusColumn() {
-        this._done = button('✓ Done', 'qf-btn qf-primary', () => this._asks.complete(this._task), {x_expand: true});
-        this._pause = button('', 'qf-btn qf-secondary', () => this._asks.togglePause(), {x_expand: true});
-        this._actions = row('qf-actions', [this._done, this._pause]);
+        this._done = new LastingButton('✓ Done', 'qf-btn qf-primary',
+            () => this._asks.complete(this._task), {x_expand: true});
+        this._pause = new LastingButton('', 'qf-btn qf-secondary',
+            () => this._asks.togglePause(), {x_expand: true});
+        this._actions = row('qf-actions', [this._done.actor, this._pause.actor]);
         this._start = button('Start the service', 'qf-btn qf-secondary', () => this._asks.start());
 
         // The one line that is not a task but a report on one, arriving
@@ -269,8 +308,8 @@ export class QueueMenu {
         // Both requests are forced together: on its own either could
         // cross the text's, which the shell does not survive.
         this._undoText = oneLine(label('', 'qf-undo-text', {x_expand: true, min_width: 0, natural_width: 0}));
-        this._undoButton = button('↶ Undo', 'qf-undo-btn', () => this._asks.undo(this._undoId));
-        this._undoRow = row('qf-undo', [this._undoText, this._undoButton]);
+        this._undoButton = new LastingButton('↶ Undo', 'qf-undo-btn', () => this._asks.undo(this._undo.id));
+        this._undoRow = row('qf-undo', [this._undoText, this._undoButton.actor]);
 
         this._syncLine = label('', 'qf-sync-status', {x_expand: true});
         this._syncLine.clutter_text.line_wrap = true;
@@ -307,15 +346,14 @@ export class QueueMenu {
     }
 
     /** Right: the quick-add entry, then Side. */
-    _queueColumn(draft) {
+    _queueColumn() {
         this._entry = new St.Entry({
-            text: draft,
             hint_text: 'Add…  !now  #w #p  @later @side',
             x_expand: true,
             style_class: 'qf-entry',
             can_focus: true,
         });
-        this._entry.clutter_text.connect('activate', () => this._asks.add(this._entry.get_text()));
+        this._entry.clutter_text.connect('activate', () => this._asks.add(this.draft));
 
         const empty = label('Nothing on the side.\nAdd one with @side.', 'qf-side-empty-text', {x_align: CENTER});
         empty.clutter_text.line_alignment = Pango.Alignment.CENTER;

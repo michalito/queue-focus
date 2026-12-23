@@ -27,12 +27,15 @@ function panelTitle(state) {
     return state.current?.title ?? 'no task';
 }
 
-/** The completion that can be undone, as `{id, title}`. */
+/**
+ * The completion that can be undone: the task's `id` and `title`, and a `key`
+ * of its own, as a shared task can be completed again under the same id.
+ */
 function undoOffer(sync, completed) {
     // Only the server can offer to undo in a shared queue, and it takes the
     // offer back itself.
-    if (!sync) return completed;
-    return sync.undo ? {id: sync.undo.task, title: sync.undo.title} : null;
+    if (!sync) return completed && {key: completed.id, ...completed};
+    return sync.undo ? {key: sync.undo.command, id: sync.undo.task, title: sync.undo.title} : null;
 }
 
 /**

@@ -76,7 +76,7 @@ test('a shared queue offers only what the server does', () => {
     const completed = {id: 7, title: 'here'};
     const undo = {command: 'c', task: 9, title: 'shared', remaining: 5};
     const offer = sync => view({state: state(null, {sync}), completed, now: NOW}).undo;
-    assert.deepEqual(offer(undefined), completed);
+    assert.deepEqual(offer(undefined), {key: 7, id: 7, title: 'here'});
     assert.equal(offer({undo: null}), null);
-    assert.deepEqual(offer({undo}), {id: 9, title: 'shared'});
+    assert.deepEqual(offer({undo}), {key: 'c', id: 9, title: 'shared'});
 });
