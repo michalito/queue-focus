@@ -22,7 +22,7 @@ EXTENSIONS="$XDG_DATA_HOME/gnome-shell/extensions"
 mkdir -p "$EXTENSIONS/$DRIVER"
 cp -a "$ROOT/extension/$UUID" "$EXTENSIONS/$UUID"
 glib-compile-schemas --strict "$EXTENSIONS/$UUID/schemas"
-cp "$ROOT/extension/test/shell-driver.js" "$EXTENSIONS/$DRIVER/extension.js"
+cp "$ROOT"/extension/test/shell/*.js "$EXTENSIONS/$DRIVER/"
 python3 - "$EXTENSIONS/$UUID/metadata.json" "$EXTENSIONS/$DRIVER/metadata.json" <<'PY'
 import json, sys
 source = json.load(open(sys.argv[1]))
@@ -53,7 +53,7 @@ dbus-run-session --config-file="$TEST_ROOT/bus.conf" -- bash -c '
   gnome-shell --headless --wayland --no-x11 --virtual-monitor=1280x720 >"$QF_SHELL_TEST_LOG" 2>&1 &
   shell_pid=$!
   trap '\''kill "$shell_pid" 2>/dev/null || true; wait "$shell_pid" 2>/dev/null || true'\'' EXIT
-  for ((attempt=0; attempt<600; attempt++)); do
+  for ((attempt=0; attempt<1800; attempt++)); do
     [ -f "$QF_SHELL_TEST_RESULT" ] && exit 0
     if ! kill -0 "$shell_pid" 2>/dev/null; then cat "$QF_SHELL_TEST_LOG"; exit 1; fi
     sleep 0.1

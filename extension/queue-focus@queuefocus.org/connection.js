@@ -4,6 +4,16 @@ const RETRY_MS = 1500;
 const RETRY_MAX_MS = 60000;
 
 export class QueueConnection {
+    /**
+     * `observers` are told, by name:
+     * - `state(state)`: the queue as the service has it, its sync status in
+     *   `sync` when the queue is shared; `null` while there is no service.
+     *   Told whole whenever either changes, so there is one state to show.
+     * - `settings(settings)`: the app's settings.
+     * - `settled(settlement)`: the server's receipt for a change to Now.
+     * - `flash(event)`: a flash to draw.
+     * - `warning(message)`: a problem the service has to tell, once each.
+     */
     constructor(runtime, observers) {
         this._runtime = runtime;
         this._observers = observers;
@@ -17,7 +27,10 @@ export class QueueConnection {
         this._settingsReady = false;
         this._stateVersion = 0;
         this._syncVersion = 0;
-        this._lastSync = null;
+        // The state last told, and the sync status last heard: a status can
+        // come before the queue it belongs to.
+        this._state = null;
+        this._sync = null;
         this._settingsVersion = 0;
         this._pending = new Set();
         this._forgetProblems();
@@ -25,7 +38,7 @@ export class QueueConnection {
             ready: error => {
                 if (this._destroyed) return;
                 if (error) {
-                    this._observers.state(null);
+                    this._tellState(null);
                     this._scheduleRetry();
                     return;
                 }
@@ -84,7 +97,7 @@ export class QueueConnection {
         const previous = this._owner;
         this._owner = owner;
         this._forgetProblems();
-        this._lastSync = null;
+        this._sync = null;
         ++this._syncVersion;
         this._stateReady = this._settingsReady = false;
         ++this._reads;
@@ -98,7 +111,7 @@ export class QueueConnection {
                 done(null, new Error('The connection changed before the result could be confirmed. Check the queue before trying again.'));
             }
             if (this._destroyed) return;
-            this._observers.state(null);
+            this._tellState(null);
         }
         if (owner) {
             this._stopping = false;
@@ -119,21 +132,21 @@ export class QueueConnection {
             break;
         case 'Changed':
             ++this._stateVersion;
-            this._state(value);
+            this._readState(value);
             break;
         case 'SyncStatusChanged':
             ++this._syncVersion;
-            this._lastSync = this._parse(value);
-            this._observers.status?.(this._lastSync);
+            this._sync = this._parse(value);
+            if (this._state) this._tellState({...this._state, sync: this._sync});
             break;
         case 'CommandSettled': {
             const settlement = this._parse(value);
-            if (settlement?.command) this._observers.settled?.(settlement);
+            if (settlement?.command) this._observers.settled(settlement);
             break;
         }
         case 'SettingsChanged':
             ++this._settingsVersion;
-            this._settings(value);
+            this._readSettings(value);
             break;
         case 'Flash': {
             const event = this._parse(value);
@@ -175,15 +188,15 @@ export class QueueConnection {
         this._runtime.call('GetSettings', [], (result, error) => {
             if (!current() || settingsVersion !== this._settingsVersion) return;
             if (error) this._scheduleRetry();
-            else this._settings(result[0]);
+            else this._readSettings(result[0]);
         });
         this._runtime.call('GetState', [], (result, error) => {
             if (!current() || stateVersion !== this._stateVersion) return;
             if (!error) {
-                this._state(result[0], syncVersion);
+                this._readState(result[0], syncVersion);
                 return;
             }
-            this._observers.state(null);
+            this._tellState(null);
             if (this._runtime.isUnavailable(error)) this._idle();
             else this._scheduleRetry();
         });
@@ -260,19 +273,25 @@ export class QueueConnection {
         }
     }
 
-    _state(json, syncVersion = this._syncVersion) {
+    /** A state read when the sync status was at `syncVersion`; a newer status stands. */
+    _readState(json, syncVersion = this._syncVersion) {
         const state = this._parse(json);
         if (state) {
-            if (syncVersion !== this._syncVersion) state.sync = this._lastSync;
-            else this._lastSync = state.sync ?? null;
+            if (syncVersion !== this._syncVersion) state.sync = this._sync;
+            else this._sync = state.sync ?? null;
         }
         this._stateReady = state !== null;
         if (state) this._recovered();
         else this._scheduleRetry();
+        this._tellState(state);
+    }
+
+    _tellState(state) {
+        this._state = state;
         this._observers.state(state);
     }
 
-    _settings(json) {
+    _readSettings(json) {
         const settings = this._parse(json);
         this._settingsReady = settings !== null;
         if (!settings) {
@@ -295,7 +314,7 @@ export class QueueConnection {
         // No service, no problems: an answer still to come is let go.
         ++this._problemReads;
         this._cancelRetry();
-        this._observers.state(null);
+        this._tellState(null);
     }
 
     _scheduleRetry() {

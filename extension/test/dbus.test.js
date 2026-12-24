@@ -89,7 +89,6 @@ async function run() {
     await own();
     const states = [];
     const settings = [];
-    const statuses = [];
     const settlements = [];
     const warnings = [];
     connection = connectQueue({
@@ -97,7 +96,6 @@ async function run() {
         settings: value => settings.push(value),
         flash: () => {},
         warning: value => warnings.push(value),
-        status: value => statuses.push(value),
         settled: value => settlements.push(value),
     });
     await waitFor(() => states.at(-1)?.current?.title === 'initial' && settings.length);
@@ -145,8 +143,8 @@ async function run() {
     exported.emit_signal('SyncStatusChanged', new GLib.Variant('(s)', [JSON.stringify(sync)]));
     const receipt = {command: pending.pendingCommand, outcome: {status: 'applied', revision: 2}};
     exported.emit_signal('CommandSettled', new GLib.Variant('(s)', [JSON.stringify(receipt)]));
-    await waitFor(() => statuses.length && settlements.length);
-    check(statuses.at(-1).focus_command === pending.pendingCommand, 'status signal round trip');
+    await waitFor(() => states.at(-1)?.sync && settlements.length);
+    check(states.at(-1).sync.focus_command === pending.pendingCommand, 'status signal round trip');
     check(settlements.at(-1).command === pending.pendingCommand, 'settlement signal round trip');
     check(sayBeforeAnswer === null, 'a signal came just before the first answer');
     check(warnings.length === 1 && warnings[0] === startup, `startup problem told once: ${JSON.stringify(warnings)}`);
