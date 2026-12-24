@@ -80,8 +80,8 @@ function safeTitle(value) {
 }
 
 /**
- * St.BoxLayout traded `vertical` for `orientation` after GNOME 48, and this
- * extension supports 46 and 48 as well.
+ * St.BoxLayout has `orientation` since GNOME 48, and loses `vertical` after
+ * it; GNOME 46 only has `vertical`.
  */
 function verticalBox(props) {
     const box = new St.BoxLayout(props);

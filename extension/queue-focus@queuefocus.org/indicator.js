@@ -17,7 +17,7 @@ import {refusal} from './focus.js';
 import {QueueMenu, oneLine} from './menu.js';
 import {Notices} from './notices.js';
 import * as timers from './timers.js';
-import {UndoOffer} from './undo.js';
+import {LocalUndo} from './undo.js';
 import {view} from './view.js';
 
 const APP_NAME = 'Queue Focus';
@@ -50,7 +50,7 @@ class QueueFocusIndicator extends PanelMenu.Button {
         this._doneNotice = null;
         this._sentNotice = null;
         this._tick = null;
-        this._undo = new UndoOffer(timers, () => this._render());
+        this._localUndo = new LocalUndo(timers, () => this._render());
         this._notices = new Notices(APP_NAME, APP_ICON);
         this._flash = new FlashOverlay();
         this._focus = focus;
@@ -69,10 +69,8 @@ class QueueFocusIndicator extends PanelMenu.Button {
             start: () => this._connection.refresh(),
         });
         this.menu.connect('open-state-changed', (_menu, open) => {
-            if (!open) return;
             // It is only drawn while it is open.
-            this._render();
-            this._menu.opened();
+            if (open) this._render({opening: true});
         });
         this._render();
 
@@ -98,7 +96,7 @@ class QueueFocusIndicator extends PanelMenu.Button {
         // What waits on the server stays with the extension.
         this._focus.detach();
         this._connection.destroy();
-        this._undo.end();
+        this._localUndo.end();
         this._cancelTick();
         this._menu.destroy();
         this._flash.destroy();
@@ -145,17 +143,17 @@ class QueueFocusIndicator extends PanelMenu.Button {
         } else {
             this._focus.disconnected();
             // The service only remembers a completion while it runs.
-            this._undo.end();
+            this._localUndo.end();
         }
         this._render();
     }
 
     /** Draw everything as it stands now. Whatever changes it, this is all that follows. */
-    _render() {
+    _render({opening = false} = {}) {
         const shown = view({
             state: this._state,
             showTimer: this._showTimer,
-            completed: this._undo.task,
+            completed: this._localUndo.task,
             now: Math.floor(Date.now() / 1000),
         });
         this._shown = shown;
@@ -169,7 +167,8 @@ class QueueFocusIndicator extends PanelMenu.Button {
         this._pill.style_class = paused ? 'qf-pill qf-pill-paused' : 'qf-pill';
         this._pill.accessible_name = paused ? 'Resume' : 'Pause';
         this._clock.text = panelClock ?? '';
-        if (this.menu.isOpen) this._menu.update(shown, this._adding !== null);
+        if (opening) this._menu.open(shown, this._adding !== null);
+        else if (this.menu.isOpen) this._menu.update(shown, this._adding !== null);
         // The notice goes with the offer it makes.
         if (this._doneNotice && this._doneNotice.key !== shown.undo?.key) {
             this._doneNotice.dismiss();
@@ -226,14 +225,14 @@ class QueueFocusIndicator extends PanelMenu.Button {
             ? `${current.paused_at ? 'resume' : 'pause'} ${quoted(current.title)}`
             : 'pause or resume the timer';
         this._change('TogglePause', [], {doing}, ([toggled]) => {
-            if (toggled) this._undo.end();
+            if (toggled) this._localUndo.end();
         });
     }
 
     /** Make a listed task the current one. */
     _promote(task) {
         this._change('Promote', [task.id], {doing: `make ${quoted(task.title)} current`},
-            () => this._undo.end());
+            () => this._localUndo.end());
     }
 
     /** Take an offer to undo, unless another has taken its place. */
@@ -242,7 +241,7 @@ class QueueFocusIndicator extends PanelMenu.Button {
         if (this._shown.undo?.key !== key) return;
         this._change('UndoComplete', [id], {doing: `undo completing ${quoted(title)}`}, ([undone]) => {
             if (!undone) this._notices.show('Nothing to undo', 'The queue changed since.');
-            this._undo.end();
+            this._localUndo.end();
         });
     }
 
@@ -254,7 +253,7 @@ class QueueFocusIndicator extends PanelMenu.Button {
         // An empty bucket leaves it to the service: wherever Settings says, or
         // an empty Now when the queue is this device's own.
         this._change('Add', [text, ''], this._adding, () => {
-            this._undo.end();
+            this._localUndo.end();
             this._added();
         });
         this._render();
@@ -266,7 +265,8 @@ class QueueFocusIndicator extends PanelMenu.Button {
      * it is done; a change to a shared Now is instead sent to the server, and
      * `_settled` told of its receipt. A locked screen destroys the indicator:
      * an answer that comes after that names what still waits on the server,
-     * which stays with the extension until there is an indicator again.
+     * which stays with the extension until there is an indicator again. A
+     * plain failure that comes then is told to nobody.
      */
     _change(method, args, what, applied) {
         this._connection.request(method, args, (result, error) => {
@@ -352,15 +352,16 @@ class QueueFocusIndicator extends PanelMenu.Button {
     }
 
     /** Only the server can offer to undo in a shared queue: see view.js. */
-    _completed(task) {
+    _completed({id, title}) {
         if (this._state?.sync) return;
-        this._undo.make({id: task.id, title: task.title});
-        this._offerInNotice({key: task.id, id: task.id, title: task.title});
+        const completed = {id, title};
+        this._localUndo.make(completed);
+        this._offerInNotice({key: completed, ...completed});
     }
 
     /**
-     * The menu shows the offer to undo while it is open; a completion made
-     * from a shortcut is offered where the user is looking instead.
+     * The menu shows the offer to undo while it is open. With the menu shut,
+     * as after the shortcut, it is made where the user is looking instead.
      */
     _offerInNotice(offer) {
         if (this.menu.isOpen) return;

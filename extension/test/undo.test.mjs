@@ -1,13 +1,13 @@
 // Drive the shipped offer to undo with timers the test fires by hand.
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {UndoOffer} from '../queue-focus@queuefocus.org/undo.js';
+import {LocalUndo} from '../queue-focus@queuefocus.org/undo.js';
 
 function setup() {
     const pending = new Map();
     let id = 0;
     let expired = 0;
-    const offer = new UndoOffer({
+    const offer = new LocalUndo({
         schedule(ms, callback) {
             pending.set(++id, {ms, callback});
             return id;

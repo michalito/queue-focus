@@ -7,7 +7,7 @@
 /** How long a completion can be undone from here. */
 const OFFER_MS = 8000;
 
-export class UndoOffer {
+export class LocalUndo {
     /** `expired` is told when an offer runs out, and of no other end. */
     constructor(timers, expired) {
         this._timers = timers;

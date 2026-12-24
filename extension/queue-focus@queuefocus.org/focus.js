@@ -2,8 +2,12 @@
 // Each waits for its receipt, which comes as an event and in the sync status,
 // which keeps the last one and repeats it with every change after. The first
 // receipt for a command settles it, whichever way it comes, so each is told
-// once; another client's receipts settle nothing here. Independent of GNOME
-// actors, so it is tested on its own.
+// once; another client's receipts settle nothing here.
+//
+// It outlives the indicator, which a locked screen destroys, so it also keeps
+// what the next one has to know: what still waits, and a completion whose
+// offer to undo is still to come. Independent of GNOME actors, so it is
+// tested on its own.
 
 export class FocusCommands {
     /**
@@ -23,7 +27,9 @@ export class FocusCommands {
         this._observers = observers;
         this._waiting = new Map();
         this._lastSync = null;
-        this._reconnected = false;
+        // Whether the next status is the first from a service that took over,
+        // or to a new teller, and so says what was decided unseen.
+        this._unreconciled = false;
         // Receipts that came with nobody to tell, kept for whoever comes next.
         this._untold = [];
         // The last completion applied, until the server offers to undo it. It
@@ -38,7 +44,7 @@ export class FocusCommands {
      */
     attach(observers) {
         this._observers = observers;
-        this._reconnected = true;
+        this._unreconciled = true;
         for (const what of this._waiting.values()) observers.adopted(what);
         for (const [what] of this._untold) observers.adopted(what);
     }
@@ -62,7 +68,7 @@ export class FocusCommands {
         this._observers?.adopted(what);
         this.sent(command, what);
         // The status that would have let go of it may have come already.
-        if (this._observers && !this._reconnected) this._reconcile();
+        if (this._observers && !this._unreconciled) this._reconcile([command]);
     }
 
     /** A receipt: the first for a command sent from here settles it. */
@@ -104,19 +110,20 @@ export class FocusCommands {
         }
         this.settle(sync?.last_focus_settlement);
         this._offer();
-        if (sync && !this._reconnected) return;
-        this._reconnected = false;
+        if (sync && !this._unreconciled) return;
+        this._unreconciled = false;
         this._reconcile();
     }
 
-    /** Let go of every command but the one the service still waits on. */
-    _reconcile() {
+    /** Let go of these commands, or all, but for the one the service still waits on. */
+    _reconcile(commands = [...this._waiting.keys()]) {
         // A device that left the shared queue waits on nothing: no receipt
         // will ever come. A service older than this extension does not say.
         const sync = this._lastSync ?? {focus_command: null};
         if (!('focus_command' in sync)) return;
-        for (const [command, what] of [...this._waiting]) {
-            if (command === sync.focus_command) continue;
+        for (const command of commands) {
+            const what = this._waiting.get(command);
+            if (what === undefined || command === sync.focus_command) continue;
             this._waiting.delete(command);
             this._observers?.lost(what);
         }
@@ -124,7 +131,7 @@ export class FocusCommands {
 
     /** The service went away, or another took its place. */
     disconnected() {
-        this._reconnected = true;
+        this._unreconciled = true;
     }
 }
 

@@ -137,13 +137,24 @@ export default class ShellTest extends Extension {
     async _holdKey(keyval, control, change) {
         control.grab_key_focus();
         await this._wait(() => this._bar.usable(control), `"${control.label}" can be seen and used`);
-        this._key(keyval, Clutter.KeyState.PRESSED);
-        // Nothing says the same thing of a held key in every Shell version.
-        await this._settle(100);
+        await this._pressKey(keyval);
         await change();
         await this._settle(900);
         this._key(keyval, Clutter.KeyState.RELEASED);
         await this._settle();
+    }
+
+    /** Press a key and leave it down, once the menu has had the press. */
+    async _pressKey(keyval) {
+        const {menu} = this._bar;
+        let had = false;
+        const id = menu.connect('captured-event', (_actor, event) => {
+            had ||= event.type() === Clutter.EventType.KEY_PRESS && event.get_key_symbol() === keyval;
+            return Clutter.EVENT_PROPAGATE;
+        });
+        this._key(keyval, Clutter.KeyState.PRESSED);
+        await this._wait(() => had, 'the key press arrives');
+        menu.disconnect(id);
     }
 
     _key(keyval, state) {
@@ -334,9 +345,9 @@ export default class ShellTest extends Extension {
     }
 
     /**
-     * A press counts for what the button was for when it began. The buttons
-     * stay while another client changes what they are for, and a press let go
-     * after that must not reach a task the user never chose.
+     * A press counts for what the button was for when it began. Another client
+     * can change that while the button or the key is held, and a press let go
+     * after must not reach a task the user never chose.
      */
     async _held() {
         const {_bar: bar, _service: service} = this;
@@ -344,7 +355,7 @@ export default class ShellTest extends Extension {
         const keys = () => global.stage.get_key_focus();
         q.tasks = [];
         q.add('Alpha', 'now');
-        for (const title of ['Bravo', 'Charlie', 'Delta', 'Echo', 'Foxtrot']) q.add(title, 'next');
+        for (const title of ['Bravo', 'Charlie', 'Delta', 'Echo', 'Foxtrot', 'Golf']) q.add(title, 'next');
         q.add('Side', 'side');
         service.changed();
         await this._wait(() => bar.title === 'Alpha', 'a queue to press on');
@@ -387,7 +398,26 @@ export default class ShellTest extends Extension {
             bar.done.grab_key_focus();
             bar.pause.grab_key_focus();
         });
+        // Key focus can have left before the change, and come back after.
+        await this._holdKey(Clutter.KEY_space, bar.done, async () => {
+            bar.view('Queue').grab_key_focus();
+            await next('Golf')();
+            bar.done.grab_key_focus();
+        });
+        // The key that opened the menu is not for what is in it.
+        bar.close();
+        bar.button.grab_key_focus();
+        this._key(Clutter.KEY_Return, Clutter.KeyState.PRESSED);
+        await this._wait(() => bar.isOpen && bar.entry.contains(keys()), 'Return opens the menu');
+        await this._settle(900);
+        this._key(Clutter.KEY_Return, Clutter.KeyState.RELEASED);
+        await this._settle();
         check(service.adds.length === adds && bar.draft === 'a draft in waiting', 'nor does a held key reach the draft');
+        // Pressed there, it is.
+        bar.write('  ');
+        this._key(Clutter.KEY_space, Clutter.KeyState.PRESSED);
+        await this._wait(() => bar.draft.length > 4, 'a key held in the entry repeats');
+        this._key(Clutter.KEY_space, Clutter.KeyState.RELEASED);
         bar.write('');
         check(service.calls.length === asked, `a press held through a change asks for nothing: ${JSON.stringify(service.calls.slice(asked))}`);
 
@@ -396,16 +426,15 @@ export default class ShellTest extends Extension {
         bar.pause.grab_key_focus();
         await toggled();
         check(bar.pause.contains(keys()), 'the same task keeps the key focus on its button');
-        const golf = q.add('Golf', 'next');
+        const hotel = q.add('Hotel', 'next');
         bar.done.grab_key_focus();
-        await next('Golf')();
+        await next('Hotel')();
         check(bar.entry.contains(keys()), 'another task does not inherit the key focus on Done');
 
         // The next press is for the task the button shows, by key or pointer.
         // Shift, held since before the last change, is no part of it.
         bar.pause.grab_key_focus();
-        this._key(Clutter.KEY_Shift_L, Clutter.KeyState.PRESSED);
-        await this._settle(100);
+        await this._pressKey(Clutter.KEY_Shift_L);
         await toggled();
         this._keys(Clutter.KEY_Return);
         this._key(Clutter.KEY_Shift_L, Clutter.KeyState.RELEASED);
@@ -414,10 +443,13 @@ export default class ShellTest extends Extension {
         check(bar.pause.contains(keys()), 'pausing by key leaves the key focus on the button');
         this._keys(Clutter.KEY_space);
         await this._wait(() => service.called('TogglePause').length === 2, 'and the next one too');
+        q.current.title = 'Hotel, renamed';
+        service.changed();
+        await this._wait(() => bar.cardTitle === 'Hotel, renamed', 'another client renames the task');
         await this._click(bar.done);
-        await this._wait(() => bar.undoText === 'Done · Golf', 'Golf is completed');
+        await this._wait(() => bar.undoText === 'Done · Hotel, renamed', 'Hotel is completed, under its new name');
         const {name, args} = service.calls.at(-1);
-        check(name === 'Complete' && args[0] === golf, 'by its id, not as whatever is current');
+        check(name === 'Complete' && args[0] === hotel, 'by its id, not as whatever is current');
 
         // The same holds for an offer to undo that another takes the place of.
         await this._hold(bar.undo, async () => {
@@ -555,9 +587,19 @@ export default class ShellTest extends Extension {
         bar.close();
         this._completeShortcut();
         await this._wait(() => bar.notices('Done').length === 1, 'completed once more');
-        bar.notices('Done')[0].actions[0].activate();
+        const [undo] = bar.notices('Done')[0].actions;
+        undo.activate();
         await this._wait(() => bar.title === landlord && bar.notices('Done').length === 0,
             'the notification undoes it too');
+        // And only once: completed again, the task has another offer.
+        this._completeShortcut();
+        await this._wait(() => bar.notices('Done').length === 1, 'and once more again');
+        const undone = service.called('UndoComplete').length;
+        undo.activate();
+        await this._settle();
+        check(service.called('UndoComplete').length === undone, 'an old action does not take a new offer');
+        bar.notices('Done')[0].actions[0].activate();
+        await this._wait(() => bar.title === landlord, 'its own does');
     }
 
     /**

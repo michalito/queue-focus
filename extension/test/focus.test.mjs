@@ -163,6 +163,18 @@ test('an answer that comes after the status that decided it unseen lets go of it
     }
 });
 
+test('a late answer lets go of nothing but its own change', () => {
+    const {focus, told, observers} = tracker();
+    focus.detach();
+    focus.attach(observers());
+    focus.status(status(null, null));
+    focus.sent('newer', 'pause it');
+    focus.sentLate('late', 'add a draft');
+    assert.deepEqual(told, [['adopted', 'add a draft'], ['lost', 'add a draft']]);
+    focus.settle(applied('newer'));
+    assert.deepEqual(told.at(-1), ['settled', 'pause it', 'applied']);
+});
+
 test('an answer that comes before the first status waits for it', () => {
     const {focus, told, observers} = tracker();
     // Seen before the lock, this says nothing of what was sent since.
