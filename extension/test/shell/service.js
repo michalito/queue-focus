@@ -119,7 +119,7 @@ export class Service {
         this.settings = {show_timer: false};
         // The sync status, for a shared queue.
         this.sync = undefined;
-        // Every request but the reads, as `{name, args}`, in order.
+        // Every request but the reads and Add, as `{name, args}`, in order.
         this.calls = [];
         // Each Add waits here, as `{text, bucket}`, until the test answers it.
         this.adds = [];

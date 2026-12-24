@@ -110,9 +110,11 @@ class SideCard {
  * presses a button; by then key focus can be somewhere else, as when a task
  * went with its button, or when the key was what opened the menu.
  */
-function keepKeysWherePressed(actor) {
+function keepKeysWherePressed(popup) {
     const pressedOn = new Map();
-    actor.connect('captured-event', (_actor, event) => {
+    // A key can be let go where the menu does not see it.
+    popup.connect('open-state-changed', () => pressedOn.clear());
+    popup.actor.connect('captured-event', (_actor, event) => {
         const pressed = event.type() === Clutter.EventType.KEY_PRESS;
         if (!pressed && event.type() !== Clutter.EventType.KEY_RELEASE) return Clutter.EVENT_PROPAGATE;
         const key = event.get_key_symbol();
@@ -155,7 +157,7 @@ export class QueueMenu {
         const item = new PopupMenu.PopupBaseMenuItem({reactive: false, can_focus: false, style_class: 'qf-menu'});
         item.add_child(this._content);
         popup.addMenuItem(item);
-        keepKeysWherePressed(popup.actor);
+        keepKeysWherePressed(popup);
     }
 
     /**

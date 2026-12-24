@@ -59,7 +59,6 @@ export class TopBar {
 
     enter() { this.entry.clutter_text.emit('activate'); }
 
-    get card() { return this._one('qf-card'); }
     get cardTitle() { return this._one('qf-card-title')?.text ?? null; }
     get cardClock() { return this._one('qf-card-clock')?.text ?? null; }
     get done() { return this._one('qf-primary'); }

@@ -389,7 +389,8 @@ export default class ShellTest extends Extension {
         });
         // A held key repeats, into whatever has key focus next.
         const adds = service.adds.length;
-        bar.write('a draft in waiting');
+        const waiting = 'a draft in waiting @later';
+        bar.write(waiting);
         for (const key of [Clutter.KEY_Return, Clutter.KEY_space]) await this._holdKey(key, bar.pause, toggled);
         await this._holdKey(Clutter.KEY_Return, bar.done, next('Echo'));
         await this._holdKey(Clutter.KEY_space, bar.done, next('Foxtrot'));
@@ -404,7 +405,20 @@ export default class ShellTest extends Extension {
             await next('Golf')();
             bar.done.grab_key_focus();
         });
-        // The key that opened the menu is not for what is in it.
+        check(service.adds.length === adds && bar.draft === waiting, 'nor does a held key reach the draft');
+
+        // The key that opened the menu is not for what is in it, even if the
+        // last draft was sent with it, and it was let go once that had
+        // closed the menu.
+        bar.entry.grab_key_focus();
+        await this._pressKey(Clutter.KEY_Return);
+        await this._wait(() => service.adds.length === adds + 1, 'Return sends the draft');
+        service.answerAdd(adds);
+        await this._wait(() => !bar.isOpen, 'the draft is in, and the menu closed');
+        this._key(Clutter.KEY_Return, Clutter.KeyState.RELEASED);
+        await this._settle();
+        bar.open();
+        bar.write(waiting);
         bar.close();
         bar.button.grab_key_focus();
         this._key(Clutter.KEY_Return, Clutter.KeyState.PRESSED);
@@ -412,7 +426,7 @@ export default class ShellTest extends Extension {
         await this._settle(900);
         this._key(Clutter.KEY_Return, Clutter.KeyState.RELEASED);
         await this._settle();
-        check(service.adds.length === adds && bar.draft === 'a draft in waiting', 'nor does a held key reach the draft');
+        check(service.adds.length === adds + 1 && bar.draft === waiting, 'the key that opened the menu sends nothing');
         // Pressed there, it is.
         bar.write('  ');
         this._key(Clutter.KEY_space, Clutter.KeyState.PRESSED);
