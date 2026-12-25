@@ -39,21 +39,21 @@ async fn admission(State(app): State<App>, mut request: Request, next: Next) -> 
     let permit = match app.slots.clone().try_acquire_owned() {
         Ok(p) => Arc::new(p),
         Err(_) => {
-            return (
+            return failure(
                 StatusCode::SERVICE_UNAVAILABLE,
-                "Server is busy. Retry the same command.",
+                "Server is busy. Retry the same command.".into(),
+                None,
             )
-                .into_response()
         }
     };
     request.extensions_mut().insert(permit.clone());
     match tokio::time::timeout(std::time::Duration::from_secs(30), next.run(request)).await {
         Ok(response) => response,
-        Err(_) => (
+        Err(_) => failure(
             StatusCode::REQUEST_TIMEOUT,
-            "Request timed out. Retry the same command.",
-        )
-            .into_response(),
+            "Request timed out. Retry the same command.".into(),
+            None,
+        ),
     }
 }
 

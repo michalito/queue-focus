@@ -489,13 +489,33 @@ fn a_device_that_is_up_to_date_costs_no_write_and_is_not_sent_the_queue() {
         assert_eq!(answer.snapshot, None);
         assert_eq!((answer.device, answer.server_time), (f.device.device, time));
         assert!(serde_json::to_vec(&answer).unwrap().len() < 200);
-        // Older devices are sent the queue, but cost no write either.
-        let full = f
-            .database
-            .exchange(&caller(&f.device), &fetch(Some(&snapshot)), time);
-        assert_eq!(queue(full), snapshot);
     }
     assert_eq!(written(), before);
+}
+
+/// Versions up to 0.7.2 stop syncing, and stay stopped, at a time before the
+/// last they were told. So what they are told is saved first, for a server
+/// that is killed and starts again with its clock set back.
+#[test]
+fn an_older_device_is_never_told_a_time_that_could_go_back() {
+    let mut f = Fixture::new();
+    let snapshot = f.initialize();
+    let path = f.directory.join("queue.db");
+    let device = caller(&f.device);
+    let new_device = up_to_date_caller(&f.device);
+    for request in [fetch(None), fetch(Some(&snapshot))] {
+        for time in [110, 111, 159] {
+            // What a newer device was told meanwhile may be ahead of it.
+            f.database
+                .exchange(&new_device, &fetch(Some(&snapshot)), time + 5)
+                .unwrap();
+            let told = f.database.exchange(&device, &request, time).unwrap();
+            // As a second server finds it, the first never having stopped.
+            let mut next = Database::open(&path).unwrap();
+            let after = next.exchange(&device, &request, 50).unwrap();
+            assert!(after.server_time >= told.server_time);
+        }
+    }
 }
 
 /// The short answer is only for a device that has the queue as it is now,
@@ -515,6 +535,17 @@ fn the_queue_is_left_out_only_where_it_is_the_same() {
     let newest = queue(ask(&request(&new, command)));
     assert_eq!(newest.tasks.len(), 2, "a receipt comes with the queue");
 
+    for elsewhere in [
+        |c: &mut Checkpoint| c.dataset = Id::new_v4(),
+        |c: &mut Checkpoint| c.generation = Id::new_v4(),
+    ] {
+        let mut request = fetch(Some(&newest));
+        elsewhere(request.checkpoint.as_mut().unwrap());
+        assert!(matches!(
+            ask(&request),
+            Err(Error::Protocol(Rejection::WrongDataset))
+        ));
+    }
     let mut forked = fetch(Some(&newest));
     forked.checkpoint.as_mut().unwrap().history = old.history.clone();
     assert!(matches!(

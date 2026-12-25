@@ -9,7 +9,8 @@ use std::time::Duration;
 const SCHEMA: i64 = 1;
 
 /// The clock is saved with every command. While devices only ask what is
-/// new, which they do every few seconds, this often is enough.
+/// new, which they do every few seconds, this often is enough for one that
+/// can take a time a little before the last it was told.
 const CLOCK_SAVE_SECS: u64 = 60;
 
 #[derive(Debug)]
@@ -67,13 +68,17 @@ pub struct Caller {
     /// The installation the token must belong to: a token copied to another
     /// machine must not put its work down to the wrong one.
     pub device: Id,
-    /// It takes an answer without the queue when there is nothing new.
-    /// Versions up to 0.7.2 need the queue every time.
+    /// It takes an answer without the queue when there is nothing new, and
+    /// one that is told a little before the last. Versions up to 0.7.2 need
+    /// the queue every time, and stop for good at a time that went back.
     pub takes_unchanged: bool,
 }
 
 pub struct Database {
     connection: Connection,
+    /// Which queue this is, to tell a device's by without reading it.
+    dataset: Id,
+    generation: Id,
     /// The latest time told to a device. Time never goes back here, though
     /// the machine's clock may.
     told: u64,
@@ -123,6 +128,8 @@ impl Database {
         fs::File::open(parent)?.sync_all()?;
         Ok(Self {
             connection,
+            dataset: state.snapshot.dataset,
+            generation: state.snapshot.generation,
             told: 0,
             saved: 0,
         })
@@ -147,6 +154,8 @@ impl Database {
         verify_checkpoint(&connection, &state, &state.snapshot.checkpoint())?;
         Ok(Self {
             connection,
+            dataset: state.snapshot.dataset,
+            generation: state.snapshot.generation,
             told: last_time,
             saved: last_time,
         })
@@ -302,7 +311,11 @@ impl Database {
         let tx = self.connection.transaction()?;
         authenticate(&tx, caller)?;
         let up_to_date = match checkpoint {
-            Some(checkpoint) if caller.takes_unchanged => is_newest(&tx, checkpoint)?,
+            Some(checkpoint) if caller.takes_unchanged => {
+                checkpoint.dataset == self.dataset
+                    && checkpoint.generation == self.generation
+                    && is_newest(&tx, checkpoint)?
+            }
             _ => false,
         };
         let snapshot = if up_to_date {
@@ -317,7 +330,8 @@ impl Database {
         };
         tx.finish()?;
         self.told = server_time;
-        if self.told >= self.saved.saturating_add(CLOCK_SAVE_SECS) {
+        let unsaved = self.told - self.saved;
+        if unsaved >= CLOCK_SAVE_SECS || (unsaved > 0 && !caller.takes_unchanged) {
             self.save_clock()?;
         }
         Ok(ExchangeResponse {
@@ -381,6 +395,7 @@ impl Database {
             [serde_json::to_string(&state)?],
         )?;
         tx.commit()?;
+        self.generation = state.snapshot.generation;
         Ok(())
     }
 
@@ -458,8 +473,7 @@ fn save_time(conn: &Connection, time: u64) -> Result<(), Error> {
     )?;
     Ok(())
 }
-/// Whether this checkpoint is of the queue as it is now. A revision's hash is
-/// made over the whole queue, its dataset and generation among it.
+/// Whether this checkpoint is of the newest revision.
 fn is_newest(conn: &Connection, checkpoint: &Checkpoint) -> Result<bool, Error> {
     let (revision, fingerprint): (i64, String) = conn.query_row(
         "SELECT revision, fingerprint FROM history ORDER BY revision DESC LIMIT 1",

@@ -649,7 +649,7 @@ fn a_worker_that_lost_its_thread_starts_another() {
 
 /// A server on a fixed port that answers with `replies` in turn, the last
 /// of them for as long as it is asked.
-fn answers_in_turn(replies: Vec<Vec<u8>>) -> String {
+pub(crate) fn answers_in_turn(replies: Vec<Vec<u8>>) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     thread::spawn(move || {
@@ -664,7 +664,7 @@ fn answers_in_turn(replies: Vec<Vec<u8>>) -> String {
     url
 }
 
-fn http(status: &str, body: &str) -> Vec<u8> {
+pub(crate) fn http(status: &str, body: &str) -> Vec<u8> {
     format!(
         "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()

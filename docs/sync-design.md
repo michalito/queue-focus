@@ -165,6 +165,8 @@ server that is killed, and whose clock is then set back, can so tell a time up
 to a minute before the last one it told. No session's anchor is ever after it,
 as anchors are saved with their time, and a device takes the server's time as
 it comes: the history hash, not the clock, says whether it is the same queue.
+Versions up to 0.7.2 do not, and suspend sync at a time that went back, so what
+they are told is always saved first.
 
 Clients estimate server time from a timestamped response and bounded request
 round trip, then render locally against a boot clock that includes suspend:
@@ -193,12 +195,13 @@ a poll only once the two clocks are more than two seconds out of step.
 
 A device sends `X-Queue-Focus-Accept: unchanged` with every request. A server
 that knows it answers a poll from a device that is up to date without the
-`snapshot` field. Up to date means the checkpoint's revision and hash are the
-newest in the history; the hash is made over the whole queue. That takes two
+`snapshot` field. Up to date means the checkpoint names this dataset and
+generation, and the newest revision and hash in the history. That takes two
 short reads and no write. Everything else, a command's receipt included, is
 answered in full. The bodies refuse fields they do not know, so this header
 is where new abilities are agreed on: an older server passes over it and
-answers in full, and an older device never sends it.
+answers in full, and an older device never sends it. That device costs a write
+and the whole queue with each poll, as it always did.
 
 ## Journal and reconciliation
 

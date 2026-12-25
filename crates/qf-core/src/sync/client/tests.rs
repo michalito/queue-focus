@@ -926,8 +926,19 @@ fn an_answer_without_the_queue_keeps_the_confirmed_one() {
         snapshot: None,
         ..f.response(&request, 104)
     };
-    let without_queue = f.client.accept(&request, without_queue, clock(4));
-    assert!(matches!(without_queue, Err(JournalError::Refused(_))));
+    let refused = ExchangeResponse {
+        receipt: Some(Receipt {
+            command: request.command.as_ref().unwrap().id,
+            outcome: ReceiptOutcome::Rejected {
+                reason: Rejection::Conflict,
+            },
+        }),
+        ..without_queue.clone()
+    };
+    for incomplete in [without_queue, refused] {
+        let result = f.client.accept(&request, incomplete, clock(4));
+        assert!(matches!(result, Err(JournalError::Refused(_))));
+    }
     assert_eq!(f.client.envelope.pending.len(), 1);
 }
 

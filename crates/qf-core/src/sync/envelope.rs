@@ -91,15 +91,7 @@ impl Envelope {
             return Err(invalid("invalid sync envelope identity or version"));
         }
         self.confirmed.validate()?;
-        if self
-            .confirmed
-            .focus
-            .session
-            .as_ref()
-            .is_some_and(|s| s.anchor > self.server_time)
-        {
-            return Err(invalid("timer anchor exceeds the observed server clock"));
-        }
+        self.confirmed.validate_clock(self.server_time)?;
         if let Some(settlement) = &self.last_focus_settlement {
             if settlement.command.is_nil()
                 || self.pending.iter().any(|c| c.id == settlement.command)

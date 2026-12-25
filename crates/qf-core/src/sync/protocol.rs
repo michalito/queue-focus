@@ -123,6 +123,17 @@ impl Snapshot {
             .ok_or(Rejection::MissingTask)
     }
 
+    /// A timer cannot have begun after the server's own time for this queue:
+    /// an answer that says so is not to be used, nor saved.
+    pub fn validate_clock(&self, server_time: u64) -> Result<(), Rejection> {
+        match &self.focus.session {
+            Some(session) if session.anchor > server_time => {
+                Err(invalid("timer anchor exceeds the observed server clock"))
+            }
+            _ => Ok(()),
+        }
+    }
+
     pub fn current(&self) -> Option<&SyncTask> {
         self.tasks.iter().find(|t| t.bucket == Bucket::Now)
     }
@@ -548,6 +559,18 @@ pub struct ExchangeResponse {
 }
 
 impl ExchangeResponse {
+    /// Whether this can be used at all, whatever it answers.
+    pub fn validate(&self) -> Result<(), Rejection> {
+        if self.version != PROTOCOL_VERSION {
+            return Err(Rejection::UnsupportedVersion);
+        }
+        if let Some(snapshot) = &self.snapshot {
+            snapshot.validate()?;
+            snapshot.validate_clock(self.server_time)?;
+        }
+        Ok(())
+    }
+
     /// Whether this answers `request`, which was made from `confirmed`: the
     /// same queue, no older than it was, and a receipt for the command that
     /// was sent, if one was. Answers the queue as it is now, or `None` if it
@@ -562,6 +585,7 @@ impl ExchangeResponse {
         if request.version != PROTOCOL_VERSION
             || self.version != PROTOCOL_VERSION
             || request.checkpoint != Some(confirmed.checkpoint())
+            || (request.command.is_some() && self.snapshot.is_none())
         {
             return Err(unrelated());
         }
@@ -577,13 +601,10 @@ impl ExchangeResponse {
             Some(snapshot) => snapshot.revision,
             None => confirmed.revision,
         };
-        let session = &snapshot.as_ref().unwrap_or(confirmed).focus.session;
-        if session
+        snapshot
             .as_ref()
-            .is_some_and(|session| session.anchor > self.server_time)
-        {
-            return Err(invalid("timer anchor exceeds the observed server clock"));
-        }
+            .unwrap_or(confirmed)
+            .validate_clock(self.server_time)?;
         match (&request.command, &self.receipt) {
             (None, None) => {}
             (Some(command), Some(receipt)) if receipt.command == command.id => {

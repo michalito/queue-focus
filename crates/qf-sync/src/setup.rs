@@ -326,8 +326,10 @@ fn resume_locked(directory: &Path) -> Result<()> {
     envelope.validate()?;
     let path = directory.join(STATE_FILE);
     if path.exists() {
-        // Versions before this one kept the numbers of tasks that are gone.
+        // Versions up to 0.7.2 kept the numbers of tasks that are gone. They
+        // are let go here only to compare: the file has to be sound as it is.
         let mut existing: Envelope = read_private(&path, MAX_ENVELOPE_BYTES)?;
+        existing.validate()?;
         existing.assign_handles()?;
         if existing != envelope {
             return Err(

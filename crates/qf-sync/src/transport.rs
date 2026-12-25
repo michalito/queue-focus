@@ -230,13 +230,7 @@ impl Transport {
         }
         let response: ExchangeResponse =
             serde_json::from_slice(&bytes).map_err(|_| not_the_server)?;
-        if response.version != PROTOCOL_VERSION
-            || response.device != self.config.device
-            || response
-                .snapshot
-                .as_ref()
-                .is_some_and(|snapshot| snapshot.validate().is_err())
-        {
+        if response.device != self.config.device || response.validate().is_err() {
             return Err(Failure::InvalidResponse);
         }
         Ok(response)

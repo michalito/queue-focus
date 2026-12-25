@@ -1,5 +1,5 @@
 use super::*;
-use crate::tests::{caller, Server};
+use crate::tests::{answers_in_turn, caller, http, Server};
 use crate::CONFIG_FILE;
 
 #[test]
@@ -280,4 +280,76 @@ fn a_setup_0_7_left_unfinished_after_a_task_went_can_be_resumed() {
     assert!(!dir.join(SETUP_FILE).exists());
     let client = Client::open(&dir.join(STATE_FILE), config.device).unwrap();
     assert_eq!(client.projected().tasks.len(), 1);
+}
+
+/// The first answer is saved, for setup to go on from. One that could not be
+/// used later must not be, or no resume would ever ask again.
+#[test]
+fn a_first_answer_that_makes_no_sense_is_not_saved() {
+    let mut server = Server::new();
+    server.initialize();
+    let config = server.enroll();
+    let mut answer = Transport::new(config.clone())
+        .unwrap()
+        .exchange(&discovery())
+        .unwrap();
+    let snapshot = answer.snapshot.as_mut().unwrap();
+    let task = Id::new_v4();
+    snapshot.tasks.push(SyncTask {
+        id: task,
+        title: "current".into(),
+        tag: None,
+        bucket: Bucket::Now,
+        created_at: 0,
+        versions: Versions::new(Id::new_v4()),
+    });
+    snapshot.focus.session = Some(Session {
+        id: Id::new_v4(),
+        task,
+        elapsed: 0,
+        running: true,
+        anchor: answer.server_time + 1,
+    });
+    let odd = Config {
+        url: answers_in_turn(vec![http(
+            "200 OK",
+            &serde_json::to_string(&answer).unwrap(),
+        )]),
+        ..config.clone()
+    };
+    let dir = server.dir.join("ubuntu");
+    assert!(setup(&dir, odd, Mode::Shared).is_err());
+    assert!(read_stage(&dir).unwrap().confirmed.is_none());
+}
+
+/// The end of setup is only taken as reached with a journal that will open.
+#[test]
+fn a_damaged_journal_does_not_pass_for_a_finished_setup() {
+    let mut server = Server::new();
+    let dir = server.dir.join("mac");
+    let mut local = Store::new();
+    local.add("one", Bucket::Next, None);
+    qf_core::save(&dir.join("tasks.json"), &local).unwrap();
+    let config = server.enroll();
+    let bad = Config {
+        token: "invalid".into(),
+        ..config.clone()
+    };
+    assert!(setup(&dir, bad, Mode::Initialize).is_err());
+    config.save(&dir).unwrap();
+    let mut stage = read_stage(&dir).unwrap();
+    resume(&dir).unwrap();
+    let mut journal: Envelope = read_private(&dir.join(STATE_FILE), MAX_ENVELOPE_BYTES).unwrap();
+    stage.next = 1;
+    stage.confirmed = Some(journal.confirmed.clone());
+    stage.server_time = journal.server_time;
+    stage.wall_time = journal.wall_time;
+    stage.save(&dir).unwrap();
+    // Normalizing it would give the task its number again, and hide this.
+    journal.handles.clear();
+    journal.next_handle = 1;
+    save_private(&dir.join(STATE_FILE), &journal, MAX_ENVELOPE_BYTES).unwrap();
+    let error = resume(&dir).unwrap_err().to_string();
+    assert!(error.contains("handle"), "{error}");
+    assert!(dir.join(SETUP_FILE).exists());
 }
