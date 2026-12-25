@@ -162,11 +162,8 @@ fn failed_predecessor_keeps_dependent_intents_and_independent_capture() {
     f.exchange(2);
     assert_eq!(f.client.envelope.recovery.len(), 1);
     assert_eq!(f.client.status(clock(2)).likely_conflicts, 1);
-    assert_eq!(
-        f.client.projected_snapshot().task(task).unwrap().title,
-        "remote"
-    );
-    assert!(f.client.projected_snapshot().task(independent).is_ok());
+    assert_eq!(f.client.projected().task(task).unwrap().title, "remote");
+    assert!(f.client.projected().task(independent).is_ok());
     f.exchange(3);
     f.exchange(4);
     assert_eq!(f.client.envelope.recovery.len(), 2);
@@ -313,7 +310,7 @@ fn full_pending_journal_refuses_new_capture_without_changing_existing_ids() {
             },
         ));
     }
-    full.register_handles().unwrap();
+    full.assign_handles().unwrap();
     // Capacity is checked before projection or a save.
     full.validate().unwrap();
     f.client.envelope = full.clone();
@@ -347,17 +344,17 @@ fn save_failure_before_rename_keeps_original_but_after_rename_adopts_identity() 
     );
     let mut candidate = old.clone();
     candidate.pending.push(command.clone());
-    candidate.register_handles().unwrap();
+    candidate.assign_handles().unwrap();
     assert!(f
         .client
-        .install_with(candidate.clone(), |_, _| Err(SaveError::BeforeCommit(
-            io::Error::other("disk full")
-        )))
+        .install_with(candidate.clone(), candidate.projection(), |_, _| Err(
+            SaveError::BeforeCommit(io::Error::other("disk full"))
+        ))
         .is_err());
     assert_eq!(f.client.envelope, old);
     let result = f
         .client
-        .install_with(candidate.clone(), |path, value| {
+        .install_with(candidate.clone(), candidate.projection(), |path, value| {
             let bytes = serde_json::to_vec_pretty(value).unwrap();
             crate::store::save_bytes_with_sync(path, &bytes, |_| {
                 Err(io::Error::other("directory sync failed"))
@@ -393,7 +390,7 @@ fn ack_post_rename_failure_adopts_removal_and_recovery_atomically() {
         reason: Rejection::Conflict,
     });
     f.client
-        .install_with(next.clone(), |path, value| {
+        .install_with(next.clone(), next.projection(), |path, value| {
             let bytes = serde_json::to_vec_pretty(value).unwrap();
             crate::store::save_bytes_with_sync(path, &bytes, |_| {
                 Err(io::Error::other("directory sync failed"))
@@ -694,4 +691,205 @@ fn boot_clock_reads_and_freshness_ends_at_five_seconds() {
     }));
     f.client.network_failed();
     assert!(!f.client.fresh(clock(1)));
+}
+
+/// Which file the journal is: each save puts a new one in its place.
+fn saved_as(f: &Fixture) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata(f.dir.join(STATE_FILE)).unwrap().ino()
+}
+
+/// A connected device asks what is new every few seconds, all day. An answer
+/// that nothing is costs no write; one that brings something is saved.
+#[test]
+fn a_poll_that_brings_nothing_new_is_not_saved() {
+    let mut f = Fixture::new();
+    f.add("one");
+    f.exchange(0);
+    let saved = saved_as(&f);
+    let envelope = f.client.envelope.clone();
+    for n in 1..200 {
+        f.exchange(n);
+        assert_eq!(f.client.status(clock(n)).state, ConnectionState::Online);
+    }
+    assert_eq!(saved_as(&f), saved);
+    assert_eq!(f.client.envelope, envelope);
+    assert_eq!(
+        f.client.server_now(clock(200)),
+        300,
+        "but the time is known"
+    );
+
+    let remote = Command::new(
+        &f.server.snapshot,
+        Action::Queued {
+            action: QueuedAction::Create {
+                task: Id::new_v4(),
+                title: "from elsewhere".into(),
+                tag: None,
+                bucket: Bucket::Next,
+            },
+        },
+    );
+    f.server.apply(&remote, 300).unwrap();
+    f.exchange(200);
+    assert_ne!(saved_as(&f), saved);
+    f.reopen();
+    assert_eq!(f.client.store(clock(201)).tasks.len(), 2);
+}
+
+/// The saved pair of clocks is what a start without the server tells the
+/// time by, so it is saved again once this device's clock is set.
+#[test]
+fn a_poll_saves_the_clocks_once_they_no_longer_agree() {
+    let mut f = Fixture::new();
+    let task = f.add("timed");
+    f.exchange(0);
+    f.client
+        .enqueue_focus(FocusAction::Promote { task }, clock(0))
+        .unwrap();
+    f.exchange(0);
+    let saved = saved_as(&f);
+    let at = |f: &mut Fixture, n: u64, ahead: u64| {
+        let clock = ClockSample {
+            wall: clock(n).wall + ahead,
+            ..clock(n)
+        };
+        let request = f.client.request().unwrap();
+        let response = f.response(&request, 100 + n);
+        f.client.accept(&request, response, clock).unwrap();
+        clock
+    };
+    // Whole seconds, and a reply that takes a moment, are not a clock set.
+    at(&mut f, 10, 1);
+    at(&mut f, 12, 2);
+    assert_eq!(saved_as(&f), saved);
+    let set = at(&mut f, 20, 3600);
+    assert_ne!(saved_as(&f), saved);
+    f.reopen();
+    let later = ClockSample {
+        wall: set.wall + 40,
+        boot: 0,
+    };
+    assert_eq!(
+        f.client
+            .store(later)
+            .current()
+            .unwrap()
+            .elapsed_secs(later.wall),
+        Some(60)
+    );
+}
+
+/// A server that restarted may tell a time a little before the last one it
+/// told. The history says it is the same queue, so its time is taken.
+#[test]
+fn a_server_clock_that_went_back_is_taken_as_it_is() {
+    let mut f = Fixture::new();
+    f.exchange(50);
+    f.exchange(20);
+    assert_eq!(f.client.status(clock(20)).state, ConnectionState::Online);
+    assert_eq!(f.client.server_now(clock(21)), 121);
+    let task = f.add("one");
+    f.exchange(21);
+    f.client
+        .enqueue_focus(FocusAction::Promote { task }, clock(21))
+        .unwrap();
+    assert!(matches!(
+        f.exchange(22).unwrap().outcome,
+        ReceiptOutcome::Applied { .. }
+    ));
+}
+
+/// The numbers of tasks gone for good are let go, so the journal does not
+/// grow with every task there ever was, and none is given out again.
+#[test]
+fn handles_go_with_their_tasks_and_are_never_given_again() {
+    let mut f = Fixture::new();
+    let first = f.add("first");
+    let second = f.add("second");
+    f.exchange(0);
+    f.exchange(0);
+    let handle = f.client.envelope.handle(first).unwrap();
+    f.client
+        .enqueue_focus(FocusAction::Promote { task: first }, clock(0))
+        .unwrap();
+    f.exchange(0);
+    f.client
+        .enqueue_focus(FocusAction::Complete, clock(1))
+        .unwrap();
+    f.exchange(1);
+    assert!(f.server.snapshot.task(first).is_err());
+    assert_eq!(
+        f.client.envelope.handle(first),
+        Some(handle),
+        "an undo would bring it back under the same number"
+    );
+    let third = f.add("third");
+    f.exchange(2);
+    assert!(f.client.envelope.confirmed.undo.is_none());
+    assert_eq!(f.client.envelope.handle(first), None);
+    assert_eq!(f.client.envelope.identity(handle), None);
+    let kept: Vec<Id> = f.client.envelope.handles.keys().copied().collect();
+    let mut live = vec![second, third];
+    live.sort();
+    assert_eq!(kept, live);
+    let fourth = f.add("fourth");
+    assert!(f.client.envelope.handle(fourth).unwrap() > handle + 2);
+}
+
+/// A save that fails is told as one, whatever the system calls the error:
+/// a file system can answer a sync with "invalid argument".
+#[test]
+fn a_failed_save_is_never_taken_for_a_refusal() {
+    let mut f = Fixture::new();
+    let mut candidate = f.client.envelope.clone();
+    candidate.suspension = Some(Suspension {
+        recovery: false,
+        message: "x".into(),
+    });
+    for kind in [io::ErrorKind::InvalidInput, io::ErrorKind::InvalidData] {
+        let result = f
+            .client
+            .install_with(candidate.clone(), candidate.projection(), |_, _| {
+                Err(SaveError::BeforeCommit(kind.into()))
+            });
+        assert!(matches!(result, Err(JournalError::Unsaved(_))));
+    }
+    let refused = f.client.enqueue_focus(FocusAction::Complete, clock(0));
+    assert!(matches!(refused, Err(JournalError::Refused(_))));
+}
+
+/// An edit the server would turn down for the queue's size is not taken,
+/// though it is one of many and the queue has room for them singly.
+#[test]
+fn an_edit_past_the_queue_s_size_is_refused_with_the_reason() {
+    let mut f = Fixture::new();
+    let mut full = f.client.envelope.clone();
+    let task = |n: usize| SyncTask {
+        id: Id::new_v4(),
+        title: format!("task {n}"),
+        tag: None,
+        bucket: Bucket::Next,
+        created_at: 0,
+        versions: Versions::new(Id::new_v4()),
+    };
+    full.confirmed.tasks = (1..MAX_TASKS).map(task).collect();
+    full.assign_handles().unwrap();
+    let projection = full.projection();
+    f.client
+        .install_with(full, projection, |_, _| Ok(()))
+        .unwrap();
+    f.add("the last that fits");
+    let refused = f
+        .client
+        .enqueue_queued(QueuedAction::Create {
+            task: Id::new_v4(),
+            title: "one more".into(),
+            tag: None,
+            bucket: Bucket::Later,
+        })
+        .unwrap_err();
+    assert_eq!(refused.to_string(), Rejection::Capacity.to_string());
+    assert_eq!(f.client.envelope.pending.len(), 1);
 }

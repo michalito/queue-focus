@@ -292,28 +292,15 @@ fn resume_locked(directory: &Path) -> Result<()> {
             checkpoint: Some(confirmed.checkpoint()),
             command: Some(command.clone()),
         };
+        // The saved command keeps its identity whatever this answer is.
         let response = transport.exchange(&request)?;
-        let receipt = response
-            .receipt
-            .as_ref()
-            .ok_or("setup response lacks a receipt")?;
-        if receipt.command != command.id
-            || response.snapshot.dataset != confirmed.dataset
-            || response.snapshot.generation != confirmed.generation
-            || response.snapshot.revision < confirmed.revision
-            || response.server_time < stage.server_time
-            || (response.snapshot.revision == confirmed.revision && response.snapshot != *confirmed)
+        response.verify(&request, confirmed)?;
+        if let Some(Receipt {
+            outcome: ReceiptOutcome::Rejected { reason },
+            ..
+        }) = response.receipt
         {
-            return Err("invalid setup response; saved command identity is unchanged".into());
-        }
-        match &receipt.outcome {
-            ReceiptOutcome::Applied { revision }
-                if *revision > confirmed.revision && *revision <= response.snapshot.revision => {}
-            ReceiptOutcome::Rejected { reason } => stage.recovery.push(RecoveryItem {
-                command,
-                reason: reason.clone(),
-            }),
-            _ => return Err("invalid setup receipt revision".into()),
+            stage.recovery.push(RecoveryItem { command, reason });
         }
         stage.next += 1;
         stage.confirmed = Some(response.snapshot);
@@ -334,7 +321,7 @@ fn resume_locked(directory: &Path) -> Result<()> {
     envelope.handles = stage.handles.clone();
     envelope.next_handle = stage.next_handle;
     envelope.recovery = stage.recovery.clone();
-    envelope.register_handles()?;
+    envelope.assign_handles()?;
     envelope.validate()?;
     let path = directory.join(STATE_FILE);
     if path.exists() {

@@ -11,10 +11,9 @@
 
 use super::{invalid, EngineError, Submitted};
 use crate::sync::{
-    Anchor, Client, ClockSample, FocusAction, Id, QueuedAction, SyncStatus, SyncTask,
+    Anchor, Client, ClockSample, FocusAction, Id, JournalError, QueuedAction, SyncStatus, SyncTask,
 };
 use crate::{Bucket, Outcome, QuickAdd, Store, Tag, Task, MAX_TITLE_CHARS};
-use std::io;
 
 #[cfg(test)]
 mod tests;
@@ -111,14 +110,14 @@ impl Shared {
         }
         let result = self.client.dismiss_recovery(command);
         self.refresh(clock);
-        result.map_err(command_error)
+        Ok(result?)
     }
 
     pub(super) fn retry(&mut self) -> Result<Outcome<()>, EngineError> {
         let clock = ClockSample::now()?;
         let result = self.client.resume_after_repair();
         self.refresh(clock);
-        result.map_err(command_error)
+        Ok(result?)
     }
 
     // ---- the requests ----------------------------------------------------
@@ -333,7 +332,7 @@ impl Shared {
             .identity(id)
             .ok_or_else(|| invalid("no such task"))?;
         self.client
-            .projected_snapshot()
+            .projected()
             .task(identity)
             .cloned()
             .map_err(|_| invalid("no such task"))
@@ -344,9 +343,7 @@ impl Shared {
         let clock = ClockSample::now()?;
         let result = self.client.enqueue_queued(action);
         self.refresh(clock);
-        result
-            .map(|outcome| outcome.map(|_| ()))
-            .map_err(command_error)
+        Ok(result?.map(|_| ()))
     }
 
     fn focus<T>(&mut self, action: FocusAction) -> Result<Submitted<T>, EngineError> {
@@ -368,7 +365,7 @@ impl Shared {
     ) -> Result<Submitted<T>, EngineError> {
         let result = self.client.enqueue_focus(action, clock);
         self.refresh(clock);
-        let outcome = result.map_err(command_error)?;
+        let outcome = result?;
         if let Some(warning) = outcome.warning {
             self.untold = Some(warning.to_string());
         }
@@ -381,15 +378,11 @@ fn bounded(title: &str) -> String {
     title.chars().take(MAX_TITLE_CHARS).collect()
 }
 
-/// The journal refuses a command it cannot take with invalid input or data;
-/// anything else is a failure to save.
-fn command_error(error: io::Error) -> EngineError {
-    if matches!(
-        error.kind(),
-        io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData
-    ) {
-        EngineError::InvalidArgument(error.to_string())
-    } else {
-        EngineError::Persistence(error)
+impl From<JournalError> for EngineError {
+    fn from(error: JournalError) -> Self {
+        match error {
+            JournalError::Refused(message) => EngineError::InvalidArgument(message),
+            JournalError::Unsaved(error) => EngineError::Persistence(error),
+        }
     }
 }

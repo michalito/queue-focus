@@ -469,6 +469,20 @@ impl Command {
         matches!(self.action, Action::Focus { .. })
     }
 
+    /// The task this command adds to the queue, if it adds one.
+    pub fn created_task(&self) -> Option<Id> {
+        match &self.action {
+            Action::Queued {
+                action: QueuedAction::Create { task, .. },
+            }
+            | Action::Focus {
+                action: FocusAction::Create { task, .. },
+                ..
+            } => Some(*task),
+            _ => None,
+        }
+    }
+
     pub fn fingerprint(&self) -> Result<String, Rejection> {
         fingerprint(self)
     }
@@ -517,6 +531,42 @@ pub struct ExchangeResponse {
     pub server_time: u64,
     pub snapshot: Snapshot,
     pub receipt: Option<Receipt>,
+}
+
+impl ExchangeResponse {
+    /// Whether this answers `request`, which was made from `confirmed`: the
+    /// same queue, no older than it was, and a receipt for the command that
+    /// was sent, if one was. Whether the snapshot is sound in itself is
+    /// `Snapshot::validate`'s to say, as it is saved.
+    pub fn verify(&self, request: &ExchangeRequest, confirmed: &Snapshot) -> Result<(), Rejection> {
+        let snapshot = &self.snapshot;
+        if request.version != PROTOCOL_VERSION
+            || self.version != PROTOCOL_VERSION
+            || request.checkpoint != Some(confirmed.checkpoint())
+            || snapshot.dataset != confirmed.dataset
+            || snapshot.generation != confirmed.generation
+            || snapshot.revision < confirmed.revision
+            || (snapshot.revision == confirmed.revision && snapshot != confirmed)
+        {
+            return Err(invalid("sync response does not extend the confirmed queue"));
+        }
+        match (&request.command, &self.receipt) {
+            (None, None) => Ok(()),
+            (Some(command), Some(receipt)) if receipt.command == command.id => {
+                match receipt.outcome {
+                    ReceiptOutcome::Applied { revision }
+                        if revision <= confirmed.revision || revision > snapshot.revision =>
+                    {
+                        Err(invalid("invalid receipt revision"))
+                    }
+                    _ => Ok(()),
+                }
+            }
+            _ => Err(invalid(
+                "sync response is missing the requested command receipt",
+            )),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -347,6 +347,29 @@ impl Server {
             ..self.config.clone()
         }
     }
+    /// Add a task as another device would, so there is something new.
+    pub fn add_elsewhere(&mut self, title: &str) {
+        let other = self.enroll();
+        let now = qf_core::unix_now();
+        let mut exchange = |request| self.database.exchange(&other.token, &request, now).unwrap();
+        let snapshot = exchange(fetch()).snapshot;
+        let command = Command::new(
+            &snapshot,
+            Action::Queued {
+                action: QueuedAction::Create {
+                    task: Id::new_v4(),
+                    title: title.into(),
+                    tag: None,
+                    bucket: Bucket::Next,
+                },
+            },
+        );
+        exchange(ExchangeRequest {
+            checkpoint: Some(snapshot.checkpoint()),
+            command: Some(command),
+            ..fetch()
+        });
+    }
     pub fn initialize(&mut self) -> PathBuf {
         let path = self.dir.join("mac");
         qf_core::save(&path.join("tasks.json"), &Store::new()).unwrap();
@@ -605,8 +628,9 @@ fn a_worker_that_died_sending_is_told_once() {
     }
 }
 
-/// A journal that cannot be written is told once, and tried again less and
-/// less often, until a write works; it is told again if it fails again.
+/// A journal that cannot be written for news from the server is told once,
+/// and tried again less and less often, until a write works; it is told
+/// again if it fails again.
 #[test]
 fn a_journal_that_cannot_be_written_is_told_once() {
     let mut server = Server::new();
@@ -626,6 +650,7 @@ fn a_journal_that_cannot_be_written_is_told_once() {
     // A directory where the journal belongs makes every write of it fail.
     fs::remove_file(&state).unwrap();
     fs::create_dir(&state).unwrap();
+    server.add_elsewhere("first");
     let blocked = pump(&mut worker, &mut client, 4);
     assert_eq!(blocked.len(), 1, "{blocked:?}");
     fs::remove_dir(&state).unwrap();
@@ -633,8 +658,10 @@ fn a_journal_that_cannot_be_written_is_told_once() {
     let written = pump(&mut worker, &mut client, 1);
     assert!(written.is_empty(), "{written:?}");
     assert!(state.is_file(), "a write worked");
+    assert_eq!(client.envelope().confirmed.tasks.len(), 1);
     fs::remove_file(&state).unwrap();
     fs::create_dir(&state).unwrap();
+    server.add_elsewhere("second");
     worker.wake();
     let again = pump(&mut worker, &mut client, 1);
     assert_eq!(again.len(), 1, "told again: {again:?}");

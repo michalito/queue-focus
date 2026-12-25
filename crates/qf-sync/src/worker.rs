@@ -151,9 +151,9 @@ impl Worker {
                                         self.next = 0;
                                     }
                                 }
-                                Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                                Err(JournalError::Refused(error)) => {
                                     client.network_failed();
-                                    update.warnings.push(error.to_string());
+                                    update.warnings.push(error);
                                     self.halted = true;
                                     let suspended = client.suspend("Sync could not reconcile the response. Check storage and server configuration, then retry; pending commands are retained.", false);
                                     update.warnings.extend(saved(suspended));
@@ -161,7 +161,7 @@ impl Worker {
                                 // The journal could not be written. Told when
                                 // that begins; tried again less and less often,
                                 // saying nothing new, until a write works.
-                                Err(error) => {
+                                Err(JournalError::Unsaved(error)) => {
                                     client.network_failed();
                                     if self.write_backoff == 0 {
                                         update.warnings.push(error.to_string());
@@ -239,7 +239,7 @@ impl Worker {
 
 /// What saving the journal said: a warning when it committed short of
 /// durable storage, or why it could not be saved at all.
-fn saved(result: io::Result<qf_core::Outcome<()>>) -> Option<String> {
+fn saved(result: Result<qf_core::Outcome<()>, JournalError>) -> Option<String> {
     match result {
         Ok(outcome) => outcome.warning.map(|w| w.to_string()),
         Err(error) => Some(error.to_string()),

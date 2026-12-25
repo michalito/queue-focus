@@ -110,6 +110,33 @@ impl ServerState {
         })
     }
 
+    /// The state as far as a device knows it, from the queue it last
+    /// confirmed: to replay its own edits over, and to check a change against
+    /// before sending it. Tombstones and the undo record are the server's.
+    pub(super) fn from_confirmed(confirmed: &Snapshot) -> Self {
+        Self {
+            snapshot: Snapshot {
+                undo: None,
+                ..confirmed.clone()
+            },
+            used_ids: confirmed.tasks.iter().map(|t| t.id).collect(),
+            undo: None,
+        }
+    }
+
+    /// Show an edit that is still to be sent as the server would apply it. A
+    /// refused one changes nothing. There is no new revision: that is the
+    /// server's to make, and hashing the queue for each edit of a long
+    /// journal is what made replaying one slow.
+    pub(super) fn replay(
+        &mut self,
+        command: Id,
+        action: &QueuedAction,
+        now: u64,
+    ) -> Result<(), Rejection> {
+        self.queued(command, action, now)
+    }
+
     /// Reject atomically: none of the receiver changes on error. `now` is the
     /// server's persisted, nondecreasing seconds timestamp, supplied by storage.
     pub fn apply(&mut self, command: &Command, now: u64) -> Result<(), Rejection> {
@@ -239,6 +266,8 @@ impl ServerState {
         Ok(())
     }
 
+    /// Each edit is checked in full before it changes anything, which
+    /// `replay` depends on.
     fn queued(&mut self, command: Id, action: &QueuedAction, now: u64) -> Result<(), Rejection> {
         match action {
             QueuedAction::Create {
