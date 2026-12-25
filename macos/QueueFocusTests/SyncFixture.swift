@@ -45,10 +45,13 @@ struct SyncDirectory {
 final class RefusingSyncServer: Sendable {
     static let reason = "The queue changed on another device. Review this change."
     let url: String
+    /// Every answer passes through it, once it is open.
+    private let gate = DispatchSemaphore(value: 0)
 
     struct CannotListen: Error {}
 
-    init() throws {
+    /// A server that is `held` takes requests, and answers once it is let go.
+    init(held: Bool = false) throws {
         let listener = socket(AF_INET, SOCK_STREAM, 0)
         var address = sockaddr_in()
         address.sin_family = sa_family_t(AF_INET)
@@ -61,25 +64,43 @@ final class RefusingSyncServer: Sendable {
         }
         guard listener >= 0, bound else { throw CannotListen() }
         url = "http://127.0.0.1:\(UInt16(bigEndian: address.sin_port))"
-        Thread.detachNewThread {
+        if !held { letGo() }
+        Thread.detachNewThread { [gate] in
             while true {
                 let client = accept(listener, nil, nil)
                 guard client >= 0 else { return }
-                let connection = FileHandle(fileDescriptor: client, closeOnDealloc: true)
-                if let request = Self.request(on: connection) {
-                    try? connection.write(contentsOf: Self.answer(to: request))
+                // A client that has gone is an error to write to, not a
+                // signal, which would end the tests.
+                var on: Int32 = 1
+                setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
+                if let request = Self.request(on: client) {
+                    gate.wait()
+                    gate.signal()
+                    let answer = [UInt8](Self.answer(to: request))
+                    var sent = 0
+                    while sent < answer.count {
+                        let more = answer[sent...].withUnsafeBytes { write(client, $0.baseAddress, $0.count) }
+                        guard more > 0 else { break }
+                        sent += more
+                    }
                 }
+                close(client)
             }
         }
     }
 
+    func letGo() {
+        gate.signal()
+    }
+
     /// The device a request comes from and its JSON body, once both are in.
-    private static func request(on connection: FileHandle) -> (device: String, body: [String: Any])? {
+    private static func request(on client: Int32) -> (device: String, body: [String: Any])? {
         var received = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
         while true {
-            let more = connection.availableData
-            guard !more.isEmpty else { return nil }
-            received.append(more)
+            let count = read(client, &buffer, buffer.count)
+            guard count > 0 else { return nil }
+            received.append(contentsOf: buffer[..<count])
             guard let end = received.range(of: Data("\r\n\r\n".utf8)) else { continue }
             var headers: [String: String] = [:]
             for line in String(decoding: received[..<end.lowerBound], as: UTF8.self).components(separatedBy: "\r\n") {

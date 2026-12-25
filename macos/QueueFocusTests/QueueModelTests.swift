@@ -147,12 +147,14 @@ private final class Fixture {
     /// The refusal can come in with a request that fails for a reason of its
     /// own. Whoever made that request, a shortcut or a link too, hears that.
     @Test func aRequestThatFailsSaysItsOwnReasonThoughARefusalComesWithIt() throws {
-        let server = try RefusingSyncServer()
+        let server = try RefusingSyncServer(held: true)
         let dir = try SyncDirectory(server: server.url)
         defer { dir.remove() }
         let model = QueueModel(engine: try QueueEngine(dir: dir.url.path))
         #expect(model.add("from here") == .added)
-        // Not a suspension between them, so word of the answer cannot be
+        #expect(model.recoveryChanges.isEmpty)
+        server.letGo()
+        // Not a suspension from here on, so word of the answer cannot be
         // acted on first: one of these requests is what takes it in.
         let deadline = ContinuousClock.now + .seconds(5)
         while model.recoveryChanges.isEmpty, ContinuousClock.now < deadline {
