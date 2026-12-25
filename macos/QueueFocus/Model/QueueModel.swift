@@ -126,7 +126,7 @@ final class QueueModel {
         recoveryChanges = engine.syncRecovery()
         // A receipt kept from before the app started was told then.
         if let settlement = snapshot.sync?.lastFocusSettlement { inbox.alreadyTold(settlement) }
-        engine.listenForSyncReplies(listener: SyncReplies { [weak self] in self?.takeSyncReply() })
+        engine.listenForSyncReplies(listener: SyncReplies { [weak self] in self?.showSyncReply() })
     }
 
     // MARK: Reading
@@ -380,9 +380,8 @@ final class QueueModel {
     /// The sync server has answered: show what it said at once, not a tick
     /// later. A change to Now is confirmed when the server confirms it, and
     /// edits made offline go out one after the other.
-    private func takeSyncReply() {
+    private func showSyncReply() {
         now = clock()
-        hear(engine.takeSyncReply())
         refresh()
     }
 
@@ -457,7 +456,12 @@ final class QueueModel {
         }
     }
 
+    /// Take in what the sync server has answered, then show everything
+    /// afresh. In that order: the status keeps the last receipt to Now, and
+    /// read before the events that led up to it, it would be told ahead of
+    /// them, and again in its own turn after many.
     private func refresh() {
+        hear(engine.takeSyncReply())
         let snapshot = engine.snapshot()
         if snapshot != self.snapshot { self.snapshot = snapshot }
         let recovery = engine.syncRecovery()

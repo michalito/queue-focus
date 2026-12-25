@@ -1,10 +1,10 @@
 /// The sync server's receipts as the model hears them.
 ///
-/// A receipt comes two ways: once as an event on the engine's tick, and
-/// again on every refresh while it is the last one kept in the sync status.
-/// Either can come first, and the event can be lost. The inbox tells each
-/// receipt once, however it came, and holds a receipt for an add field that
-/// waits for it, for as long as that field is there.
+/// A receipt comes two ways: once as an event, and again on every refresh
+/// while it is the last one kept in the sync status. The model hears the
+/// events first, so the status only tells one that no event brought. The
+/// inbox tells each receipt once, however it came, and holds a receipt for
+/// an add field that waits for it, for as long as that field is there.
 ///
 /// A refusal is told on the message line during the run it arrives in. The
 /// lasting record of it is the recovery item the core keeps, which the sync

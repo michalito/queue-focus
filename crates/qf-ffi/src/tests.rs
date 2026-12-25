@@ -43,7 +43,7 @@ fn invalid_message<T: fmt::Debug>(result: Result<T, QfError>) -> String {
 const NOBODY: &str = "http://127.0.0.1:0";
 
 /// A directory set up for sync with the server at `url`, and that server's
-/// queue as this device has confirmed it.
+/// queue as this device has confirmed it, with one task in Next.
 fn synced_dir(name: &str, url: &str) -> (PathBuf, qf_core::sync::ServerState) {
     use qf_core::sync::*;
     let dir = temp_dir(name);
@@ -54,7 +54,13 @@ fn synced_dir(name: &str, url: &str) -> (PathBuf, qf_core::sync::ServerState) {
             &Command::new(
                 &server.snapshot,
                 Action::Initialize {
-                    tasks: vec![],
+                    tasks: vec![SeedTask {
+                        id: Id::new_v4(),
+                        title: "there already".into(),
+                        tag: None,
+                        bucket: qf_core::Bucket::Next,
+                        created_at: 0,
+                    }],
                     timer: None,
                 },
             ),
@@ -132,8 +138,8 @@ fn serve(listener: std::net::TcpListener, mut server: qf_core::sync::ServerState
 }
 
 /// Edits made offline go out faster than the clock ticks, so many can be
-/// settled between two ticks. Each is handed over, however many came before
-/// it: a refusal at the end of them is told from its settlement alone.
+/// settled between two ticks. Each is handed over once and in its turn,
+/// however many came before it: a refusal is told from its settlement alone.
 #[test]
 fn every_settlement_is_handed_over_however_many_come_at_once() {
     use qf_core::sync::{Action, Command, QueuedAction};
@@ -143,30 +149,32 @@ fn every_settlement_is_handed_over_however_many_come_at_once() {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let (dir, mut server) = synced_dir("settlements", &url);
         let engine = open(&dir);
+        // Another device has renamed the task since this one last heard, so
+        // the rename made here, after all the rest, comes too late.
+        let task = &server.snapshot.tasks[0];
+        let elsewhere = QueuedAction::Rename {
+            task: task.id,
+            expected: task.versions.title,
+            title: "renamed elsewhere".into(),
+        };
+        let elsewhere = Command::new(&server.snapshot, Action::Queued { action: elsewhere });
+        server.apply(&elsewhere, qf_core::unix_now()).unwrap();
+
         // All made before the first is sent, as they are offline.
-        let task = engine.lock().engine.add("to be renamed", None).unwrap();
-        let task = task.applied().unwrap().value;
+        let task = engine.snapshot().next[0].id;
         for n in 1..EDITS {
             let added = engine.lock().engine.add(&format!("edit {n}"), None);
             assert!(added.unwrap().applied().is_some());
         }
         let renamed = engine.lock().engine.rename(task, "too late");
         assert!(renamed.unwrap().applied().is_some());
-        let (device, created) = {
+        let (device, sent) = {
             let state = engine.lock();
             let envelope = state.engine.sync_envelope().unwrap();
-            (envelope.device.to_string(), envelope.pending[0].clone())
+            let sent: Vec<String> = envelope.pending.iter().map(|c| c.id.to_string()).collect();
+            (envelope.device.to_string(), sent)
         };
-        // The first was sent, though its answer was lost, and another device
-        // has renamed that task since: the rename made here comes too late.
-        server.apply(&created, qf_core::unix_now()).unwrap();
-        let elsewhere = QueuedAction::Rename {
-            task: created.created_task().unwrap(),
-            expected: created.id,
-            title: "renamed elsewhere".into(),
-        };
-        let elsewhere = Command::new(&server.snapshot, Action::Queued { action: elsewhere });
-        server.apply(&elsewhere, qf_core::unix_now()).unwrap();
+        assert_eq!(sent.len(), EDITS);
         serve(listener, server, device);
 
         let mut settled = Vec::new();
@@ -182,8 +190,12 @@ fn every_settlement_is_handed_over_however_many_come_at_once() {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         settled.extend(engine.tick(0, noon(), 0).unwrap().settlements);
-        assert_eq!(settled.len(), EDITS + 1);
-        assert!(!settled.last().unwrap().applied);
+        let heard: Vec<String> = settled.iter().map(|s| s.command_id.clone()).collect();
+        assert_eq!(heard, sent);
+        let (last, rest) = settled.split_last().unwrap();
+        assert!(!last.applied && last.message.is_some());
+        assert!(rest.iter().all(|settlement| settlement.applied));
+        assert!(engine.take_sync_reply().is_empty());
         drop(engine);
         fs::remove_dir_all(dir).unwrap();
     }

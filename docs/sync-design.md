@@ -60,8 +60,8 @@ rather than one command per tick. SSE, long polling and database replication
 are deferred.
 The menu-bar current task is always visible, so the initial two-second polling
 interval applies even with the windows closed. A poll that brings nothing new
-must therefore cost next to nothing: no write on either side, and no queue on
-the wire (see [Idle polls](#idle-polls)).
+must therefore cost next to nothing: no write but the server's clock, once a
+minute, and no queue on the wire (see [Idle polls](#idle-polls)).
 
 ## Identity and versions
 
@@ -360,8 +360,9 @@ then refused. Hosts refresh on every tick and disable the controls that
 change Now while it is false. An extension running against an older
 service, which lacks both fields, falls back to `state == online && pending
 == 0` and the raw `message`.
-A `CommandSettled` signal reports a durably processed receipt; FFI drains
-equivalent settlement events on tick. Events are conveniences, not durable
+A `CommandSettled` signal reports a durably processed receipt; the FFI hands
+over equivalent settlement events, every one and in order, as a reply is taken
+in or with the next tick. A host hears them before it reads the status. Events are conveniences, not durable
 truth: snapshots/status retain the pending state and undo eligibility.
 
 New Swift and extension code offer sync undo only from the server metadata,
