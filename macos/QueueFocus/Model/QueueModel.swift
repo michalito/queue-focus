@@ -33,9 +33,10 @@ enum AddResult: Equatable {
     /// A task for the shared Now, sent: the server decides it. The string
     /// is the command its settlement will name.
     case pending(String)
-    /// Nothing was added: the text had no title, or the engine refused and
-    /// the message line says why.
-    case notAdded
+    /// There was no text to add.
+    case empty
+    /// Refused, or not saved; the message says why.
+    case failed(String)
 }
 
 /// What a request came to, as the engine answered it. The engine's
@@ -178,11 +179,11 @@ final class QueueModel {
     @discardableResult
     func add(_ text: String, asCurrent: Bool = false) -> AddResult {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return .notAdded }
+        guard !text.isEmpty else { return .empty }
         switch perform({ try engine.add(text: text, bucket: asCurrent ? .now : nil) }) {
         case .done: return .added
         case .pending(let command): return .pending(command)
-        case .failed: return .notAdded
+        case .failed(let message): return .failed(message)
         }
     }
 
@@ -438,22 +439,24 @@ final class QueueModel {
     // MARK: Plumbing
 
     /// Run a request; on failure say why on the message line. Either way the
-    /// snapshot is fresh afterwards, since a failure can follow a change.
+    /// snapshot is fresh afterwards, since a failure can follow a change. A
+    /// refusal of something else can come with it: the line then says why
+    /// this failed, as the user has only just asked for it, and the refusal
+    /// stays listed in Settings.
     @discardableResult
     private func perform<T>(_ request: () throws -> T) -> RequestResult<T> {
-        defer { refresh() }
+        let result: RequestResult<T>
         do {
-            let value = try request()
-            actionError = nil
-            return .done(value)
+            result = .done(try request())
         } catch QfError.Pending(let command, _) {
-            actionError = nil
-            return .pending(command)
+            result = .pending(command)
         } catch {
-            let message = Self.describe(error)
-            actionError = message
-            return .failed(message)
+            result = .failed(Self.describe(error))
         }
+        actionError = nil
+        refresh()
+        if case .failed(let message) = result { actionError = message }
+        return result
     }
 
     /// Take in what the sync server has answered, then show everything
@@ -461,7 +464,7 @@ final class QueueModel {
     /// read before the events that led up to it, it would be told ahead of
     /// them, and again in its own turn after many.
     private func refresh() {
-        hear(engine.takeSyncReply())
+        if self.snapshot.sync != nil { hear(engine.takeSyncReply()) }
         let snapshot = engine.snapshot()
         if snapshot != self.snapshot { self.snapshot = snapshot }
         let recovery = engine.syncRecovery()

@@ -40,7 +40,7 @@ final class AddDraft {
             awaiting = (command, text)
             host.awaitSettlement(of: command, by: self)
             return settle(with: host)
-        case .notAdded:
+        case .empty, .failed:
             return false
         }
     }

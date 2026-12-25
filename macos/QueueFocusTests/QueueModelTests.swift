@@ -114,7 +114,7 @@ private final class Fixture {
     /// asked again at once: the second answer only comes if the first was
     /// taken in, as that is what sends the second request.
     @Test func anAnswerFromTheSyncServerIsTakenInWithoutATick() async throws {
-        let dir = try OfflineSyncDirectory()
+        let dir = try SyncDirectory()
         defer { dir.remove() }
         let model = QueueModel(engine: try QueueEngine(dir: dir.url.path))
         var changes = 0
@@ -126,6 +126,41 @@ private final class Fixture {
             try await Task.sleep(for: .milliseconds(10))
         }
         #expect(changes >= ticked + 2)
+    }
+
+    /// A refusal from the server is told as it comes, with no tick.
+    @Test func aRefusalIsToldAsItComes() async throws {
+        let server = try RefusingSyncServer()
+        let dir = try SyncDirectory(server: server.url)
+        defer { dir.remove() }
+        let model = QueueModel(engine: try QueueEngine(dir: dir.url.path))
+        #expect(model.add("from here") == .added, "shown until the server says no")
+        let deadline = ContinuousClock.now + .seconds(5)
+        while model.actionError == nil, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(model.actionError == RefusingSyncServer.reason)
+        #expect(model.recoveryChanges.count == 1)
+        #expect(model.snapshot.next.isEmpty)
+    }
+
+    /// The refusal can come in with a request that fails for a reason of its
+    /// own. Whoever made that request, a shortcut or a link too, hears that.
+    @Test func aRequestThatFailsSaysItsOwnReasonThoughARefusalComesWithIt() throws {
+        let server = try RefusingSyncServer()
+        let dir = try SyncDirectory(server: server.url)
+        defer { dir.remove() }
+        let model = QueueModel(engine: try QueueEngine(dir: dir.url.path))
+        #expect(model.add("from here") == .added)
+        // Not a suspension between them, so word of the answer cannot be
+        // acted on first: one of these requests is what takes it in.
+        let deadline = ContinuousClock.now + .seconds(5)
+        while model.recoveryChanges.isEmpty, ContinuousClock.now < deadline {
+            Thread.sleep(forTimeInterval: 0.02)
+            #expect(model.add("#w @later") == .failed("empty title"))
+            #expect(model.actionError == "empty title")
+        }
+        #expect(model.recoveryChanges.count == 1, "and the refusal is listed")
     }
 
     @Test func problemsReachTheMessageLineAndWhoeverListens() throws {
@@ -201,14 +236,14 @@ private final class Fixture {
 
     @Test func blankTextAddsNothingAndSaysNothing() throws {
         let f = try Fixture()
-        #expect(f.model.add("   ") == .notAdded)
+        #expect(f.model.add("   ") == .empty)
         #expect(f.model.actionError == nil)
         #expect(f.model.snapshot.revision == 0)
     }
 
     @Test func aRefusedAddSaysWhy() throws {
         let f = try Fixture()
-        #expect(f.model.add("#w @later") == .notAdded)
+        #expect(f.model.add("#w @later") == .failed("empty title"))
         #expect(f.model.actionError == "empty title")
         // The next request that works clears the message.
         #expect(f.model.add("real") == .added)

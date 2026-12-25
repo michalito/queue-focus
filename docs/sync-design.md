@@ -362,8 +362,9 @@ service, which lacks both fields, falls back to `state == online && pending
 == 0` and the raw `message`.
 A `CommandSettled` signal reports a durably processed receipt; the FFI hands
 over equivalent settlement events, every one and in order, as a reply is taken
-in or with the next tick. A host hears them before it reads the status. Events are conveniences, not durable
-truth: snapshots/status retain the pending state and undo eligibility.
+in or with the next tick, and the Mac model hears them before it reads the
+status. Events are conveniences, not durable truth: snapshots/status retain the
+pending state and undo eligibility.
 
 New Swift and extension code offer sync undo only from the server metadata,
 never merely because Complete returned successfully. Queued completions in

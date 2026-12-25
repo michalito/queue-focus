@@ -34,18 +34,15 @@ struct AddTaskIntent: AppIntent {
     @MainActor
     func perform() async throws -> some IntentResult & ProvidesDialog {
         guard let model = IntentHost.model else { throw IntentFailure.notOpen }
-        // Blank text asks nothing of the engine, so it leaves no reason of
-        // its own: an earlier one would be wrong.
-        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            throw IntentFailure.failed("There was nothing to add.")
-        }
         switch model.add(text, asCurrent: asCurrent) {
         case .added:
             return .result(dialog: "Added.")
         case .pending:
             return .result(dialog: "Sent, waiting for confirmation.")
-        case .notAdded:
-            throw IntentFailure.failed(model.actionError ?? "The task could not be added.")
+        case .empty:
+            throw IntentFailure.failed("There was nothing to add.")
+        case .failed(let reason):
+            throw IntentFailure.failed(reason)
         }
     }
 }
