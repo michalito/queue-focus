@@ -1,6 +1,6 @@
 use super::*;
 use qf_core::{sync::*, Bucket, Store};
-use qf_sync_server::Database;
+use qf_sync_server::{Caller, Database};
 use std::{
     fs,
     io::{Read, Write},
@@ -94,7 +94,7 @@ fn native_retry_restarts_suspended_transport_with_the_same_pending_command() {
     .save(&directory)
     .unwrap();
     let mut database = Database::open(&server.dir.join("server/queue.db")).unwrap();
-    let token = server.config.token.clone();
+    let device = caller(&server.config);
     let peer = thread::spawn(move || {
         let mut requests = vec![];
         for attempt in 0..2 {
@@ -125,7 +125,7 @@ fn native_retry_restarts_suspended_transport_with_the_same_pending_command() {
                 ("401 Unauthorized", vec![])
             } else {
                 let response = database
-                    .exchange(&token, &request, qf_core::unix_now())
+                    .exchange(&device, &request, qf_core::unix_now())
                     .unwrap();
                 ("200 OK", serde_json::to_vec(&response).unwrap())
             };
@@ -258,6 +258,15 @@ fn two_native_hosts_share_queue_now_pause_and_settlement() {
     );
 }
 
+/// The device `config` is for, as the server's database is told of it.
+pub(crate) fn caller(config: &Config) -> Caller {
+    Caller {
+        token: config.token.clone(),
+        device: config.device,
+        takes_unchanged: false,
+    }
+}
+
 pub(crate) struct Server {
     pub dir: PathBuf,
     pub database: Database,
@@ -293,9 +302,8 @@ fn worker_reopen_discards_old_response_and_retries_durable_head_once() {
         .exchange(&engine.sync_client_mut().unwrap().request().unwrap())
         .unwrap();
     assert_eq!(
-        response.snapshot.tasks.len(),
-        1,
-        "receipt retry cannot duplicate the create"
+        response.snapshot, None,
+        "the server has the one task the engine shows, and no second"
     );
     assert!(engine.sync_status().unwrap().message.is_none());
 }
@@ -349,10 +357,10 @@ impl Server {
     }
     /// Add a task as another device would, so there is something new.
     pub fn add_elsewhere(&mut self, title: &str) {
-        let other = self.enroll();
+        let other = caller(&self.enroll());
         let now = qf_core::unix_now();
-        let mut exchange = |request| self.database.exchange(&other.token, &request, now).unwrap();
-        let snapshot = exchange(fetch()).snapshot;
+        let mut exchange = |request| self.database.exchange(&other, &request, now).unwrap();
+        let snapshot = exchange(fetch()).snapshot.unwrap();
         let command = Command::new(
             &snapshot,
             Action::Queued {
@@ -572,6 +580,7 @@ fn transport_rejects_wrong_device_and_exposes_history_recovery_without_queue_ove
         .exchange(&fetch())
         .unwrap()
         .snapshot
+        .unwrap()
         .tasks
         .is_empty());
     server.database.restore_generation().unwrap();

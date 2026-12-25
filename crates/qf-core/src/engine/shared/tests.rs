@@ -63,7 +63,7 @@ impl Fixture {
             version: PROTOCOL_VERSION,
             device: client.envelope().device,
             server_time: clock.wall,
-            snapshot: self.server.snapshot.clone(),
+            snapshot: Some(self.server.snapshot.clone()),
             receipt,
         };
         let settlement = client.accept(&request, response, clock).unwrap().value;

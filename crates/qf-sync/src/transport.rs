@@ -178,7 +178,8 @@ impl Transport {
             .client
             .post(self.endpoint.clone())
             .bearer_auth(&self.config.token)
-            .header("x-queue-focus-device", self.config.device.to_string())
+            .header(DEVICE_HEADER, self.config.device.to_string())
+            .header(ACCEPT_HEADER, ACCEPT_UNCHANGED)
             .header("content-type", "application/json")
             .body(bytes)
             .send()
@@ -212,7 +213,10 @@ impl Transport {
             serde_json::from_slice(&bytes).map_err(|_| Failure::InvalidResponse)?;
         if response.version != PROTOCOL_VERSION
             || response.device != self.config.device
-            || response.snapshot.validate().is_err()
+            || response
+                .snapshot
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.validate().is_err())
         {
             return Err(Failure::InvalidResponse);
         }

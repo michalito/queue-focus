@@ -1,13 +1,15 @@
-use crate::{Database, Error};
+use crate::{Caller, Database, Error};
 use axum::{
-    extract::{DefaultBodyLimit, Extension, Request, State},
+    extract::{rejection::JsonRejection, DefaultBodyLimit, Extension, Request, State},
     http::{HeaderMap, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
-use qf_core::sync::{ExchangeRequest, Rejection, MAX_HTTP_BYTES};
+use qf_core::sync::{
+    ExchangeRequest, Rejection, ACCEPT_HEADER, ACCEPT_UNCHANGED, DEVICE_HEADER, MAX_HTTP_BYTES,
+};
 use serde::Serialize;
 use std::sync::{Arc, Mutex};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -76,24 +78,14 @@ async fn exchange(
     State(app): State<App>,
     Extension(permit): Extension<Arc<OwnedSemaphorePermit>>,
     headers: HeaderMap,
-    Json(request): Json<ExchangeRequest>,
+    request: Result<Json<ExchangeRequest>, JsonRejection>,
 ) -> Response {
-    let token = headers
-        .get("authorization")
-        .and_then(|h| h.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer "))
-        .unwrap_or("")
-        .to_owned();
-    if token.is_empty() || token.len() > 256 {
+    let Some(caller) = caller(&headers) else {
         return response_error(Error::Unauthorized);
-    }
-    let Some(device) = headers
-        .get("x-queue-focus-device")
-        .and_then(|h| h.to_str().ok())
-        .and_then(|s| s.parse::<qf_core::sync::Id>().ok())
-        .filter(|id| !id.is_nil())
-    else {
-        return response_error(Error::Unauthorized);
+    };
+    let Json(request) = match request {
+        Ok(request) => request,
+        Err(rejection) => return failure(rejection.status(), rejection.body_text(), None),
     };
     let result = tokio::task::spawn_blocking(move || {
         let _permit = permit;
@@ -101,7 +93,7 @@ async fn exchange(
             .database
             .lock()
             .map_err(|_| Error::Storage("database worker failed".into()))?;
-        database.exchange_for_device(&token, device, &request, qf_core::unix_now())
+        database.exchange(&caller, &request, qf_core::unix_now())
     })
     .await;
     match result {
@@ -111,37 +103,48 @@ async fn exchange(
     }
 }
 
+fn caller(headers: &HeaderMap) -> Option<Caller> {
+    let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+    Some(Caller {
+        token: header("authorization")?
+            .strip_prefix("Bearer ")
+            .filter(|token| !token.is_empty())?
+            .to_owned(),
+        device: header(DEVICE_HEADER)?.parse().ok()?,
+        takes_unchanged: header(ACCEPT_HEADER)
+            .is_some_and(|accepts| accepts.split(',').any(|a| a.trim() == ACCEPT_UNCHANGED)),
+    })
+}
+
+/// How the server says no. Devices tell its word from a proxy's by both
+/// fields being there, so both always are.
 #[derive(Serialize)]
 struct Failure {
     message: String,
     reason: Option<Rejection>,
 }
 
+fn failure(status: StatusCode, message: String, reason: Option<Rejection>) -> Response {
+    (status, Json(Failure { message, reason })).into_response()
+}
+
 fn response_error(error: Error) -> Response {
-    let (status, message, reason) = match error {
-        Error::Unauthorized => (
-            StatusCode::UNAUTHORIZED,
-            Error::Unauthorized.to_string(),
-            None,
-        ),
-        Error::ReceiptMismatch => (
-            StatusCode::CONFLICT,
-            Error::ReceiptMismatch.to_string(),
-            None,
-        ),
+    let message = error.to_string();
+    match error {
+        Error::Unauthorized => failure(StatusCode::UNAUTHORIZED, message, None),
+        Error::ReceiptMismatch => failure(StatusCode::CONFLICT, message, None),
         Error::Protocol(reason) => {
             let status = match reason {
                 Rejection::WrongDataset | Rejection::HistoryMismatch => StatusCode::CONFLICT,
                 _ => StatusCode::BAD_REQUEST,
             };
-            (status, reason.to_string(), Some(reason))
+            failure(status, message, Some(reason))
         }
-        Error::Invalid(message) => (StatusCode::BAD_REQUEST, message, None),
-        Error::Storage(_) => (
+        Error::Invalid(_) => failure(StatusCode::BAD_REQUEST, message, None),
+        Error::Storage(_) => failure(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Sync storage is unavailable. Retry the same command.".into(),
             None,
         ),
-    };
-    (status, Json(Failure { message, reason })).into_response()
+    }
 }

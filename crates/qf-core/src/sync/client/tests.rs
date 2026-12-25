@@ -58,7 +58,7 @@ impl Fixture {
             version: PROTOCOL_VERSION,
             device: self.client.envelope.device,
             server_time: time,
-            snapshot: self.server.snapshot.clone(),
+            snapshot: Some(self.server.snapshot.clone()),
             receipt,
         }
     }
@@ -891,5 +891,40 @@ fn an_edit_past_the_queue_s_size_is_refused_with_the_reason() {
         })
         .unwrap_err();
     assert_eq!(refused.to_string(), Rejection::Capacity.to_string());
+    assert_eq!(f.client.envelope.pending.len(), 1);
+}
+
+/// A server that has nothing new may say so without the queue. That is only
+/// an answer to a question: a command needs its receipt, and one that was
+/// applied changed the queue.
+#[test]
+fn an_answer_without_the_queue_keeps_the_confirmed_one() {
+    let mut f = Fixture::new();
+    f.add("one");
+    f.exchange(0);
+    let saved = saved_as(&f);
+    let request = f.client.request().unwrap();
+    let unchanged = ExchangeResponse {
+        snapshot: None,
+        ..f.response(&request, 103)
+    };
+    f.client
+        .accept(&request, unchanged.clone(), clock(3))
+        .unwrap();
+    assert_eq!(f.client.status(clock(3)).state, ConnectionState::Online);
+    assert_eq!(f.client.server_now(clock(4)), 104);
+    assert_eq!(f.client.store(clock(4)).tasks.len(), 1);
+    assert_eq!(saved_as(&f), saved);
+
+    f.add("two");
+    let request = f.client.request().unwrap();
+    let without_receipt = f.client.accept(&request, unchanged, clock(4));
+    assert!(matches!(without_receipt, Err(JournalError::Refused(_))));
+    let without_queue = ExchangeResponse {
+        snapshot: None,
+        ..f.response(&request, 104)
+    };
+    let without_queue = f.client.accept(&request, without_queue, clock(4));
+    assert!(matches!(without_queue, Err(JournalError::Refused(_))));
     assert_eq!(f.client.envelope.pending.len(), 1);
 }

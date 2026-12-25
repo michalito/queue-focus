@@ -151,20 +151,21 @@ impl Client {
                 "sync response does not belong to this queue",
             ));
         }
-        response.verify(request, &self.envelope.confirmed)?;
-
         let server_time = response.server_time;
-        let news = response.receipt.is_some() || response.snapshot != self.envelope.confirmed;
-        let outcome = if news || !self.envelope.clocks_agree(server_time, clock.wall) {
+        let (snapshot, receipt) = response.verify(request, &self.envelope.confirmed)?;
+        let nothing_new = snapshot.is_none() && receipt.is_none();
+        let outcome = if nothing_new && self.envelope.clocks_agree(server_time, clock.wall) {
+            Outcome::saved(None)
+        } else {
             let mut candidate = self.envelope.clone();
-            let settlement = response.receipt.map(|receipt| candidate.settle(receipt));
-            candidate.confirmed = response.snapshot;
+            let settlement = receipt.map(|receipt| candidate.settle(receipt));
+            if let Some(snapshot) = snapshot {
+                candidate.confirmed = snapshot;
+            }
             candidate.server_time = server_time;
             candidate.wall_time = clock.wall;
             candidate.assign_handles()?;
             self.install(candidate)?.map(|()| settlement)
-        } else {
-            Outcome::saved(None)
         };
         self.observation = Some(Observation { clock, server_time });
         self.online = self.durability.is_none();

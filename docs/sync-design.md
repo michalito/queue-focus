@@ -56,7 +56,9 @@ local edit, and retries with bounded exponential backoff to 30 seconds after
 failure. Foreground/wake requests a fresh exchange. Only one exchange is in
 flight per client. SSE and database replication are deferred.
 The menu-bar current task is always visible, so the initial two-second polling
-interval applies even with the windows closed.
+interval applies even with the windows closed. A poll that brings nothing new
+must therefore cost next to nothing: no write on either side, and no queue on
+the wire (see [Idle polls](#idle-polls)).
 
 ## Identity and versions
 
@@ -154,7 +156,12 @@ running/paused state and a server timestamp anchor. The server samples its
 time once per accepted transition. Start/resume/pause never read a client
 timestamp. The reducer takes time as an argument and never reads the clock.
 The server persists its last observed timestamp and clamps subsequent samples
-to at least that value, including across restarts.
+to at least that value, including across restarts. It is saved with every
+command, as the server stops, and once a minute while devices only poll. A
+server that is killed, and whose clock is then set back, can so tell a time up
+to a minute before the last one it told. No session's anchor is ever after it,
+as anchors are saved with their time, and a device takes the server's time as
+it comes: the history hash, not the clock, says whether it is the same queue.
 
 Clients estimate server time from a timestamped response and bounded request
 round trip, then render locally against a boot clock that includes suspend:
@@ -173,11 +180,31 @@ wall/boot-clock offset drifts by more than one second. Identical polls do not
 bump the local view revision or broadcast `Changed`; status notifications are
 separate from queue revision changes.
 
+## Idle polls
+
+A connected device asks what is new every two seconds, all day, and there is
+seldom anything. The device does not save such an answer. The journal holds
+the server's clock and the device's as a pair, from which a start without the
+server works out the timer; the pair is saved with every real change, and by
+a poll only once the two clocks are more than two seconds out of step.
+
+A device sends `X-Queue-Focus-Accept: unchanged` with every request. A server
+that knows it answers a poll from a device that is up to date without the
+`snapshot` field. Up to date means the checkpoint's revision and hash are the
+newest in the history; the hash is made over the whole queue. That takes two
+short reads and no write. Everything else, a command's receipt included, is
+answered in full. The bodies refuse fields they do not know, so this header
+is where new abilities are agreed on: an older server passes over it and
+answers in full, and an older device never sends it.
+
 ## Journal and reconciliation
 
 Each client saves a versioned private JSON envelope in `sync-state.json`:
 dataset identity, confirmed snapshot, ordered pending immutable commands,
-stable numeric handle mapping, and recoverable rejected changes. The displayed
+stable numeric handle mapping, and recoverable rejected changes. The mapping
+covers the live tasks, the one the snapshot offers to undo, and those created
+by a pending or refused command; the numbers of the rest are let go, and never
+given again. The displayed
 view is derived from the confirmed snapshot plus replayable queued commands.
 A pending focus command is never optimistically applied.
 
@@ -191,6 +218,9 @@ an ordinary rejected edit or enqueue a replacement command after this outcome.
 This rule applies to both enqueue and acknowledgement saves. The same command
 ID is retried after a lost acknowledgement. A response
 must never be applied by replaying commands over an already optimistic view.
+Replaying uses the server's reducer without making revisions of its own:
+hashing and checking the whole queue for each edit of a long journal took
+seconds. A test holds the two to the same outcome.
 
 Process commands in journal order. Field tokens make dependencies explicit:
 if a predecessor is rejected, later commands requiring its token become

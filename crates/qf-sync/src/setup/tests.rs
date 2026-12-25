@@ -1,5 +1,5 @@
 use super::*;
-use crate::tests::Server;
+use crate::tests::{caller, Server};
 use crate::CONFIG_FILE;
 
 #[test]
@@ -88,9 +88,9 @@ fn setup_staged_before_network_and_lost_ack_resumes_same_ids() {
     // acknowledgement was lost before the setup record could be advanced.
     let response = server
         .database
-        .exchange(&server.config.token, &discovery(), qf_core::unix_now())
+        .exchange(&caller(&server.config), &discovery(), qf_core::unix_now())
         .unwrap();
-    stage.confirmed = Some(response.snapshot);
+    stage.confirmed = response.snapshot;
     stage.server_time = response.server_time;
     stage.save(&dir).unwrap();
     let command = stage.bind(&stage.plans[0]);
@@ -101,11 +101,11 @@ fn setup_staged_before_network_and_lost_ack_resumes_same_ids() {
     };
     let accepted = server
         .database
-        .exchange(&server.config.token, &request, qf_core::unix_now())
+        .exchange(&caller(&server.config), &request, qf_core::unix_now())
         .unwrap();
     resume(&dir).unwrap();
     let joined: Envelope = read_private(&dir.join(STATE_FILE), MAX_ENVELOPE_BYTES).unwrap();
-    assert_eq!(joined.confirmed, accepted.snapshot);
+    assert_eq!(Some(&joined.confirmed), accepted.snapshot.as_ref());
     assert_eq!(joined.confirmed.tasks.len(), 1);
 }
 
@@ -139,7 +139,10 @@ fn interrupted_activation_after_sentinel_is_idempotently_resumable() {
         .unwrap()
         .exchange(&discovery())
         .unwrap();
-    assert_eq!(response.snapshot.revision, envelope.confirmed.revision);
+    assert_eq!(
+        response.snapshot.unwrap().revision,
+        envelope.confirmed.revision
+    );
 }
 
 #[test]
@@ -217,6 +220,7 @@ fn locks_and_corrupt_backup_stop_setup_without_network_mutations() {
         .unwrap()
         .exchange(&discovery())
         .unwrap()
-        .snapshot;
+        .snapshot
+        .unwrap();
     assert!(!snapshot.initialized);
 }

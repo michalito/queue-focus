@@ -142,10 +142,10 @@ impl Stage {
 pub fn preview(directory: &Path, config: Config) -> Result<serde_json::Value> {
     let _lock = DataLock::acquire(directory)?;
     let local = local_store(directory)?;
-    let shared = Transport::new(config)?.exchange(&discovery())?;
+    let (shared, _) = discover(&Transport::new(config)?)?;
     Ok(
-        serde_json::json!({ "local_tasks": local.tasks, "shared_tasks": shared.snapshot.tasks,
-        "shared_initialized": shared.snapshot.initialized,
+        serde_json::json!({ "local_tasks": local.tasks, "shared_tasks": shared.tasks,
+        "shared_initialized": shared.initialized,
         "import_note": "Every local task gets a new identity; local Now goes to Next. Equal titles are not deduplicated." }),
     )
 }
@@ -265,22 +265,20 @@ fn resume_locked(directory: &Path) -> Result<()> {
     }
     let transport = Transport::new(config)?;
     if stage.confirmed.is_none() {
-        let response = transport.exchange(&discovery())?;
-        if stage.mode == Mode::Initialize && response.snapshot.initialized {
+        let (shared, server_time) = discover(&transport)?;
+        if stage.mode == Mode::Initialize && shared.initialized {
             return Err("shared queue already initialized; export this setup into a new directory, then preview and import".into());
         }
-        if stage.mode != Mode::Initialize && !response.snapshot.initialized {
+        if stage.mode != Mode::Initialize && !shared.initialized {
             return Err("first device has not initialized the shared queue".into());
         }
-        if stage.mode == Mode::Import
-            && response.snapshot.tasks.len() + stage.plans.len() > MAX_TASKS
-        {
+        if stage.mode == Mode::Import && shared.tasks.len() + stage.plans.len() > MAX_TASKS {
             return Err(
                 "combined queues exceed 2,000 tasks; backup and setup are preserved".into(),
             );
         }
-        stage.confirmed = Some(response.snapshot);
-        stage.server_time = response.server_time;
+        stage.confirmed = Some(shared);
+        stage.server_time = server_time;
         stage.wall_time = qf_core::unix_now();
         stage.save(directory)?;
     }
@@ -294,17 +292,20 @@ fn resume_locked(directory: &Path) -> Result<()> {
         };
         // The saved command keeps its identity whatever this answer is.
         let response = transport.exchange(&request)?;
-        response.verify(&request, confirmed)?;
+        let server_time = response.server_time;
+        let (snapshot, receipt) = response.verify(&request, confirmed)?;
         if let Some(Receipt {
             outcome: ReceiptOutcome::Rejected { reason },
             ..
-        }) = response.receipt
+        }) = receipt
         {
             stage.recovery.push(RecoveryItem { command, reason });
         }
         stage.next += 1;
-        stage.confirmed = Some(response.snapshot);
-        stage.server_time = response.server_time;
+        if let Some(snapshot) = snapshot {
+            stage.confirmed = Some(snapshot);
+        }
+        stage.server_time = server_time;
         stage.wall_time = qf_core::unix_now();
         stage.save(directory)?;
     }
@@ -370,6 +371,13 @@ fn local_store(directory: &Path) -> Result<Store> {
         let _: serde_json::Value = read_private(&path, MAX_ENVELOPE_BYTES)?;
     }
     Ok(qf_core::load(&path)?)
+}
+/// The shared queue as it stands, and the server's time: the one request
+/// that needs no checkpoint, which only a queue that has been read has.
+fn discover(transport: &Transport) -> Result<(Snapshot, u64)> {
+    let response = transport.exchange(&discovery())?;
+    let snapshot = response.snapshot.ok_or("the server sent no queue")?;
+    Ok((snapshot, response.server_time))
 }
 fn discovery() -> ExchangeRequest {
     ExchangeRequest {

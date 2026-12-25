@@ -87,7 +87,7 @@ fn sync_pending_crosses_ffi_and_panic_recovery_keeps_the_host_lock() {
                     version: PROTOCOL_VERSION,
                     device: envelope.device,
                     server_time: clock.wall,
-                    snapshot: server.snapshot.clone(),
+                    snapshot: Some(server.snapshot.clone()),
                     receipt: None,
                 },
                 clock,
