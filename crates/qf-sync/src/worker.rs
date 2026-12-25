@@ -107,8 +107,6 @@ pub struct Worker {
     /// When to send the next request, on the boot clock, unless woken.
     due: u64,
     wake: bool,
-    /// Stopped until the user has put something right.
-    halted: bool,
     last_tick: Option<u64>,
     network: Backoff,
     /// Of writing the journal for what a reply brought.
@@ -130,7 +128,6 @@ impl Worker {
             discard_inflight: false,
             due: 0,
             wake: true,
-            halted: false,
             last_tick: None,
             network: Backoff::default(),
             writes: Backoff::default(),
@@ -157,7 +154,6 @@ impl Worker {
     /// Only the host calls this, after the journal accepted an explicit retry.
     /// History quarantine is checked before reaching this transport reset.
     pub(crate) fn retry(&mut self) {
-        self.halted = false;
         self.network.reset();
         self.wake = true;
     }
@@ -210,7 +206,7 @@ impl Worker {
                 }
             }
         }
-        if !self.halted && !self.busy && (self.wake || clock.boot >= self.due) {
+        if !self.busy && (self.wake || clock.boot >= self.due) {
             if let Some(request) = client.request() {
                 self.wake = false;
                 match self.send(request) {
@@ -265,7 +261,9 @@ impl Worker {
         self.stop_told = false;
         match client.accept(request, response, received) {
             Ok(outcome) => {
-                self.writes.reset();
+                if !client.unwritable() {
+                    self.writes.reset();
+                }
                 update.settlement = outcome.value;
                 update
                     .warnings
@@ -276,7 +274,7 @@ impl Worker {
             }
             Err(JournalError::Refused(error)) => {
                 update.warnings.push(error);
-                self.halt(
+                suspend(
                     client,
                     "Sync could not reconcile the response. Check storage and server configuration, then retry; pending commands are retained.",
                     false,
@@ -309,7 +307,7 @@ impl Worker {
         if !failure.retryable() {
             update.warnings.push(failure.to_string());
             let recovery = failure.recovery_required();
-            self.halt(client, &failure.to_string(), recovery, update);
+            suspend(client, &failure.to_string(), recovery, update);
             return;
         }
         if failure == Failure::Stopped && !std::mem::replace(&mut self.stop_told, true) {
@@ -322,25 +320,6 @@ impl Worker {
         self.due = clock.boot.saturating_add(wait * SECOND);
     }
 
-    /// Send nothing more until the user has seen to it.
-    fn halt(
-        &mut self,
-        client: &mut Client,
-        message: &str,
-        recovery: bool,
-        update: &mut WorkerUpdate,
-    ) {
-        self.halted = true;
-        // What saving that said: a warning when it committed short of
-        // durable storage, or why it could not be saved at all.
-        update
-            .warnings
-            .extend(match client.suspend(message, recovery) {
-                Ok(outcome) => outcome.warning.map(|w| w.to_string()),
-                Err(error) => Some(error.to_string()),
-            });
-    }
-
     /// Leave the worker as one whose thread died has it: `sending` if it
     /// died with a request in hand.
     #[cfg(test)]
@@ -351,6 +330,19 @@ impl Worker {
         });
         self.busy = sending;
     }
+}
+
+/// Send nothing more until the user has seen to it: a suspended journal has
+/// no next request.
+fn suspend(client: &mut Client, message: &str, recovery: bool, update: &mut WorkerUpdate) {
+    // What saving that said: a warning when it committed short of durable
+    // storage, or why it could not be saved at all.
+    update
+        .warnings
+        .extend(match client.suspend(message, recovery) {
+            Ok(outcome) => outcome.warning.map(|w| w.to_string()),
+            Err(error) => Some(error.to_string()),
+        });
 }
 
 #[cfg(test)]

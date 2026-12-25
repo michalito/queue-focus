@@ -301,17 +301,20 @@ have committed before its response was lost. A 4xx without a receipt does not
 prove the command never applied. After token or server configuration repair,
 retry the same command identity. The suspension is saved, for `qf-sync status`
 to show, and lifted by a retry or by the next start of the app, which finds out
-whether it still holds. A history mismatch is never lifted.
+whether it still holds. A history mismatch is never lifted. Either holds from
+the moment it is known, even if the journal cannot be written to say so.
 
-Any other answer comes from something in front of the server. Traefik, for
-one, answers with a 502, and then with a 404 of its own until a new container
-is healthy, each time the server is deployed. That is no more than an outage:
-the device goes on asking, and its status line says what answered.
+Any other answer is no word of the server's: most come from something in front
+of it. Traefik, for one, answers with a 502, and then with a 404 of its own
+until a new container is healthy, each time the server is deployed. That is no
+more than an outage: the device goes on asking, and its status line gives the
+number that came. Versions up to 0.7.2 word a few refusals in plain text, as
+when they are busy; those are waited out as well.
 
 A request that fails is tried again at once, and nothing is shown for it, as
 one lost among many is common. Then the device counts as offline, and waits 1,
-2, 4 seconds and so on up to 30. An edit, a wake from sleep, or a window or
-menu that opens asks at once.
+2, 4 seconds and so on up to 30. An edit, a wake from sleep, a window that is
+turned to or, on GNOME, a network that comes back ends the wait.
 
 ## Native result and observation contract
 

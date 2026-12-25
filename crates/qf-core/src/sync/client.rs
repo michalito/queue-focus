@@ -68,6 +68,8 @@ pub struct Client {
     /// What is wrong with the server, where being offline does not say it.
     trouble: Option<String>,
     durability: Option<String>,
+    /// The last save failed, so the disk may not take the next one either.
+    unwritable: bool,
     /// The journal was found short of durable storage when it was opened,
     /// and nobody has been told: no save handed anyone a warning for it.
     open_outage: bool,
@@ -96,6 +98,7 @@ impl Client {
             trouble: None,
             open_outage: durability.is_some(),
             durability,
+            unwritable: false,
             timer: None,
         })
     }
@@ -180,16 +183,21 @@ impl Client {
     }
 
     /// Stop sending until the user, or with `recovery` a new directory, has
-    /// put right what `message` says.
+    /// put right what `message` says. That holds from now on, even if it
+    /// cannot be saved: this is the one thing the journal knows before its
+    /// file does. A start from that file asks the server, and is told again.
     pub fn suspend(&mut self, message: &str, recovery: bool) -> Result<Outcome<()>, JournalError> {
         self.network_failed(None);
-        let mut candidate = self.draft();
-        candidate.suspension = Some(Suspension {
+        let suspension = Some(Suspension {
             // A later auth failure must never downgrade a history quarantine.
-            recovery: recovery || candidate.quarantined(),
+            recovery: recovery || self.envelope.quarantined(),
             message: message.chars().take(512).collect(),
         });
-        self.install(candidate)
+        let mut candidate = self.draft();
+        candidate.suspension.clone_from(&suspension);
+        let result = self.install(candidate);
+        self.envelope.suspension = suspension;
+        result
     }
 
     pub fn resume_after_repair(&mut self) -> Result<Outcome<()>, JournalError> {
@@ -333,7 +341,9 @@ impl Client {
         if candidate == self.envelope {
             return Ok(Outcome::saved(()));
         }
-        let warning = match save(&self.path, &candidate) {
+        let saved = save(&self.path, &candidate);
+        self.unwritable = matches!(saved, Err(SaveError::BeforeCommit(_)));
+        let warning = match saved {
             Ok(()) => {
                 self.durability = None;
                 self.open_outage = false;
@@ -354,6 +364,12 @@ impl Client {
         self.projection = projection;
         self.envelope = candidate;
         Ok(Outcome { value: (), warning })
+    }
+
+    /// Whether the last save failed. A reply that brings nothing to save
+    /// says nothing about the disk.
+    pub fn unwritable(&self) -> bool {
+        self.unwritable
     }
 
     pub fn retry_durability(&mut self) -> io::Result<()> {

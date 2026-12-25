@@ -263,17 +263,28 @@ fn worker_reopen_discards_old_response_and_retries_durable_head_once() {
         .unwrap()
         .applied()
         .is_some());
+    let (word, ready) = std::sync::mpsc::channel();
+    let word = std::sync::Mutex::new(word);
+    host.on_reply(move || {
+        let _ = word.lock().unwrap().send(());
+    });
+    let reply = || ready.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(host.pump(&mut engine).warnings.is_empty());
     // The owned worker continues its first exchange while the recoverable
     // engine is reconstructed from the journal.
     engine = open_engine(&directory).unwrap().0;
     host.engine_reopened();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while engine.sync_status().unwrap().pending != 0 {
-        assert!(host.pump(&mut engine).warnings.is_empty());
-        assert!(Instant::now() < deadline);
-        thread::sleep(Duration::from_millis(10));
-    }
+    reply();
+    assert!(host.pump(&mut engine).warnings.is_empty());
+    assert_eq!(
+        engine.sync_status().unwrap().pending,
+        1,
+        "the reply was to the engine before"
+    );
+    // The same command was sent again at once, and this receipt counts.
+    reply();
+    assert!(host.pump(&mut engine).warnings.is_empty());
+    assert_eq!(engine.sync_status().unwrap().pending, 0);
     assert_eq!(engine.store().tasks.len(), 1);
     let response = Transport::new(server.config.clone())
         .unwrap()
@@ -471,7 +482,7 @@ fn redirects_are_not_followed_and_oversized_bodies_are_rejected() {
     let (config, thread) = fake_response(b"HTTP/1.1 302 Found\r\nLocation: https://example.com/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec());
     assert!(matches!(
         Transport::new(config).unwrap().exchange(&fetch()),
-        Err(Failure::NotTheServer { status: 302 })
+        Err(Failure::NoUsableAnswer { status: 302 })
     ));
     thread.join().unwrap();
     let (config, thread) = fake_response(
@@ -483,7 +494,7 @@ fn redirects_are_not_followed_and_oversized_bodies_are_rejected() {
     );
     assert_eq!(
         Transport::new(config).unwrap().exchange(&fetch()),
-        Err(Failure::NotTheServer { status: 200 })
+        Err(Failure::NoUsableAnswer { status: 200 })
     );
     thread.join().unwrap();
 }
@@ -596,7 +607,8 @@ fn tick_until(
     mut done: impl FnMut(&Client, &[String]) -> bool,
 ) -> Vec<String> {
     let mut warnings = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(8);
+    // Well past the waits of any outage here, for a machine that is busy.
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         warnings.extend(worker.tick(client, ClockSample::now().unwrap()).warnings);
         if done(client, &warnings) {
@@ -672,6 +684,38 @@ pub(crate) fn http(status: &str, body: &str) -> Vec<u8> {
     .into_bytes()
 }
 
+/// Only an object with both of the server's own fields is its refusal. Serde
+/// would read a list as one too, field by field.
+#[test]
+fn only_the_server_s_own_json_is_a_refusal() {
+    for (body, refused) in [
+        (r#"{"message":"Bad token.","reason":null}"#, true),
+        (r#"{"message":"x","reason":{"code":"not_known_yet"}}"#, true),
+        (r#"{"message":"no Route matched"}"#, false),
+        (r#"{"reason":{"code":"history_mismatch"}}"#, false),
+        (r#"["other",{"code":"history_mismatch"}]"#, false),
+        ("404 page not found", false),
+        ("", false),
+    ] {
+        let (config, thread) = fake_response(http("409 Conflict", body));
+        let failure = Transport::new(config)
+            .unwrap()
+            .exchange(&fetch())
+            .unwrap_err();
+        thread.join().unwrap();
+        let wanted = if refused {
+            Failure::Refused {
+                status: 409,
+                reason: None,
+            }
+        } else {
+            Failure::NoUsableAnswer { status: 409 }
+        };
+        assert_eq!(failure, wanted, "{body}");
+        assert_eq!(failure.retryable(), !refused, "{body}");
+    }
+}
+
 /// While the server is being replaced, the proxy in front of it answers in
 /// its place: this is what Traefik says until the new one is healthy. The
 /// device waits, says what is going on, and is back by itself.
@@ -707,7 +751,7 @@ fn a_proxy_that_answers_for_the_server_does_not_stop_sync() {
         status.state == ConnectionState::Online
     });
     assert!(warnings.is_empty(), "nothing to do about it: {warnings:?}");
-    let answered = |status: u16| Failure::NotTheServer { status }.to_string();
+    let answered = |status: u16| Failure::NoUsableAnswer { status }.to_string();
     assert_eq!(said, [answered(404), answered(200), answered(403)]);
     assert!(client.status(ClockSample::now().unwrap()).message.is_none());
 }
@@ -734,6 +778,72 @@ fn a_single_lost_request_does_not_show() {
         assert!(online(client));
         Instant::now() > until
     });
+}
+
+/// A poll with nothing to save says nothing about a disk that would not take
+/// the last save: the outage goes on, and is not told again.
+#[test]
+fn a_poll_with_nothing_to_save_does_not_end_a_write_outage() {
+    let mut server = Server::new();
+    let directory = server.initialize();
+    let state = directory.join(STATE_FILE);
+    let mut client = Client::open(&state, server.config.device).unwrap();
+    let nothing_new = Transport::new(server.config.clone())
+        .unwrap()
+        .exchange(&client.request().unwrap())
+        .unwrap();
+    // A clock this far out is something to save.
+    let new_time = ExchangeResponse {
+        server_time: nothing_new.server_time + 1000,
+        ..nothing_new.clone()
+    };
+    let reply =
+        |response: &ExchangeResponse| http("200 OK", &serde_json::to_string(response).unwrap());
+    let turns = [&new_time, &nothing_new, &new_time, &nothing_new, &new_time];
+    let mut worker = Worker::start(Config {
+        url: answers_in_turn(turns.map(reply).to_vec()),
+        ..server.config.clone()
+    })
+    .unwrap();
+    fs::remove_file(&state).unwrap();
+    fs::create_dir(&state).unwrap();
+    let start = Instant::now();
+    let warnings = tick_until(&mut worker, &mut client, |_, _| {
+        start.elapsed() > Duration::from_secs(6)
+    });
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(client.unwritable());
+    fs::remove_dir(&state).unwrap();
+}
+
+/// An outage is waited out for longer and longer, but not once someone comes
+/// to look: `wake` asks at once.
+#[test]
+fn a_wake_does_not_sit_out_an_outage() {
+    let mut server = Server::new();
+    let directory = server.initialize();
+    let mut client = Client::open(&directory.join(STATE_FILE), server.config.device).unwrap();
+    let back = Transport::new(server.config.clone())
+        .unwrap()
+        .exchange(&client.request().unwrap())
+        .unwrap();
+    // Asked at 0, 0, 1 and 3 seconds, and next at 7.
+    let mut replies = vec![vec![]; 4];
+    replies.push(http("200 OK", &serde_json::to_string(&back).unwrap()));
+    let mut worker = Worker::start(Config {
+        url: answers_in_turn(replies),
+        ..server.config.clone()
+    })
+    .unwrap();
+    let start = Instant::now();
+    tick_until(&mut worker, &mut client, |client, _| {
+        assert!(!online(client));
+        start.elapsed() > Duration::from_millis(3700)
+    });
+    worker.wake();
+    let woken = Instant::now();
+    tick_until(&mut worker, &mut client, |client, _| online(client));
+    assert!(woken.elapsed() < Duration::from_secs(2));
 }
 
 /// Only what the server itself says no to stops sync, and for good only

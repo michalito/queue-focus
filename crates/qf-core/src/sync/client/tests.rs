@@ -1100,3 +1100,40 @@ fn an_edit_with_no_room_left_for_it_does_not_block_the_rest() {
         ReceiptOutcome::Applied { .. }
     ));
 }
+
+/// A server whose history differs is known to, whether or not the disk can
+/// be told so: nothing is edited or retried on top of it.
+#[test]
+fn a_quarantine_holds_though_it_cannot_be_saved() {
+    let mut f = Fixture::new();
+    f.add("keep");
+    // A regular file in place of the directory makes every save fail.
+    let parked = f.dir.with_extension("parked");
+    fs::rename(&f.dir, &parked).unwrap();
+    fs::write(&f.dir, b"not a directory").unwrap();
+    let result = f.client.suspend("server history differs", true);
+    fs::remove_file(&f.dir).unwrap();
+    fs::rename(&parked, &f.dir).unwrap();
+    assert!(matches!(result, Err(JournalError::Unsaved(_))));
+    assert!(f.client.unwritable());
+
+    let status = f.client.status(clock(0));
+    assert_eq!(status.state, ConnectionState::Recovery);
+    assert_eq!(status.message.as_deref(), Some("server history differs"));
+    assert!(f.client.request().is_none());
+    assert!(f.client.resume_after_repair().is_err());
+    assert!(f
+        .client
+        .enqueue_queued(QueuedAction::Create {
+            task: Id::new_v4(),
+            title: "on top of it".into(),
+            tag: None,
+            bucket: Bucket::Next,
+        })
+        .is_err());
+    // The file does not know, so a start asks the server again.
+    f.reopen();
+    assert_eq!(f.client.request().unwrap().command.unwrap(), {
+        f.client.envelope.pending[0].clone()
+    });
+}

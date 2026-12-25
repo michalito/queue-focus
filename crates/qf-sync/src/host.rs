@@ -9,6 +9,8 @@ pub struct Host {
     /// The clock could not be read, and that has been told: every pump after
     /// finds it so, and says nothing new.
     clock_failed: bool,
+    /// What a save made on opening had to say, for the first pump to tell.
+    untold: Option<String>,
 }
 
 impl Host {
@@ -23,7 +25,8 @@ impl Host {
         now: impl FnOnce() -> u64,
     ) -> io::Result<(Self, Engine, Option<String>)> {
         let lock = DataLock::acquire(directory)?;
-        let (mut engine, mut warning) = open_engine_at(directory, now)?;
+        let (mut engine, warning) = open_engine_at(directory, now)?;
+        let mut untold = None;
         let worker = match engine.sync_status().map(|status| status.state) {
             None => None,
             Some(state) => {
@@ -31,8 +34,10 @@ impl Host {
                 // put right: a start tries again, with the same commands. If
                 // it has not, the server says so again.
                 if state == ConnectionState::NeedsAttention {
-                    let resumed = engine.retry_sync().ok().and_then(|saved| saved.warning);
-                    warning = warning.or(resumed.map(|w| w.to_string()));
+                    untold = match engine.retry_sync() {
+                        Ok(saved) => saved.warning.map(|w| w.to_string()),
+                        Err(error) => Some(error.to_string()),
+                    };
                 }
                 Some(Worker::start(Config::load(directory)?)?)
             }
@@ -42,6 +47,7 @@ impl Host {
                 _lock: lock,
                 worker,
                 clock_failed: false,
+                untold,
             },
             engine,
             warning,
@@ -98,7 +104,7 @@ impl Host {
     pub fn pump(&mut self, engine: &mut Engine) -> WorkerUpdate {
         // A focus command saved short of durable storage was answered only
         // that it is pending; the host tells the rest.
-        let untold = engine.take_untold_warning();
+        let untold = [self.untold.take(), engine.take_untold_warning()];
         let mut update = match ClockSample::now() {
             Ok(clock) => {
                 self.clock_failed = false;
@@ -117,7 +123,7 @@ impl Host {
                     .collect(),
             },
         };
-        update.warnings.splice(0..0, untold);
+        update.warnings.splice(0..0, untold.into_iter().flatten());
         update
     }
 }
@@ -156,5 +162,23 @@ fn present(path: &Path) -> io::Result<bool> {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a start had to say about a save is told by the first pump, not
+    /// lost, and not mixed up with a warning about the settings.
+    #[test]
+    fn what_opening_had_to_say_is_told_once() {
+        let dir = std::env::temp_dir().join(format!("qf-host-untold-{}", Id::new_v4()));
+        let (mut host, mut engine, warning) = Host::open(&dir).unwrap();
+        assert!(warning.is_none());
+        host.untold = Some("could not be saved".into());
+        assert_eq!(host.pump(&mut engine).warnings, ["could not be saved"]);
+        assert!(host.pump(&mut engine).warnings.is_empty());
+        fs::remove_dir_all(dir).unwrap();
     }
 }
