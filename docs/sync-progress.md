@@ -145,8 +145,9 @@ persistence". Astra reviewed each checkpoint and Fable advised on the design.
 Measured on one machine with the server on loopback: the two about Now with
 the GNOME service and its command line, those above them with the real client
 and server and 60 to 200 tasks. The last row is what a real Traefik answers
-while a container is recreated, played back to this version's worker, and
-read off 0.7.2's rules.
+while a container is recreated, played back to both services: 0.7.2 still
+stood still 40 seconds after the server was back, this version was in step
+after three.
 
 Decided, and why:
 

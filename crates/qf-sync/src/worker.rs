@@ -147,7 +147,8 @@ impl Worker {
         self.wake = true;
     }
 
-    pub fn busy(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn busy(&self) -> bool {
         self.busy
     }
 
@@ -184,13 +185,13 @@ impl Worker {
             if std::mem::take(&mut self.discard_inflight) {
                 client.network_failed(None);
             } else {
-                match reply {
-                    Ok(work) => match work.result {
-                        Ok((response, received)) => {
-                            self.answered(client, &work.request, response, received, &mut update)
-                        }
-                        Err(failure) => self.failed(client, failure, clock, &mut update),
-                    },
+                let answer = reply.and_then(|WorkResult { request, result }| {
+                    result.map(|(response, received)| (request, response, received))
+                });
+                match answer {
+                    Ok((request, response, received)) => {
+                        self.answered(client, &request, response, received, &mut update)
+                    }
                     Err(failure) => self.failed(client, failure, clock, &mut update),
                 }
             }
