@@ -109,6 +109,23 @@ private final class Fixture {
         #expect(f.model.snapshot.current?.title == "again")
     }
 
+    /// Word of an answer comes on the engine's thread, and it is shown from
+    /// here at once. This server is not there, which is an answer too.
+    @Test func anAnswerFromTheSyncServerIsTakenInWithoutATick() async throws {
+        let dir = try OfflineSyncDirectory()
+        defer { dir.remove() }
+        let model = QueueModel(engine: try QueueEngine(dir: dir.url.path))
+        var changes = 0
+        model.didChange = { changes += 1 }
+        model.tick()
+        let ticked = changes
+        let deadline = ContinuousClock.now + .seconds(5)
+        while changes == ticked, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(changes > ticked)
+    }
+
     @Test func problemsReachTheMessageLineAndWhoeverListens() throws {
         let f = try Fixture()
         var heard: [[String]] = []

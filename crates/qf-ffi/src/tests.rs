@@ -39,10 +39,11 @@ fn invalid_message<T: fmt::Debug>(result: Result<T, QfError>) -> String {
     }
 }
 
-#[test]
-fn sync_pending_crosses_ffi_and_panic_recovery_keeps_the_host_lock() {
+/// A directory set up for sync with a server that is never there, and that
+/// server's queue as this device has confirmed it.
+fn synced_dir(name: &str) -> (PathBuf, qf_core::sync::ServerState) {
     use qf_core::sync::*;
-    let dir = temp_dir("sync-pending");
+    let dir = temp_dir(name);
     let clock = ClockSample::now().unwrap();
     let mut server = ServerState::new(Id::new_v4(), Id::new_v4()).unwrap();
     server
@@ -74,6 +75,49 @@ fn sync_pending_crosses_ffi_and_panic_recovery_keeps_the_host_lock() {
     }
     .save(&dir)
     .unwrap();
+    (dir, server)
+}
+
+/// The word that a reply is ready crosses to a listener outside, from the
+/// worker's thread, and the reply is taken in without a tick.
+#[test]
+fn a_reply_is_announced_to_the_listener_and_taken_without_a_tick() {
+    struct Word(Mutex<std::sync::mpsc::Sender<std::thread::ThreadId>>);
+    impl SyncReplyListener for Word {
+        fn reply_ready(&self) {
+            let _ = self.0.lock().unwrap().send(std::thread::current().id());
+        }
+    }
+    let (dir, _) = synced_dir("sync-replies");
+    let engine = open(&dir);
+    let (word, ready) = std::sync::mpsc::channel();
+    engine.listen_for_sync_replies(Arc::new(Word(Mutex::new(word))));
+    // Nothing listens at the address, which is as good an answer as any.
+    // The first failure is tried again at once: with no tick between them,
+    // taking one reply in is what sends the next request.
+    engine.take_sync_reply();
+    for _ in 0..2 {
+        let thread = ready
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the listener is told");
+        assert_ne!(thread, std::thread::current().id());
+        engine.take_sync_reply();
+    }
+    assert!(ready.try_recv().is_err(), "then it waits");
+    engine.ask_server_soon();
+    engine.tick(0, noon(), 0).unwrap();
+    ready
+        .recv_timeout(std::time::Duration::from_millis(900))
+        .expect("asked before the wait was over");
+    drop(engine);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn sync_pending_crosses_ffi_and_panic_recovery_keeps_the_host_lock() {
+    use qf_core::sync::*;
+    let (dir, server) = synced_dir("sync-pending");
+    let clock = ClockSample::now().unwrap();
     let engine = open(&dir);
     assert!(QueueEngine::new(dir.to_string_lossy().into_owned()).is_err());
     {
@@ -85,7 +129,7 @@ fn sync_pending_crosses_ffi_and_panic_recovery_keeps_the_host_lock() {
                 &request,
                 ExchangeResponse {
                     version: PROTOCOL_VERSION,
-                    device: envelope.device,
+                    device: client.envelope().device,
                     server_time: clock.wall,
                     snapshot: Some(server.snapshot.clone()),
                     receipt: None,

@@ -126,6 +126,7 @@ final class QueueModel {
         recoveryChanges = engine.syncRecovery()
         // A receipt kept from before the app started was told then.
         if let settlement = snapshot.sync?.lastFocusSettlement { inbox.alreadyTold(settlement) }
+        engine.listenForSyncReplies(listener: SyncReplies { [weak self] in self?.takeSyncReply() })
     }
 
     // MARK: Reading
@@ -374,6 +375,20 @@ final class QueueModel {
             log.error("tick failed: \(Self.describe(error), privacy: .public)")
         }
         refresh()
+    }
+
+    /// The sync server has answered: show what it said at once, not a tick
+    /// later. A change to Now is confirmed when the server confirms it, and
+    /// edits made offline go out one after the other.
+    private func takeSyncReply() {
+        now = clock()
+        engine.takeSyncReply()
+        refresh()
+    }
+
+    /// The user has come to look: do not sit out a wait begun in an outage.
+    func askServerSoon() {
+        engine.askServerSoon()
     }
 
     /// Write anything not yet written. Called as the app quits; returns the

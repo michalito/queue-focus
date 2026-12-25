@@ -59,6 +59,14 @@ fn invalid(message: String) -> QfError {
     QfError::InvalidArgument { message }
 }
 
+/// Told that the sync server has answered.
+#[uniffi::export(with_foreign)]
+pub trait SyncReplyListener: Send + Sync {
+    /// Called on a thread of the engine's own, which waits for it: pass the
+    /// word on to the main actor, to call `take_sync_reply` there.
+    fn reply_ready(&self);
+}
+
 /// The queue, the settings and the reminder, saved to one data directory.
 /// Safe to share between threads, though the app keeps every call on the
 /// main actor.
@@ -291,6 +299,29 @@ impl QueueEngine {
             .map_err(|error| QfError::Persistence {
                 message: error.to_string(),
             })
+    }
+
+    /// Have `listener` told of each answer from the sync server, so it can be
+    /// taken in as it comes rather than on the next tick. The first listener
+    /// is kept, for as long as the engine. Without sync it is never called.
+    pub fn listen_for_sync_replies(&self, listener: Arc<dyn SyncReplyListener>) {
+        self.host().on_reply(move || listener.reply_ready());
+    }
+
+    /// Take in the sync server's answer, if one has come. The snapshot shows
+    /// what it brought, the receipt of a change to Now included; a problem
+    /// to tell comes with the next tick.
+    pub fn take_sync_reply(&self) {
+        let mut state = self.lock();
+        if state.damaged.is_none() {
+            self.pump(&mut state, false);
+        }
+    }
+
+    /// Ask the sync server on the next tick rather than when it is next due,
+    /// which in an outage can be half a minute away.
+    pub fn ask_server_soon(&self) {
+        self.host().wake();
     }
 
     /// When the next flash comes, or why it will not.

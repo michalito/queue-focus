@@ -125,3 +125,38 @@ no permissions or system settings were changed to work around it. This does
 not affect the required CI suite, where UI automation is an opt-in dispatch.
 
 Nothing has been activated in the user's app data or deployed to the VPS.
+
+## The sync loop, December 2026
+
+A pass over what lies between a change on a device and the server's answer,
+and over what a connected device costs while nothing happens. The design is
+in [sync-design.md](sync-design.md), under "Idle polls" and "HTTP and server
+persistence". Astra reviewed each checkpoint and Fable advised on the design.
+
+| | 0.7.2 | now |
+|---|---|---|
+| Idle device, journal written per minute | 22 times, 0.6 to 2 MB | not at all |
+| Idle device, synced server writes per minute | one per poll, about 25 | at most 1 |
+| One more edit with 1,000 waiting | 1.1 s | 3 to 7 ms |
+| A change to Now confirmed, median | 735 ms | 65 ms |
+| Thirty offline edits sent, Now free again | 29 s | 0.3 s |
+| The server redeployed behind Traefik | every device stops until Retry | offline until it is back |
+
+Measured on one machine with the server on loopback: the two about Now with
+the GNOME service and its command line, those above them with the real client
+and server and 60 to 200 tasks. The last row is what a real Traefik answers
+while a container is recreated, played back to this version's worker, and
+read off 0.7.2's rules.
+
+Decided, and why:
+
+- Long polling waits. It would hold the one worker while an edit wants to go
+  out, and with idle polls this cheap it would save little.
+- One command per exchange stays: with replies taken in as they come, the
+  journal goes out as fast as the server answers.
+- Version 0.7 peers work with this version in any mix. A 0.7 device still
+  costs the server a write with each poll, as it stops for good at a server
+  time that went back.
+- A quarantine that could not be saved is not carried over a panic of the
+  engine on macOS. The server says so again at the next exchange, which
+  names the queue and so cannot do harm.
