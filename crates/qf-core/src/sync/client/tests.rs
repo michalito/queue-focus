@@ -786,7 +786,9 @@ fn a_poll_saves_the_clocks_once_they_no_longer_agree() {
 #[test]
 fn a_server_clock_that_went_back_is_taken_as_it_is() {
     let mut f = Fixture::new();
+    f.add("saved with the time");
     f.exchange(50);
+    assert_eq!(f.client.envelope.server_time, 150);
     f.exchange(20);
     assert_eq!(f.client.status(clock(20)).state, ConnectionState::Online);
     assert_eq!(f.client.server_now(clock(21)), 121);
@@ -927,4 +929,163 @@ fn an_answer_without_the_queue_keeps_the_confirmed_one() {
     let without_queue = f.client.accept(&request, without_queue, clock(4));
     assert!(matches!(without_queue, Err(JournalError::Refused(_))));
     assert_eq!(f.client.envelope.pending.len(), 1);
+}
+
+/// Only a timer that began after the answer that shows it is nonsense, and
+/// refused before anything is made of the answer.
+#[test]
+fn an_answer_older_than_the_timer_it_shows_is_refused() {
+    let mut f = Fixture::new();
+    let task = f.add("timed");
+    f.exchange(0);
+    f.client
+        .enqueue_focus(FocusAction::Promote { task }, clock(0))
+        .unwrap();
+    f.exchange(5);
+    let request = f.client.request().unwrap();
+    for snapshot in [Some(f.server.snapshot.clone()), None] {
+        let early = ExchangeResponse {
+            snapshot,
+            ..f.response(&request, 104)
+        };
+        let refused = f.client.accept(&request, early, clock(6)).unwrap_err();
+        assert!(refused.to_string().contains("anchor"), "{refused}");
+    }
+    let same_second = f.response(&request, 105);
+    f.client.accept(&request, same_second, clock(6)).unwrap();
+}
+
+/// The time a poll told is not saved by itself, but with the next change.
+#[test]
+fn a_change_is_saved_with_the_latest_time_told() {
+    let mut f = Fixture::new();
+    f.exchange(0);
+    f.exchange(5000);
+    assert_eq!(f.client.envelope.server_time, 100);
+    let task = f.add("late");
+    assert_eq!(f.client.projected().task(task).unwrap().created_at, 5100);
+    f.reopen();
+    assert_eq!(f.client.server_now(clock(5010)), 5110);
+    // Though this device's clock was set back while the app was closed.
+    assert_eq!(f.client.server_now(clock(10)), 5100);
+}
+
+#[test]
+fn a_task_is_only_created_once() {
+    let mut f = Fixture::new();
+    let task = f.add("one");
+    f.exchange(0);
+    let create = FocusAction::Create {
+        task,
+        title: "again".into(),
+        tag: None,
+    };
+    assert!(f.client.enqueue_focus(create, clock(0)).is_err());
+    let task = Id::new_v4();
+    let create = FocusAction::Create {
+        task,
+        title: "now".into(),
+        tag: None,
+    };
+    f.client.enqueue_focus(create, clock(0)).unwrap();
+    let again = f.client.enqueue_queued(QueuedAction::Create {
+        task,
+        title: "and behind it".into(),
+        tag: None,
+        bucket: Bucket::Next,
+    });
+    assert!(again.is_err());
+    assert_eq!(f.client.envelope.pending.len(), 1);
+}
+
+/// Near its size limit the queue is measured after each edit, as the server
+/// does it: an edit that another device's change left no room for is a
+/// likely conflict, and does not stand in the way of those that fit.
+#[test]
+fn an_edit_with_no_room_left_for_it_does_not_block_the_rest() {
+    let mut f = Fixture::new();
+    // The longest a title gets: each of its characters is written as six.
+    const LONGEST: usize = 6 * crate::MAX_TITLE_CHARS;
+    let title = |chars: usize| "\u{1}".repeat(chars);
+    let seed = |title: String| SeedTask {
+        id: Id::new_v4(),
+        title,
+        tag: None,
+        bucket: Bucket::Next,
+        created_at: 0,
+    };
+    let queue_of = |tasks: &[SeedTask]| {
+        let mut server = ServerState::new(Id::new_v4(), Id::new_v4()).unwrap();
+        let initialize = Action::Initialize {
+            tasks: tasks.to_vec(),
+            timer: None,
+        };
+        let command = Command::new(&server.snapshot, initialize);
+        server.apply(&command, 100).unwrap();
+        let size = serde_json::to_vec(&server.snapshot).unwrap().len();
+        (server, size)
+    };
+    let mut seeds: Vec<SeedTask> = (0..3).map(|_| seed("short".into())).collect();
+    let (mine, theirs, other) = (seeds[0].id, seeds[1].id, seeds[2].id);
+    // Leave room for one more long title, and not for two.
+    let (_, small) = queue_of(&seeds);
+    let task_size = queue_of(&[&seeds[..], &[seed(title(256))]].concat()).1 - small;
+    let to_fill = MAX_SNAPSHOT_BYTES - small - LONGEST * 3 / 2;
+    seeds.extend((0..to_fill / task_size).map(|_| seed(title(256))));
+    seeds.push(seed(title(1 + to_fill % task_size / 7)));
+    let (server, size) = queue_of(&seeds);
+    let room = MAX_SNAPSHOT_BYTES - size;
+    assert!((LONGEST..2 * LONGEST - 10).contains(&room), "{room}");
+    let envelope = Envelope::new(
+        f.client.envelope.device,
+        server.snapshot.clone(),
+        100,
+        clock(0).wall,
+    )
+    .unwrap();
+    save_private(&f.dir.join(STATE_FILE), &envelope, MAX_ENVELOPE_BYTES).unwrap();
+    f.server = server;
+    f.reopen();
+
+    let rename = |f: &Fixture, task: Id| QueuedAction::Rename {
+        task,
+        expected: f.server.snapshot.task(task).unwrap().versions.title,
+        title: title(256),
+    };
+    f.client.enqueue_queued(rename(&f, mine)).unwrap();
+    assert_eq!(f.client.status(clock(0)).likely_conflicts, 0);
+    let elsewhere = Command::new(
+        &f.server.snapshot,
+        Action::Queued {
+            action: rename(&f, theirs),
+        },
+    );
+    f.server.apply(&elsewhere, 100).unwrap();
+    // As a reply that was on its way when the edit was made brings it.
+    let request = ExchangeRequest {
+        command: None,
+        ..f.client.request().unwrap()
+    };
+    let response = f.response(&request, 101);
+    f.client.accept(&request, response, clock(1)).unwrap();
+    assert_eq!(f.client.status(clock(1)).likely_conflicts, 1);
+    f.client
+        .enqueue_queued(QueuedAction::MoveBefore {
+            task: other,
+            expected: f.server.snapshot.task(other).unwrap().versions.placement,
+            bucket: Bucket::Side,
+            before: None,
+        })
+        .unwrap();
+    let refused = f.exchange(2).unwrap();
+    assert_eq!(
+        refused.outcome,
+        ReceiptOutcome::Rejected {
+            reason: Rejection::Capacity
+        }
+    );
+    assert!(matches!(
+        f.exchange(3).unwrap().outcome,
+        ReceiptOutcome::Applied { .. }
+    ));
 }

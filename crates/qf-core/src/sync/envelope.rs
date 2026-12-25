@@ -242,17 +242,44 @@ impl Envelope {
     pub(super) fn projection(&self) -> Projection {
         let mut state = ServerState::from_confirmed(&self.confirmed);
         let mut conflicts = Vec::new();
+        let roomy = self.edits_fit_whatever_they_do();
         for command in &self.pending {
             if let Action::Queued { action } = &command.action {
-                if let Err(reason) = state.replay(command.id, action, self.server_time) {
+                let result = if roomy {
+                    state.replay(command.id, action, self.server_time)
+                } else {
+                    state.apply(command, self.server_time)
+                };
+                if let Err(reason) = result {
                     conflicts.push((command.id, reason));
                 }
             }
         }
         Projection {
-            snapshot: state.snapshot,
+            snapshot: Snapshot {
+                revision: self.confirmed.revision,
+                history: self.confirmed.history.clone(),
+                ..state.snapshot
+            },
             conflicts,
         }
+    }
+
+    /// Whether no edit here could take the queue past its size, so there is
+    /// no need to measure it after each. An edit adds no more than its own
+    /// text and the fixed parts of a task. A queue that is nearly full is
+    /// measured each time, as the server does: that is slow, but it is the
+    /// server's answer, and the limit is some thousands of long titles away.
+    fn edits_fit_whatever_they_do(&self) -> bool {
+        const FIXED_PARTS: usize = 512;
+        fn size(value: &impl Serialize) -> usize {
+            serde_json::to_vec(value).map_or(usize::MAX, |bytes| bytes.len())
+        }
+        self.pending
+            .iter()
+            .map(|command| size(command).saturating_add(FIXED_PARTS))
+            .fold(size(&self.confirmed), usize::saturating_add)
+            <= MAX_SNAPSHOT_BYTES
     }
 }
 

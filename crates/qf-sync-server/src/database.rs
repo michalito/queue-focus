@@ -68,7 +68,7 @@ pub struct Caller {
     /// machine must not put its work down to the wrong one.
     pub device: Id,
     /// It takes an answer without the queue when there is nothing new.
-    /// Versions before 0.8 need the queue every time.
+    /// Versions up to 0.7.2 need the queue every time.
     pub takes_unchanged: bool,
 }
 

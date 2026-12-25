@@ -158,12 +158,12 @@ impl Client {
             Outcome::saved(None)
         } else {
             let mut candidate = self.envelope.clone();
+            candidate.server_time = server_time;
+            candidate.wall_time = clock.wall;
             let settlement = receipt.map(|receipt| candidate.settle(receipt));
             if let Some(snapshot) = snapshot {
                 candidate.confirmed = snapshot;
             }
-            candidate.server_time = server_time;
-            candidate.wall_time = clock.wall;
             candidate.assign_handles()?;
             self.install(candidate)?.map(|()| settlement)
         };
@@ -176,7 +176,7 @@ impl Client {
     /// put right what `message` says.
     pub fn suspend(&mut self, message: &str, recovery: bool) -> Result<Outcome<()>, JournalError> {
         self.online = false;
-        let mut candidate = self.envelope.clone();
+        let mut candidate = self.draft();
         candidate.suspension = Some(Suspension {
             // A later auth failure must never downgrade a history quarantine.
             recovery: recovery || candidate.quarantined(),
@@ -191,7 +191,7 @@ impl Client {
                 "history recovery requires a new data directory",
             ));
         }
-        let mut candidate = self.envelope.clone();
+        let mut candidate = self.draft();
         candidate.suspension = None;
         self.install(candidate)
     }
@@ -222,15 +222,11 @@ impl Client {
         self.can_edit()?;
         let command = Command::new(&self.envelope.confirmed, Action::Queued { action });
         let id = command.id;
-        let mut candidate = self.envelope.clone();
-        candidate.pending.push(command);
-        candidate.assign_handles()?;
+        let candidate = self.draft_with(command)?;
         let projection = candidate.projection();
         if let Some((_, reason)) = projection.conflicts.iter().find(|(c, _)| *c == id) {
             return Err(reason.clone().into());
         }
-        // The server holds the queue to its size too, and would refuse it.
-        projection.snapshot.validate()?;
         self.install_with(candidate, projection, save_journal)
             .map(|outcome| outcome.map(|()| id))
     }
@@ -272,10 +268,8 @@ impl Client {
                 .apply(&command, self.server_now(clock))?,
         }
         let id = command.id;
-        let mut candidate = self.envelope.clone();
-        candidate.pending.push(command);
-        candidate.assign_handles()?;
-        self.install(candidate).map(|outcome| outcome.map(|()| id))
+        self.install(self.draft_with(command)?)
+            .map(|outcome| outcome.map(|()| id))
     }
 
     /// Explicit dismissal only; never called as part of reconciling a receipt.
@@ -285,13 +279,37 @@ impl Client {
                 "preserve this quarantined queue and recover into a new directory",
             ));
         }
-        let mut candidate = self.envelope.clone();
+        let mut candidate = self.draft();
         candidate.recovery.retain(|r| r.command.id != command);
         candidate.assign_handles()?;
         self.install(candidate)
     }
 
     // ---- saving --------------------------------------------------------
+
+    /// The journal, to be changed and saved. Polls that brought nothing new
+    /// were not saved, so the clocks they told go with whatever is.
+    fn draft(&self) -> Envelope {
+        let mut draft = self.envelope.clone();
+        if let Some(observed) = self.observation {
+            draft.server_time = observed.server_time;
+            draft.wall_time = observed.clock.wall;
+        }
+        draft
+    }
+
+    fn draft_with(&self, command: Command) -> Result<Envelope, JournalError> {
+        if command
+            .created_task()
+            .is_some_and(|task| self.envelope.handles.contains_key(&task))
+        {
+            return Err(JournalError::refused("task identity has already been used"));
+        }
+        let mut draft = self.draft();
+        draft.pending.push(command);
+        draft.assign_handles()?;
+        Ok(draft)
+    }
 
     fn install(&mut self, candidate: Envelope) -> Result<Outcome<()>, JournalError> {
         let projection = candidate.projection();

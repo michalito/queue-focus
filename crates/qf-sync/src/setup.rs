@@ -326,7 +326,9 @@ fn resume_locked(directory: &Path) -> Result<()> {
     envelope.validate()?;
     let path = directory.join(STATE_FILE);
     if path.exists() {
-        let existing: Envelope = read_private(&path, MAX_ENVELOPE_BYTES)?;
+        // Versions before this one kept the numbers of tasks that are gone.
+        let mut existing: Envelope = read_private(&path, MAX_ENVELOPE_BYTES)?;
+        existing.assign_handles()?;
         if existing != envelope {
             return Err(
                 "existing sync state differs from activation; refusing to replace it".into(),

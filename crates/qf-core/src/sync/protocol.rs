@@ -577,6 +577,13 @@ impl ExchangeResponse {
             Some(snapshot) => snapshot.revision,
             None => confirmed.revision,
         };
+        let session = &snapshot.as_ref().unwrap_or(confirmed).focus.session;
+        if session
+            .as_ref()
+            .is_some_and(|session| session.anchor > self.server_time)
+        {
+            return Err(invalid("timer anchor exceeds the observed server clock"));
+        }
         match (&request.command, &self.receipt) {
             (None, None) => {}
             (Some(command), Some(receipt)) if receipt.command == command.id => {

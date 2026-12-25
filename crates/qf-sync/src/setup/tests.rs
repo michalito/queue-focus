@@ -224,3 +224,60 @@ fn locks_and_corrupt_backup_stop_setup_without_network_mutations() {
         .unwrap();
     assert!(!snapshot.initialized);
 }
+
+/// Version 0.7 kept the numbers of tasks that were gone, so a setup it was
+/// stopped in just before the end left a journal that has one more than
+/// this version gives it. It is the same journal, and setup finishes.
+#[test]
+fn a_setup_0_7_left_unfinished_after_a_task_went_can_be_resumed() {
+    let mut server = Server::new();
+    server.initialize();
+    let dir = server.dir.join("ubuntu");
+    let mut local = Store::new();
+    let gone = local.add("gone by the end", Bucket::Next, None);
+    local.add("kept", Bucket::Next, None);
+    qf_core::save(&dir.join("tasks.json"), &local).unwrap();
+    let config = server.enroll();
+    let bad = Config {
+        token: "invalid".into(),
+        ..config.clone()
+    };
+    assert!(setup(&dir, bad, Mode::Import).is_err());
+    config.save(&dir).unwrap();
+    let mut stage = read_stage(&dir).unwrap();
+    resume(&dir).unwrap();
+    let mut journal: Envelope = read_private(&dir.join(STATE_FILE), MAX_ENVELOPE_BYTES).unwrap();
+
+    let imported = journal.identity(gone).unwrap();
+    let request = ExchangeRequest {
+        checkpoint: Some(journal.confirmed.checkpoint()),
+        command: Some(Command::new(
+            &journal.confirmed,
+            Action::Queued {
+                action: QueuedAction::Delete {
+                    task: imported,
+                    title_version: journal.confirmed.task(imported).unwrap().versions.title,
+                },
+            },
+        )),
+        ..discovery()
+    };
+    let after = server
+        .database
+        .exchange(&caller(&config), &request, qf_core::unix_now())
+        .unwrap();
+    journal.confirmed = after.snapshot.unwrap();
+    journal.server_time = after.server_time;
+    stage.next = stage.plans.len();
+    stage.confirmed = Some(journal.confirmed.clone());
+    stage.server_time = journal.server_time;
+    stage.wall_time = journal.wall_time;
+    assert_eq!(journal.handles, stage.handles, "as 0.7 left them");
+    stage.save(&dir).unwrap();
+    save_private(&dir.join(STATE_FILE), &journal, MAX_ENVELOPE_BYTES).unwrap();
+
+    resume(&dir).unwrap();
+    assert!(!dir.join(SETUP_FILE).exists());
+    let client = Client::open(&dir.join(STATE_FILE), config.device).unwrap();
+    assert_eq!(client.projected().tasks.len(), 1);
+}
