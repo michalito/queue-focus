@@ -104,9 +104,11 @@ Rotation must preserve the device UUID. Do not copy another machine's
 credentials or sync envelope. The server checks the token's device before
 executing commands.
 
-After repairing a server/configuration problem, `qf-sync retry DIR` clears a
-repairable suspension without removing pending commands. Restart the app to
-retry. A history mismatch requires recovery into a new directory and cannot
+After repairing a server/configuration problem, start the app again, or press
+Retry in its Sync settings: either sends the same pending commands again.
+`qf-sync retry DIR` clears a repairable suspension while the app is closed.
+While the server is being redeployed or cannot be reached there is nothing to
+repair: the app goes on by itself once it is back. A history mismatch requires recovery into a new directory and cannot
 be bypassed by `retry`.
 
 Both apps offer a **Sync** section in Settings. It shows status and rejected

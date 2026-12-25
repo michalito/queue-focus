@@ -689,7 +689,7 @@ fn boot_clock_reads_and_freshness_ends_at_five_seconds() {
         wall: clock(5).wall,
         boot: clock(5).boot + 1
     }));
-    f.client.network_failed();
+    f.client.network_failed(None);
     assert!(!f.client.fresh(clock(1)));
 }
 

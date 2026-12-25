@@ -38,7 +38,8 @@ pub struct ClientUndo {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncStatus {
     pub state: ConnectionState,
-    /// Why sync is held up, when it is: a suspension's or a save's message.
+    /// Why sync is held up, when it is: a suspension's or a save's message,
+    /// or what is wrong with the server when it is not just out of reach.
     pub message: Option<String>,
     /// The one line a view shows for sync.
     pub summary: String,

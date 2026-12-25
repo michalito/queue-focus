@@ -23,11 +23,19 @@ impl Host {
         now: impl FnOnce() -> u64,
     ) -> io::Result<(Self, Engine, Option<String>)> {
         let lock = DataLock::acquire(directory)?;
-        let (engine, warning) = open_engine_at(directory, now)?;
-        let worker = if engine.sync_status().is_some() {
-            Some(Worker::start(Config::load(directory)?)?)
-        } else {
-            None
+        let (mut engine, mut warning) = open_engine_at(directory, now)?;
+        let worker = match engine.sync_status().map(|status| status.state) {
+            None => None,
+            Some(state) => {
+                // What stopped sync last time may have passed since, or been
+                // put right: a start tries again, with the same commands. If
+                // it has not, the server says so again.
+                if state == ConnectionState::NeedsAttention {
+                    let resumed = engine.retry_sync().ok().and_then(|saved| saved.warning);
+                    warning = warning.or(resumed.map(|w| w.to_string()));
+                }
+                Some(Worker::start(Config::load(directory)?)?)
+            }
         };
         Ok((
             Self {
@@ -40,6 +48,16 @@ impl Host {
         ))
     }
 
+    /// Have `f` called when a reply from the server is ready for `pump` to
+    /// take in. It is called on another thread, and must only pass the word
+    /// on to the one that pumps. Never called for a standalone queue.
+    pub fn on_reply(&self, f: impl Fn() + Send + Sync + 'static) {
+        if let Some(worker) = &self.worker {
+            worker.on_reply(f);
+        }
+    }
+
+    /// Ask the server at the next pump, rather than when it is next due.
     pub fn wake(&mut self) {
         if let Some(worker) = &mut self.worker {
             worker.wake();

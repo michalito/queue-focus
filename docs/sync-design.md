@@ -54,7 +54,10 @@ behavior and file format.
 Start with polling every two seconds while connected, immediate work after a
 local edit, and retries with bounded exponential backoff to 30 seconds after
 failure. Foreground/wake requests a fresh exchange. Only one exchange is in
-flight per client. SSE and database replication are deferred.
+flight per client. The worker tells the host when a reply is ready, and the
+host takes it in at once, so a journal goes out as fast as the server answers
+rather than one command per tick. SSE, long polling and database replication
+are deferred.
 The menu-bar current task is always visible, so the initial two-second polling
 interval applies even with the windows closed. A poll that brings nothing new
 must therefore cost next to nothing: no write on either side, and no queue on
@@ -287,11 +290,25 @@ Validate bounds, identifiers, uniqueness, bucket invariants and version
 compatibility before applying a remote snapshot or command. HTTP timeouts,
 response limits and disabled cross-origin redirects prevent unbounded work or
 credential forwarding. HTTPS is required except explicit loopback development.
-Authentication/configuration/protocol 4xx failures suspend exchange with
-Needs attention and an actionable repair/export path. Do not discard the
-head: a prior attempt may have committed before its response was lost. A
-4xx without a receipt does not prove the command never applied. After token
-or server configuration repair, retry the same command identity.
+Only the server itself can stop a device. It refuses in JSON with a `message`
+and a `reason`, both always there. Such a 4xx for authentication,
+configuration or protocol suspends exchange with Needs attention and an
+actionable repair/export path. Do not discard the head: a prior attempt may
+have committed before its response was lost. A 4xx without a receipt does not
+prove the command never applied. After token or server configuration repair,
+retry the same command identity. The suspension is saved, for `qf-sync status`
+to show, and lifted by a retry or by the next start of the app, which finds out
+whether it still holds. A history mismatch is never lifted.
+
+Any other answer comes from something in front of the server. Traefik, for
+one, answers with a 502, and then with a 404 of its own until a new container
+is healthy, each time the server is deployed. That is no more than an outage:
+the device goes on asking, and its status line says what answered.
+
+A request that fails is tried again at once, and nothing is shown for it, as
+one lost among many is common. Then the device counts as offline, and waits 1,
+2, 4 seconds and so on up to 30. An edit, a wake from sleep, or a window or
+menu that opens asks at once.
 
 ## Native result and observation contract
 

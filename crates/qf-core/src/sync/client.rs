@@ -65,6 +65,8 @@ pub struct Client {
     projection: Projection,
     observation: Option<Observation>,
     online: bool,
+    /// What is wrong with the server, where being offline does not say it.
+    trouble: Option<String>,
     durability: Option<String>,
     /// The journal was found short of durable storage when it was opened,
     /// and nobody has been told: no save handed anyone a warning for it.
@@ -91,6 +93,7 @@ impl Client {
             envelope,
             observation: None,
             online: false,
+            trouble: None,
             open_outage: durability.is_some(),
             durability,
             timer: None,
@@ -121,8 +124,11 @@ impl Client {
         })
     }
 
-    pub fn network_failed(&mut self) {
+    /// The server cannot be reached, or not usefully: `trouble` says what is
+    /// wrong when there is more to say than that this device is offline.
+    pub fn network_failed(&mut self, trouble: Option<String>) {
         self.online = false;
+        self.trouble = trouble;
     }
 
     /// Take in the server's answer to `request`, which came at `clock`.
@@ -169,13 +175,14 @@ impl Client {
         };
         self.observation = Some(Observation { clock, server_time });
         self.online = self.durability.is_none();
+        self.trouble = None;
         Ok(outcome)
     }
 
     /// Stop sending until the user, or with `recovery` a new directory, has
     /// put right what `message` says.
     pub fn suspend(&mut self, message: &str, recovery: bool) -> Result<Outcome<()>, JournalError> {
-        self.online = false;
+        self.network_failed(None);
         let mut candidate = self.draft();
         candidate.suspension = Some(Suspension {
             // A later auth failure must never downgrade a history quarantine.
@@ -407,15 +414,10 @@ impl Client {
                 },
                 Some(suspension.message.clone()),
             )
+        } else if self.fresh(clock) {
+            (ConnectionState::Online, None)
         } else {
-            (
-                if self.fresh(clock) {
-                    ConnectionState::Online
-                } else {
-                    ConnectionState::Offline
-                },
-                None,
-            )
+            (ConnectionState::Offline, self.trouble.clone())
         };
         let focus_available = self.focus_ready(clock);
         let undo = self

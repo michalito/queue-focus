@@ -4,7 +4,7 @@ use qf_sync_server::{Caller, Database};
 use std::{
     fs,
     io::{Read, Write},
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     path::PathBuf,
     thread,
     time::{Duration, Instant},
@@ -99,30 +99,13 @@ fn native_retry_restarts_suspended_transport_with_the_same_pending_command() {
         let mut requests = vec![];
         for attempt in 0..2 {
             let (mut socket, _) = listener.accept().unwrap();
-            socket
-                .set_read_timeout(Some(Duration::from_secs(3)))
-                .unwrap();
-            let mut header = vec![];
-            while !header.ends_with(b"\r\n\r\n") {
-                let mut byte = [0];
-                socket.read_exact(&mut byte).unwrap();
-                header.push(byte[0]);
-                assert!(header.len() < 8192);
-            }
-            let header = String::from_utf8(header).unwrap().to_ascii_lowercase();
-            let size: usize = header
-                .lines()
-                .find_map(|line| line.strip_prefix("content-length:"))
-                .unwrap()
-                .trim()
-                .parse()
-                .unwrap();
-            assert!(size < MAX_HTTP_BYTES);
-            let mut body = vec![0; size];
-            socket.read_exact(&mut body).unwrap();
+            let body = read_request(&mut socket);
             let request: ExchangeRequest = serde_json::from_slice(&body).unwrap();
             let (status, body) = if attempt == 0 {
-                ("401 Unauthorized", vec![])
+                (
+                    "401 Unauthorized",
+                    br#"{"message":"Bad token.","reason":null}"#.to_vec(),
+                )
             } else {
                 let response = database
                     .exchange(&device, &request, qf_core::unix_now())
@@ -130,13 +113,8 @@ fn native_retry_restarts_suspended_transport_with_the_same_pending_command() {
                 ("200 OK", serde_json::to_vec(&response).unwrap())
             };
             requests.push(request);
-            write!(
-                socket,
-                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            )
-            .unwrap();
-            socket.write_all(&body).unwrap();
+            let body = String::from_utf8(body).unwrap();
+            socket.write_all(&http(status, &body)).unwrap();
         }
         requests
     });
@@ -434,21 +412,39 @@ fn origins_require_https_or_explicit_literal_loopback_without_credentials() {
     assert!(c.endpoint().is_err());
 }
 
+/// Read one request to its end, and give back its body. Closing a socket
+/// with some of it unread would lose the answer as well.
+fn read_request(socket: &mut TcpStream) -> Vec<u8> {
+    socket
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut header = vec![];
+    while !header.ends_with(b"\r\n\r\n") {
+        let mut byte = [0];
+        socket.read_exact(&mut byte).unwrap();
+        header.push(byte[0]);
+        assert!(header.len() < 8192);
+    }
+    let header = String::from_utf8(header).unwrap().to_ascii_lowercase();
+    let size: usize = header
+        .lines()
+        .find_map(|line| line.strip_prefix("content-length:"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(size < MAX_HTTP_BYTES);
+    let mut body = vec![0; size];
+    socket.read_exact(&mut body).unwrap();
+    body
+}
+
 fn fake_response(response: Vec<u8>) -> (Config, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let thread = thread::spawn(move || {
         let (mut socket, _) = listener.accept().unwrap();
-        socket
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .unwrap();
-        let mut header = Vec::new();
-        while !header.ends_with(b"\r\n\r\n") {
-            let mut b = [0];
-            socket.read_exact(&mut b).unwrap();
-            header.push(b[0]);
-            assert!(header.len() < 8192);
-        }
+        read_request(&mut socket);
         let _ = socket.write_all(&response);
     });
     (
@@ -475,7 +471,7 @@ fn redirects_are_not_followed_and_oversized_bodies_are_rejected() {
     let (config, thread) = fake_response(b"HTTP/1.1 302 Found\r\nLocation: https://example.com/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec());
     assert!(matches!(
         Transport::new(config).unwrap().exchange(&fetch()),
-        Err(Failure::Http { status: 302, .. })
+        Err(Failure::NotTheServer { status: 302 })
     ));
     thread.join().unwrap();
     let (config, thread) = fake_response(
@@ -487,7 +483,7 @@ fn redirects_are_not_followed_and_oversized_bodies_are_rejected() {
     );
     assert_eq!(
         Transport::new(config).unwrap().exchange(&fetch()),
-        Err(Failure::InvalidResponse)
+        Err(Failure::NotTheServer { status: 200 })
     );
     thread.join().unwrap();
 }
@@ -557,7 +553,7 @@ fn transport_rejects_wrong_device_and_exposes_history_recovery_without_queue_ove
     let transport = Transport::new(wrong).unwrap();
     assert!(matches!(
         transport.exchange(&fetch()),
-        Err(Failure::Http { status: 401, .. })
+        Err(Failure::Refused { status: 401, .. })
     ));
     let mut request = client.request().unwrap();
     request.command = Some(Command::new(
@@ -573,7 +569,7 @@ fn transport_rejects_wrong_device_and_exposes_history_recovery_without_queue_ove
     ));
     assert!(matches!(
         transport.exchange(&request),
-        Err(Failure::Http { status: 401, .. })
+        Err(Failure::Refused { status: 401, .. })
     ));
     assert!(Transport::new(server.config.clone())
         .unwrap()
@@ -592,49 +588,227 @@ fn transport_rejects_wrong_device_and_exposes_history_recovery_without_queue_ove
     assert!(!error.retryable());
 }
 
-/// A worker whose thread has gone says so once, not on every tick it finds
-/// it gone, and again only once it has come back and gone again.
-#[test]
-fn a_worker_gone_is_told_once() {
-    let mut server = Server::new();
-    let directory = server.initialize();
-    let mut client = Client::open(&directory.join(STATE_FILE), server.config.device).unwrap();
-    let mut worker = Worker::without_thread(false);
+/// Tick until `done`, which must come within a few seconds; what was warned
+/// of meanwhile.
+fn tick_until(
+    worker: &mut Worker,
+    client: &mut Client,
+    mut done: impl FnMut(&Client, &[String]) -> bool,
+) -> Vec<String> {
     let mut warnings = Vec::new();
-    for _ in 0..5 {
-        worker.wake();
-        warnings.extend(
-            worker
-                .tick(&mut client, ClockSample::now().unwrap())
-                .warnings,
-        );
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        warnings.extend(worker.tick(client, ClockSample::now().unwrap()).warnings);
+        if done(client, &warnings) {
+            return warnings;
+        }
+        assert!(Instant::now() < deadline, "{warnings:?}");
+        thread::sleep(Duration::from_millis(10));
     }
-    assert_eq!(warnings, ["Sync worker is unavailable; restart the app."]);
 }
 
-/// A worker whose thread died with a request in hand says so, and a retry
-/// after finds it gone again with nothing new to say.
+fn online(client: &Client) -> bool {
+    client.status(ClockSample::now().unwrap()).state == ConnectionState::Online
+}
+
+/// A worker whose thread is gone, with a request in hand or without, starts
+/// another and goes on. It says so once, however often it happens again
+/// before the server is heard from.
 #[test]
-fn a_worker_that_died_sending_is_told_once() {
+fn a_worker_that_lost_its_thread_starts_another() {
+    let mut server = Server::new();
+    let directory = server.initialize();
+    for sending in [false, true] {
+        let mut client = Client::open(&directory.join(STATE_FILE), server.config.device).unwrap();
+        client
+            .enqueue_queued(QueuedAction::Create {
+                task: Id::new_v4(),
+                title: "in hand".into(),
+                tag: None,
+                bucket: Bucket::Next,
+            })
+            .unwrap();
+        let mut worker = Worker::start(server.config.clone()).unwrap();
+        let mut warnings = Vec::new();
+        for _ in 0..3 {
+            worker.lose_thread(sending);
+            worker.wake();
+            warnings.extend(
+                worker
+                    .tick(&mut client, ClockSample::now().unwrap())
+                    .warnings,
+            );
+        }
+        warnings.extend(tick_until(&mut worker, &mut client, |client, _| {
+            online(client) && client.envelope().pending.is_empty()
+        }));
+        assert_eq!(warnings, [Failure::Stopped.to_string()], "{sending}");
+        assert!(client.envelope().suspension.is_none());
+    }
+}
+
+/// A server on a fixed port that answers with `replies` in turn, the last
+/// of them for as long as it is asked.
+fn answers_in_turn(replies: Vec<Vec<u8>>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    thread::spawn(move || {
+        for turn in 0.. {
+            let Ok((mut socket, _)) = listener.accept() else {
+                return;
+            };
+            read_request(&mut socket);
+            let _ = socket.write_all(&replies[turn.min(replies.len() - 1)]);
+        }
+    });
+    url
+}
+
+fn http(status: &str, body: &str) -> Vec<u8> {
+    format!(
+        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
+/// While the server is being replaced, the proxy in front of it answers in
+/// its place: this is what Traefik says until the new one is healthy. The
+/// device waits, says what is going on, and is back by itself.
+#[test]
+fn a_proxy_that_answers_for_the_server_does_not_stop_sync() {
     let mut server = Server::new();
     let directory = server.initialize();
     let mut client = Client::open(&directory.join(STATE_FILE), server.config.device).unwrap();
-    let mut worker = Worker::without_thread(true);
-    let warnings = worker
-        .tick(&mut client, ClockSample::now().unwrap())
-        .warnings;
-    assert!(
-        warnings[0].starts_with("Sync worker stopped"),
-        "{warnings:?}"
-    );
-    client.resume_after_repair().unwrap();
-    worker.retry();
-    for _ in 0..3 {
-        let after = worker
-            .tick(&mut client, ClockSample::now().unwrap())
-            .warnings;
-        assert!(after.is_empty(), "{after:?}");
+    let request = client.request().unwrap();
+    let back = Transport::new(server.config.clone())
+        .unwrap()
+        .exchange(&request)
+        .unwrap();
+    let mut replies = vec![
+        http("502 Bad Gateway", "Bad Gateway"),
+        http("404 Not Found", "404 page not found\n"),
+        http("200 OK", "<html>Back soon</html>"),
+        http("403 Forbidden", r#"{"message":"no Route matched"}"#),
+    ];
+    replies.push(http("200 OK", &serde_json::to_string(&back).unwrap()));
+    let mut worker = Worker::start(Config {
+        url: answers_in_turn(replies),
+        ..server.config.clone()
+    })
+    .unwrap();
+    let mut said = Vec::new();
+    let warnings = tick_until(&mut worker, &mut client, |client, _| {
+        let status = client.status(ClockSample::now().unwrap());
+        assert_ne!(status.state, ConnectionState::NeedsAttention);
+        if status.message.is_some() && said.last() != Some(&status.summary) {
+            said.push(status.summary);
+        }
+        status.state == ConnectionState::Online
+    });
+    assert!(warnings.is_empty(), "nothing to do about it: {warnings:?}");
+    let answered = |status: u16| Failure::NotTheServer { status }.to_string();
+    assert_eq!(said, [answered(404), answered(200), answered(403)]);
+    assert!(client.status(ClockSample::now().unwrap()).message.is_none());
+}
+
+/// One request lost among many is tried again at once, and not shown.
+#[test]
+fn a_single_lost_request_does_not_show() {
+    let mut server = Server::new();
+    let directory = server.initialize();
+    let mut client = Client::open(&directory.join(STATE_FILE), server.config.device).unwrap();
+    let back = Transport::new(server.config.clone())
+        .unwrap()
+        .exchange(&client.request().unwrap())
+        .unwrap();
+    let ok = http("200 OK", &serde_json::to_string(&back).unwrap());
+    let mut worker = Worker::start(Config {
+        url: answers_in_turn(vec![ok.clone(), vec![], ok]),
+        ..server.config.clone()
+    })
+    .unwrap();
+    tick_until(&mut worker, &mut client, |client, _| online(client));
+    let until = Instant::now() + Duration::from_secs(5);
+    tick_until(&mut worker, &mut client, |client, _| {
+        assert!(online(client));
+        Instant::now() > until
+    });
+}
+
+/// Only what the server itself says no to stops sync, and for good only
+/// while the app runs: the next start asks again.
+#[test]
+fn a_refusal_stops_sync_until_the_next_start() {
+    let mut server = Server::new();
+    let directory = server.initialize();
+    let good = server.config.clone();
+    Config {
+        token: "wrong".into(),
+        ..good.clone()
     }
+    .save(&directory)
+    .unwrap();
+    let state = |engine: &qf_core::Engine| engine.sync_status().unwrap().state;
+    let pump_to = |host: &mut Host, engine: &mut qf_core::Engine, wanted| {
+        let mut warnings = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while state(engine) != wanted {
+            warnings.extend(host.pump(engine).warnings);
+            assert!(Instant::now() < deadline, "{:?}", state(engine));
+            thread::sleep(Duration::from_millis(10));
+        }
+        warnings
+    };
+    for _ in 0..2 {
+        let (mut host, mut engine, _) = Host::open(&directory).unwrap();
+        assert_eq!(state(&engine), ConnectionState::Offline, "a fresh start");
+        let warnings = pump_to(&mut host, &mut engine, ConnectionState::NeedsAttention);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(engine.sync_envelope().unwrap().suspension.is_some());
+    }
+    good.save(&directory).unwrap();
+    let (mut host, mut engine, _) = Host::open(&directory).unwrap();
+    assert!(pump_to(&mut host, &mut engine, ConnectionState::Online).is_empty());
+    // A history that differs is not something a start could mend.
+    engine
+        .sync_client_mut()
+        .unwrap()
+        .suspend("history mismatch", true)
+        .unwrap();
+    drop((host, engine));
+    let (_host, engine, _) = Host::open(&directory).unwrap();
+    assert_eq!(state(&engine), ConnectionState::Recovery);
+}
+
+/// A reply is announced as it comes, so it can be taken in at once: with
+/// nobody waiting for a tick, a journal is sent as fast as the server
+/// answers.
+#[test]
+fn replies_are_announced_and_a_journal_goes_out_without_waiting() {
+    let mut server = Server::new();
+    let directory = server.initialize();
+    let (mut host, mut engine, _) = Host::open(&directory).unwrap();
+    for n in 0..40 {
+        assert!(engine
+            .add(&format!("edit {n}"), None)
+            .unwrap()
+            .applied()
+            .is_some());
+    }
+    let (word, ready) = std::sync::mpsc::channel();
+    let word = std::sync::Mutex::new(word);
+    host.on_reply(move || word.lock().unwrap().send(()).unwrap());
+    let start = Instant::now();
+    host.pump(&mut engine);
+    while engine.sync_status().unwrap().pending > 0 {
+        ready
+            .recv_timeout(Duration::from_secs(5))
+            .expect("a reply is announced");
+        host.pump(&mut engine);
+    }
+    assert!(start.elapsed() < Duration::from_secs(20), "one a second");
+    assert_eq!(engine.store().tasks.len(), 40);
 }
 
 /// A journal that cannot be written for news from the server is told once,
