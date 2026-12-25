@@ -1115,7 +1115,7 @@ fn a_quarantine_holds_though_it_cannot_be_saved() {
     fs::remove_file(&f.dir).unwrap();
     fs::rename(&parked, &f.dir).unwrap();
     assert!(matches!(result, Err(JournalError::Unsaved(_))));
-    assert!(f.client.unwritable());
+    assert_eq!(f.client.failed_saves(), 1);
 
     let status = f.client.status(clock(0));
     assert_eq!(status.state, ConnectionState::Recovery);

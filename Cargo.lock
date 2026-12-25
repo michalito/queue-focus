@@ -1413,6 +1413,7 @@ version = "0.7.2"
 dependencies = [
  "qf-core",
  "qf-sync",
+ "serde_json",
  "uniffi",
 ]
 

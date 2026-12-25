@@ -812,7 +812,7 @@ fn a_poll_with_nothing_to_save_does_not_end_a_write_outage() {
         start.elapsed() > Duration::from_secs(6)
     });
     assert_eq!(warnings.len(), 1, "{warnings:?}");
-    assert!(client.unwritable());
+    assert!(client.failed_saves() > 1);
     fs::remove_dir(&state).unwrap();
 }
 
@@ -844,6 +844,11 @@ fn a_write_outage_is_told_once_whatever_meets_it() {
     // A change made here is saved, and with that the outage is over.
     fs::remove_dir(&state).unwrap();
     client.enqueue_queued(create("saved here")).unwrap();
+    assert_eq!(
+        client.failed_saves(),
+        0,
+        "and with it the waits it had grown"
+    );
     block();
     worker.wake();
     let told = tick_until(&mut worker, &mut client, |_, told| !told.is_empty());

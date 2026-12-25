@@ -65,31 +65,16 @@ impl Exchanger {
     }
 }
 
-/// How long to wait after each failure in a row. The first is tried again at
-/// once, as often it is only the one; then after 1, 2, 4 seconds and so on.
-#[derive(Default)]
-struct Backoff {
-    failures: u32,
-}
+const LONGEST_WAIT_SECS: u64 = 30;
 
-impl Backoff {
-    const LONGEST_SECS: u64 = 30;
-
-    /// Seconds to wait after one more failure.
-    fn after_failure(&mut self) -> u64 {
-        self.failures = self.failures.saturating_add(1);
-        match self.failures {
-            1 => 0,
-            n => 1u64
-                .checked_shl(n - 2)
-                .map_or(Self::LONGEST_SECS, |secs| secs.min(Self::LONGEST_SECS)),
-        }
-    }
-    fn failing(&self) -> bool {
-        self.failures > 0
-    }
-    fn reset(&mut self) {
-        self.failures = 0;
+/// Seconds to wait after so many failures in a row. The first is tried again
+/// at once, as often it is only the one; then after 1, 2, 4 and so on.
+fn wait_after(failures: u32) -> u64 {
+    match failures {
+        0 | 1 => 0,
+        n => 1u64
+            .checked_shl(n - 2)
+            .map_or(LONGEST_WAIT_SECS, |secs| secs.min(LONGEST_WAIT_SECS)),
     }
 }
 
@@ -108,9 +93,8 @@ pub struct Worker {
     due: u64,
     wake: bool,
     last_tick: Option<u64>,
-    network: Backoff,
-    /// Of writing the journal for what a reply brought.
-    writes: Backoff,
+    /// Requests that came to nothing, one after the other.
+    failures: u32,
     /// The exchanger was found gone, and that was told: until a reply comes,
     /// finding its successor gone too is not news.
     stop_told: bool,
@@ -129,8 +113,7 @@ impl Worker {
             due: 0,
             wake: true,
             last_tick: None,
-            network: Backoff::default(),
-            writes: Backoff::default(),
+            failures: 0,
             stop_told: false,
         })
     }
@@ -155,7 +138,7 @@ impl Worker {
     /// Only the host calls this, after the journal accepted an explicit retry.
     /// History quarantine is checked before reaching this transport reset.
     pub(crate) fn retry(&mut self) {
-        self.network.reset();
+        self.failures = 0;
         self.wake = true;
     }
 
@@ -258,9 +241,9 @@ impl Worker {
         received: ClockSample,
         update: &mut WorkerUpdate,
     ) {
-        self.network.reset();
+        self.failures = 0;
         self.stop_told = false;
-        let was_unwritable = client.unwritable();
+        let known = client.failed_saves() > 0;
         match client.accept(request, response, received) {
             Ok(outcome) => {
                 update.settlement = outcome.value;
@@ -285,11 +268,10 @@ impl Worker {
             // works, this one or a change made here.
             Err(JournalError::Unsaved(error)) => {
                 client.network_failed(None);
-                if !was_unwritable {
-                    self.writes.reset();
+                if !known {
                     update.warnings.push(error.to_string());
                 }
-                let wait = self.writes.after_failure();
+                let wait = wait_after(client.failed_saves());
                 self.due = received.boot.saturating_add(wait * SECOND);
             }
         }
@@ -313,11 +295,13 @@ impl Worker {
         if failure == Failure::Stopped && !std::mem::replace(&mut self.stop_told, true) {
             update.warnings.push(failure.to_string());
         }
-        if self.network.failing() {
+        if self.failures > 0 {
             client.network_failed((failure != Failure::Network).then(|| failure.to_string()));
         }
-        let wait = self.network.after_failure();
-        self.due = clock.boot.saturating_add(wait * SECOND);
+        self.failures = self.failures.saturating_add(1);
+        self.due = clock
+            .boot
+            .saturating_add(wait_after(self.failures) * SECOND);
     }
 
     /// Leave the worker as one whose thread died has it: `sending` if it
@@ -337,28 +321,23 @@ impl Worker {
 fn suspend(client: &mut Client, message: &str, recovery: bool, update: &mut WorkerUpdate) {
     // What saving that said: a warning when it committed short of durable
     // storage, or why it could not be saved at all, if that is news.
-    let was_unwritable = client.unwritable();
+    let known = client.failed_saves() > 0;
     update
         .warnings
         .extend(match client.suspend(message, recovery) {
             Ok(outcome) => outcome.warning.map(|w| w.to_string()),
-            Err(error) => (!was_unwritable).then(|| error.to_string()),
+            Err(error) => (!known).then(|| error.to_string()),
         });
 }
 
 #[cfg(test)]
 mod tests {
-    use super::Backoff;
+    use super::{wait_after, LONGEST_WAIT_SECS};
 
     #[test]
     fn the_wait_after_failures_starts_at_none_and_grows_to_half_a_minute() {
-        let mut backoff = Backoff::default();
-        let waits: Vec<u64> = (0..8).map(|_| backoff.after_failure()).collect();
+        let waits: Vec<u64> = (1..=8).map(wait_after).collect();
         assert_eq!(waits, [0, 1, 2, 4, 8, 16, 30, 30]);
-        backoff.failures = u32::MAX;
-        assert_eq!(backoff.after_failure(), Backoff::LONGEST_SECS);
-        backoff.reset();
-        assert!(!backoff.failing());
-        assert_eq!(backoff.after_failure(), 0);
+        assert_eq!(wait_after(u32::MAX), LONGEST_WAIT_SECS);
     }
 }

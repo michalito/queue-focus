@@ -68,9 +68,8 @@ pub struct Client {
     /// What is wrong with the server, where being offline does not say it.
     trouble: Option<String>,
     durability: Option<String>,
-    /// The last save failed. Whoever asked for it was told, so that the next
-    /// one fails too is not news.
-    unwritable: bool,
+    /// Saves that failed, one after the other, since the last that worked.
+    failed_saves: u32,
     /// The journal was found short of durable storage when it was opened,
     /// and nobody has been told: no save handed anyone a warning for it.
     open_outage: bool,
@@ -99,7 +98,7 @@ impl Client {
             trouble: None,
             open_outage: durability.is_some(),
             durability,
-            unwritable: false,
+            failed_saves: 0,
             timer: None,
         })
     }
@@ -342,11 +341,14 @@ impl Client {
     ) -> Result<Outcome<()>, JournalError> {
         candidate.validate()?;
         // After a save that failed, the file may lack what this one has.
-        if candidate == self.envelope && !self.unwritable {
+        if candidate == self.envelope && self.failed_saves == 0 {
             return Ok(Outcome::saved(()));
         }
         let saved = save(&self.path, &candidate);
-        self.unwritable = matches!(saved, Err(SaveError::BeforeCommit(_)));
+        self.failed_saves = match saved {
+            Err(SaveError::BeforeCommit(_)) => self.failed_saves.saturating_add(1),
+            _ => 0,
+        };
         let warning = match saved {
             Ok(()) => {
                 self.durability = None;
@@ -370,10 +372,12 @@ impl Client {
         Ok(Outcome { value: (), warning })
     }
 
-    /// Whether the last save failed: an outage that lasts until one works. A
-    /// reply that brings nothing to save says nothing about it.
-    pub fn unwritable(&self) -> bool {
-        self.unwritable
+    /// How many saves have failed in a row. While any has it is one outage,
+    /// told by whoever met it first, until a save works: a reply's, or that
+    /// of a change made here. A reply with nothing to save says nothing
+    /// about it.
+    pub fn failed_saves(&self) -> u32 {
+        self.failed_saves
     }
 
     pub fn retry_durability(&mut self) -> io::Result<()> {

@@ -204,9 +204,10 @@ impl QueueEngine {
             state.report(warning);
         }
         if let Some(settlement) = update.settlement {
-            if state.settlements.len() < MAX_PENDING_PROBLEMS {
-                state.settlements.push(CommandSettlement::from(&settlement));
-            }
+            // Each one counts, as a refusal is told from it, and many can
+            // come between two ticks. They wait for the reply being taken,
+            // or at the longest for the next tick.
+            state.settlements.push(CommandSettlement::from(&settlement));
         }
     }
 
@@ -308,14 +309,15 @@ impl QueueEngine {
         self.host().on_reply(move || listener.reply_ready());
     }
 
-    /// Take in the sync server's answer, if one has come. The snapshot shows
-    /// what it brought, the receipt of a change to Now included; a problem
-    /// to tell comes with the next tick.
-    pub fn take_sync_reply(&self) {
+    /// Take in the sync server's answer, if one has come, and hand back what
+    /// it settled, as a tick does. A problem to tell comes with the next
+    /// tick.
+    pub fn take_sync_reply(&self) -> Vec<CommandSettlement> {
         let mut state = self.lock();
         if state.damaged.is_none() {
             self.pump(&mut state, false);
         }
+        std::mem::take(&mut state.settlements)
     }
 
     /// Ask the sync server on the next tick rather than when it is next due,

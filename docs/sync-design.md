@@ -202,7 +202,7 @@ A device sends `X-Queue-Focus-Accept: unchanged` with every request. A server
 that knows it answers a poll from a device that is up to date without the
 `snapshot` field. Up to date means the checkpoint names this dataset and
 generation, and the newest revision and hash in the history. That takes two
-short reads and no write. Everything else, a command's receipt included, is
+short reads, and no write but the clock's once a minute. Everything else, a command's receipt included, is
 answered in full. The bodies refuse fields they do not know, so this header
 is where new abilities are agreed on: an older server passes over it and
 answers in full, and an older device never sends it. That device costs a write
@@ -268,8 +268,9 @@ rather than depend on an unsaved response surviving in memory.
 ## HTTP and server persistence
 
 One authenticated `POST /v1/exchange` sends either no command (fetch) or one
-immutable command. It returns the current snapshot, server timestamp and,
-when submitted, a definitive receipt with applied/rejected status and reason.
+immutable command. It returns the server timestamp, the current snapshot
+unless an [idle poll](#idle-polls) needs none, and, when a command was
+submitted, a definitive receipt with applied/rejected status and reason.
 Use an explicit protocol version and reject unsupported versions.
 The client includes its persisted device UUID in `X-Queue-Focus-Device`.
 The server checks that the token belongs to that UUID before executing any

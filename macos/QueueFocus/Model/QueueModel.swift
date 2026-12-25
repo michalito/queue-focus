@@ -366,7 +366,7 @@ final class QueueModel {
                 settingsProblem = problem
                 tell([problem])
             }
-            for settlement in tick.settlements where inbox.hear(settlement) { told(settlement) }
+            hear(tick.settlements)
             report(tick.problems)
             if let flash = tick.flash {
                 presentFlash(flash)
@@ -382,7 +382,7 @@ final class QueueModel {
     /// edits made offline go out one after the other.
     private func takeSyncReply() {
         now = clock()
-        engine.takeSyncReply()
+        hear(engine.takeSyncReply())
         refresh()
     }
 
@@ -473,6 +473,11 @@ final class QueueModel {
         let settings = engine.settings()
         if settings != self.settings { self.settings = settings }
         didChange()
+    }
+
+    /// Receipts that came as events: tell those not heard already.
+    private func hear(_ settlements: [CommandSettlement]) {
+        for settlement in settlements where inbox.hear(settlement) { told(settlement) }
     }
 
     /// A receipt from the server, heard for the first time, by either way it

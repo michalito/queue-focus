@@ -137,7 +137,7 @@ persistence". Astra reviewed each checkpoint and Fable advised on the design.
 |---|---|---|
 | Idle device, journal written per minute | 22 times, 0.6 to 2 MB | not at all |
 | Idle device, synced server writes per minute | one per poll, about 25 | at most 1 |
-| One more edit with 1,000 waiting | 1.1 s | 3 to 7 ms |
+| The 1,000th edit made offline | 1.1 s | 3 to 7 ms |
 | A change to Now confirmed, median | 735 ms | 65 ms |
 | Thirty offline edits sent, Now free again | 29 s | 0.3 s |
 | The server redeployed behind Traefik | every device stops until Retry | offline until it is back |

@@ -39,9 +39,12 @@ fn invalid_message<T: fmt::Debug>(result: Result<T, QfError>) -> String {
     }
 }
 
-/// A directory set up for sync with a server that is never there, and that
-/// server's queue as this device has confirmed it.
-fn synced_dir(name: &str) -> (PathBuf, qf_core::sync::ServerState) {
+/// An address with no server.
+const NOBODY: &str = "http://127.0.0.1:0";
+
+/// A directory set up for sync with the server at `url`, and that server's
+/// queue as this device has confirmed it.
+fn synced_dir(name: &str, url: &str) -> (PathBuf, qf_core::sync::ServerState) {
     use qf_core::sync::*;
     let dir = temp_dir(name);
     let clock = ClockSample::now().unwrap();
@@ -68,7 +71,7 @@ fn synced_dir(name: &str) -> (PathBuf, qf_core::sync::ServerState) {
     save_private(&dir.join(STATE_FILE), &envelope, MAX_ENVELOPE_BYTES).unwrap();
     qf_sync::Config {
         version: PROTOCOL_VERSION,
-        url: "http://127.0.0.1:0".into(),
+        url: url.into(),
         device: envelope.device,
         token: "fixture".into(),
         allow_loopback_http: true,
@@ -76,6 +79,114 @@ fn synced_dir(name: &str) -> (PathBuf, qf_core::sync::ServerState) {
     .save(&dir)
     .unwrap();
     (dir, server)
+}
+
+/// Answer exchanges on `listener` from `server`'s queue, as a sync server
+/// would, until the test ends.
+fn serve(listener: std::net::TcpListener, mut server: qf_core::sync::ServerState, device: String) {
+    use qf_core::sync::*;
+    use std::io::{Read, Write};
+    std::thread::spawn(move || {
+        while let Ok((mut socket, _)) = listener.accept() {
+            let mut header = Vec::new();
+            while !header.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                if socket.read_exact(&mut byte).is_err() {
+                    return;
+                }
+                header.push(byte[0]);
+            }
+            let header = String::from_utf8(header).unwrap().to_ascii_lowercase();
+            let size = header
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .unwrap();
+            let mut body = vec![0; size.trim().parse().unwrap()];
+            socket.read_exact(&mut body).unwrap();
+            let request: ExchangeRequest = serde_json::from_slice(&body).unwrap();
+            let now = qf_core::unix_now();
+            let receipt = request.command.map(|command| Receipt {
+                command: command.id,
+                outcome: match server.apply(&command, now) {
+                    Ok(()) => ReceiptOutcome::Applied {
+                        revision: server.snapshot.revision,
+                    },
+                    Err(reason) => ReceiptOutcome::Rejected { reason },
+                },
+            });
+            let body = serde_json::to_string(&ExchangeResponse {
+                version: PROTOCOL_VERSION,
+                device: device.parse().unwrap(),
+                server_time: now,
+                snapshot: Some(server.snapshot.clone()),
+                receipt,
+            })
+            .unwrap();
+            let _ = write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+}
+
+/// Edits made offline go out faster than the clock ticks, so many can be
+/// settled between two ticks. Each is handed over, however many came before
+/// it: a refusal at the end of them is told from its settlement alone.
+#[test]
+fn every_settlement_is_handed_over_however_many_come_at_once() {
+    use qf_core::sync::{Action, Command, QueuedAction};
+    const EDITS: usize = 40;
+    for taken_by_the_tick in [false, true] {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (dir, mut server) = synced_dir("settlements", &url);
+        let engine = open(&dir);
+        // All made before the first is sent, as they are offline.
+        let task = engine.lock().engine.add("to be renamed", None).unwrap();
+        let task = task.applied().unwrap().value;
+        for n in 1..EDITS {
+            let added = engine.lock().engine.add(&format!("edit {n}"), None);
+            assert!(added.unwrap().applied().is_some());
+        }
+        let renamed = engine.lock().engine.rename(task, "too late");
+        assert!(renamed.unwrap().applied().is_some());
+        let (device, created) = {
+            let state = engine.lock();
+            let envelope = state.engine.sync_envelope().unwrap();
+            (envelope.device.to_string(), envelope.pending[0].clone())
+        };
+        // The first was sent, though its answer was lost, and another device
+        // has renamed that task since: the rename made here comes too late.
+        server.apply(&created, qf_core::unix_now()).unwrap();
+        let elsewhere = QueuedAction::Rename {
+            task: created.created_task().unwrap(),
+            expected: created.id,
+            title: "renamed elsewhere".into(),
+        };
+        let elsewhere = Command::new(&server.snapshot, Action::Queued { action: elsewhere });
+        server.apply(&elsewhere, qf_core::unix_now()).unwrap();
+        serve(listener, server, device);
+
+        let mut settled = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while engine.snapshot().sync.unwrap().pending > 0 {
+            assert!(std::time::Instant::now() < deadline);
+            if taken_by_the_tick {
+                // Taken in by other requests, and only handed over at the end.
+                engine.pump(&mut engine.lock(), false);
+            } else {
+                settled.extend(engine.take_sync_reply());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        settled.extend(engine.tick(0, noon(), 0).unwrap().settlements);
+        assert_eq!(settled.len(), EDITS + 1);
+        assert!(!settled.last().unwrap().applied);
+        drop(engine);
+        fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 /// The word that a reply is ready crosses to a listener outside, from the
@@ -88,7 +199,7 @@ fn a_reply_is_announced_to_the_listener_and_taken_without_a_tick() {
             let _ = self.0.lock().unwrap().send(std::thread::current().id());
         }
     }
-    let (dir, _) = synced_dir("sync-replies");
+    let (dir, _) = synced_dir("sync-replies", NOBODY);
     let engine = open(&dir);
     let (word, ready) = std::sync::mpsc::channel();
     engine.listen_for_sync_replies(Arc::new(Word(Mutex::new(word))));
@@ -116,7 +227,7 @@ fn a_reply_is_announced_to_the_listener_and_taken_without_a_tick() {
 #[test]
 fn sync_pending_crosses_ffi_and_panic_recovery_keeps_the_host_lock() {
     use qf_core::sync::*;
-    let (dir, server) = synced_dir("sync-pending");
+    let (dir, server) = synced_dir("sync-pending", NOBODY);
     let clock = ClockSample::now().unwrap();
     let engine = open(&dir);
     assert!(QueueEngine::new(dir.to_string_lossy().into_owned()).is_err());

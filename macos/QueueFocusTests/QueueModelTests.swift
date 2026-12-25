@@ -109,8 +109,10 @@ private final class Fixture {
         #expect(f.model.snapshot.current?.title == "again")
     }
 
-    /// Word of an answer comes on the engine's thread, and it is shown from
-    /// here at once. This server is not there, which is an answer too.
+    /// Word of an answer comes on the engine's thread, and it is taken in
+    /// here at once. This server is not there, which is an answer too, and
+    /// asked again at once: the second answer only comes if the first was
+    /// taken in, as that is what sends the second request.
     @Test func anAnswerFromTheSyncServerIsTakenInWithoutATick() async throws {
         let dir = try OfflineSyncDirectory()
         defer { dir.remove() }
@@ -120,10 +122,10 @@ private final class Fixture {
         model.tick()
         let ticked = changes
         let deadline = ContinuousClock.now + .seconds(5)
-        while changes == ticked, ContinuousClock.now < deadline {
+        while changes < ticked + 2, ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(10))
         }
-        #expect(changes > ticked)
+        #expect(changes >= ticked + 2)
     }
 
     @Test func problemsReachTheMessageLineAndWhoeverListens() throws {
