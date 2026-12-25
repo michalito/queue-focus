@@ -169,16 +169,29 @@ fn present(path: &Path) -> io::Result<bool> {
 mod tests {
     use super::*;
 
-    /// What a start had to say about a save is told by the first pump, not
-    /// lost, and not mixed up with a warning about the settings.
+    /// A start that cannot save that it tries again says why, once, with the
+    /// first pump: not lost, nor passed for a warning about the settings.
     #[test]
-    fn what_opening_had_to_say_is_told_once() {
-        let dir = std::env::temp_dir().join(format!("qf-host-untold-{}", Id::new_v4()));
-        let (mut host, mut engine, warning) = Host::open(&dir).unwrap();
+    fn a_start_that_cannot_lift_a_suspension_says_so() {
+        let mut server = crate::tests::Server::new();
+        let directory = server.initialize();
+        let state = directory.join(STATE_FILE);
+        Client::open(&state, server.config.device)
+            .unwrap()
+            .suspend("a refusal from before", false)
+            .unwrap();
+        // The time is asked for once the journal is read. A directory in its
+        // place then makes every save fail.
+        let (mut host, mut engine, warning) = Host::open_at(&directory, || {
+            fs::remove_file(&state).unwrap();
+            fs::create_dir(&state).unwrap();
+            qf_core::unix_now()
+        })
+        .unwrap();
         assert!(warning.is_none());
-        host.untold = Some("could not be saved".into());
-        assert_eq!(host.pump(&mut engine).warnings, ["could not be saved"]);
+        assert_eq!(host.pump(&mut engine).warnings.len(), 1);
         assert!(host.pump(&mut engine).warnings.is_empty());
-        fs::remove_dir_all(dir).unwrap();
+        let status = engine.sync_status().unwrap();
+        assert_eq!(status.message.as_deref(), Some("a refusal from before"));
     }
 }

@@ -282,6 +282,9 @@ impl Ui {
     /// Have the server asked as the user comes to `window`, so an outage
     /// that is over does not keep Now from being changed.
     fn ask_server_when_active(&self, window: &impl IsA<gtk::Window>) {
+        if self.service.engine().sync_status().is_none() {
+            return;
+        }
         let service = Rc::downgrade(&self.service);
         window.connect_is_active_notify(move |window| {
             if let Some(service) = service.upgrade().filter(|_| window.is_active()) {

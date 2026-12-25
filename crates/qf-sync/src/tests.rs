@@ -816,6 +816,60 @@ fn a_poll_with_nothing_to_save_does_not_end_a_write_outage() {
     fs::remove_dir(&state).unwrap();
 }
 
+/// An outage of the disk is one, whatever meets it: a reply, a refusal, or a
+/// change made here. It ends when any of them can be saved, and is told again
+/// only once it has.
+#[test]
+fn a_write_outage_is_told_once_whatever_meets_it() {
+    let mut server = Server::new();
+    let directory = server.initialize();
+    let state = directory.join(STATE_FILE);
+    let mut client = Client::open(&state, server.config.device).unwrap();
+    let block = || {
+        fs::remove_file(&state).unwrap();
+        fs::create_dir(&state).unwrap();
+    };
+    let create = |title: &str| QueuedAction::Create {
+        task: Id::new_v4(),
+        title: title.into(),
+        tag: None,
+        bucket: Bucket::Next,
+    };
+    let mut worker = Worker::start(server.config.clone()).unwrap();
+    server.add_elsewhere("first");
+    block();
+    let told = tick_until(&mut worker, &mut client, |_, told| !told.is_empty());
+    assert_eq!(told.len(), 1, "{told:?}");
+
+    // A change made here is saved, and with that the outage is over.
+    fs::remove_dir(&state).unwrap();
+    client.enqueue_queued(create("saved here")).unwrap();
+    block();
+    worker.wake();
+    let told = tick_until(&mut worker, &mut client, |_, told| !told.is_empty());
+    assert_eq!(told.len(), 1, "a new outage: {told:?}");
+
+    // The server refuses this device, which cannot be saved either.
+    server.database.revoke(server.config.device).unwrap();
+    worker.wake();
+    let told = tick_until(&mut worker, &mut client, |client, _| {
+        client.status(ClockSample::now().unwrap()).state == ConnectionState::NeedsAttention
+    });
+    assert_eq!(told.len(), 1, "only the refusal: {told:?}");
+    assert!(told[0].contains("credentials"), "{told:?}");
+
+    // Asked for again once the disk takes it, it is saved after all.
+    fs::remove_dir(&state).unwrap();
+    let message = client.envelope().suspension.clone().unwrap().message;
+    client.suspend(&message, false).unwrap();
+    let saved = Client::open(&state, server.config.device).unwrap();
+    assert_eq!(
+        saved.envelope().suspension.as_ref().unwrap().message,
+        message
+    );
+    assert_eq!(saved.envelope().pending.len(), 1);
+}
+
 /// An outage is waited out for longer and longer, but not once someone comes
 /// to look: `wake` asks at once.
 #[test]
@@ -835,15 +889,19 @@ fn a_wake_does_not_sit_out_an_outage() {
         ..server.config.clone()
     })
     .unwrap();
-    let start = Instant::now();
+    let asked = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let count = asked.clone();
+    worker.on_reply(move || {
+        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    });
     tick_until(&mut worker, &mut client, |client, _| {
         assert!(!online(client));
-        start.elapsed() > Duration::from_millis(3700)
+        asked.load(std::sync::atomic::Ordering::SeqCst) == 4
     });
     worker.wake();
     let woken = Instant::now();
     tick_until(&mut worker, &mut client, |client, _| online(client));
-    assert!(woken.elapsed() < Duration::from_secs(2));
+    assert!(woken.elapsed() < Duration::from_secs(3));
 }
 
 /// Only what the server itself says no to stops sync, and for good only

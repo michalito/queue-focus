@@ -259,11 +259,9 @@ impl Worker {
     ) {
         self.network.reset();
         self.stop_told = false;
+        let was_unwritable = client.unwritable();
         match client.accept(request, response, received) {
             Ok(outcome) => {
-                if !client.unwritable() {
-                    self.writes.reset();
-                }
                 update.settlement = outcome.value;
                 update
                     .warnings
@@ -283,10 +281,11 @@ impl Worker {
             }
             // The journal could not be written. Told when that begins; tried
             // again less and less often, saying nothing new, until a write
-            // works.
+            // works, this one or a change made here.
             Err(JournalError::Unsaved(error)) => {
                 client.network_failed(None);
-                if !self.writes.failing() {
+                if !was_unwritable {
+                    self.writes.reset();
                     update.warnings.push(error.to_string());
                 }
                 let wait = self.writes.after_failure();
@@ -336,12 +335,13 @@ impl Worker {
 /// no next request.
 fn suspend(client: &mut Client, message: &str, recovery: bool, update: &mut WorkerUpdate) {
     // What saving that said: a warning when it committed short of durable
-    // storage, or why it could not be saved at all.
+    // storage, or why it could not be saved at all, if that is news.
+    let was_unwritable = client.unwritable();
     update
         .warnings
         .extend(match client.suspend(message, recovery) {
             Ok(outcome) => outcome.warning.map(|w| w.to_string()),
-            Err(error) => Some(error.to_string()),
+            Err(error) => (!was_unwritable).then(|| error.to_string()),
         });
 }
 

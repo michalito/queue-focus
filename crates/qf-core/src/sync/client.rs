@@ -68,7 +68,8 @@ pub struct Client {
     /// What is wrong with the server, where being offline does not say it.
     trouble: Option<String>,
     durability: Option<String>,
-    /// The last save failed, so the disk may not take the next one either.
+    /// The last save failed. Whoever asked for it was told, so that the next
+    /// one fails too is not news.
     unwritable: bool,
     /// The journal was found short of durable storage when it was opened,
     /// and nobody has been told: no save handed anyone a warning for it.
@@ -185,7 +186,9 @@ impl Client {
     /// Stop sending until the user, or with `recovery` a new directory, has
     /// put right what `message` says. That holds from now on, even if it
     /// cannot be saved: this is the one thing the journal knows before its
-    /// file does. A start from that file asks the server, and is told again.
+    /// file does. An engine opened from that file, by a start or after a
+    /// panic, asks the server, which checks the queue it names and says so
+    /// again.
     pub fn suspend(&mut self, message: &str, recovery: bool) -> Result<Outcome<()>, JournalError> {
         self.network_failed(None);
         let suspension = Some(Suspension {
@@ -338,7 +341,8 @@ impl Client {
         save: impl FnOnce(&Path, &Envelope) -> Result<(), SaveError>,
     ) -> Result<Outcome<()>, JournalError> {
         candidate.validate()?;
-        if candidate == self.envelope {
+        // After a save that failed, the file may lack what this one has.
+        if candidate == self.envelope && !self.unwritable {
             return Ok(Outcome::saved(()));
         }
         let saved = save(&self.path, &candidate);
@@ -366,8 +370,8 @@ impl Client {
         Ok(Outcome { value: (), warning })
     }
 
-    /// Whether the last save failed. A reply that brings nothing to save
-    /// says nothing about the disk.
+    /// Whether the last save failed: an outage that lasts until one works. A
+    /// reply that brings nothing to save says nothing about it.
     pub fn unwritable(&self) -> bool {
         self.unwritable
     }

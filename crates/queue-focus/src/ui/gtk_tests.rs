@@ -2129,16 +2129,15 @@ fn a_long_journal_goes_out_without_waiting_for_the_tick() {
     const EDITS: usize = 25;
     let (server, device) = SyncServer::start(&qf_core::Store::new());
     let (service, _) = crate::service::Service::open_in(&device).unwrap();
-    // Made one after the other, as here nothing is taken in meanwhile.
-    for n in 0..EDITS {
-        assert!(service
-            .request(|e| e.add(&format!("edit {n}"), Some(Bucket::Later)))
-            .unwrap()
-            .applied()
-            .is_some());
-    }
+    // In one request, so that none is sent before the last is made.
+    service.request(|engine| {
+        for n in 0..EDITS {
+            let added = engine.add(&format!("edit {n}"), Some(Bucket::Later));
+            assert!(added.unwrap().applied().is_some());
+        }
+    });
     let pending = || service.engine().sync_status().unwrap().pending;
-    assert!(pending() >= EDITS - 1, "{}", pending());
+    assert_eq!(pending(), EDITS);
     let drawn = Rc::new(Cell::new(0));
     let count = drawn.clone();
     service.on_change(move || count.set(count.get() + 1));
