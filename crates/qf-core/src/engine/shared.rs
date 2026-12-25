@@ -84,9 +84,7 @@ impl Shared {
             self.status_revision = self.status_revision.wrapping_add(1);
         }
         let store = self.client.store(clock);
-        // Reserving a handle for a pending create moves next_id, which no
-        // view shows: only the tasks count.
-        if store.tasks != self.store.tasks {
+        if !looks_the_same(&store.tasks, &self.store.tasks) {
             self.revision = self.revision.wrapping_add(1);
         }
         self.store = store;
@@ -371,6 +369,21 @@ impl Shared {
         }
         Ok(Submitted::Pending(outcome.value))
     }
+}
+
+/// Whether the views would draw the two alike. A task added here is given
+/// its time of creation by the server, with its receipt. Nothing shows that,
+/// and drawing the queue afresh for each receipt would make a long journal
+/// go out in fits and starts.
+fn looks_the_same(new: &[Task], old: &[Task]) -> bool {
+    new.len() == old.len()
+        && new.iter().zip(old).all(|(new, old)| {
+            let old = Task {
+                created_at: new.created_at,
+                ..old.clone()
+            };
+            *new == old
+        })
 }
 
 /// A title as the protocol takes it.

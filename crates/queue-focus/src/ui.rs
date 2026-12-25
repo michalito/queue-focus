@@ -279,6 +279,17 @@ impl Ui {
         self.main.get().expect("built above")
     }
 
+    /// Have the server asked as the user comes to `window`, so an outage
+    /// that is over does not keep Now from being changed.
+    fn ask_server_when_active(&self, window: &impl IsA<gtk::Window>) {
+        let service = Rc::downgrade(&self.service);
+        window.connect_is_active_notify(move |window| {
+            if let Some(service) = service.upgrade().filter(|_| window.is_active()) {
+                service.ask_server_soon();
+            }
+        });
+    }
+
     /// The main window, where changes other than adds are made, once built.
     fn main_toplevel(&self) -> Option<gtk::Window> {
         self.main.get().map(|m| m.window.clone().upcast())

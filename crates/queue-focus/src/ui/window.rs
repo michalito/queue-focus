@@ -113,6 +113,7 @@ impl Ui {
         toolbar.add_top_bar(&self.sync_label());
         toolbar.set_content(Some(&stack));
         window.set_content(Some(&toolbar));
+        self.ask_server_when_active(&window);
 
         // The board wants a wider window; settings keeps the queue's.
         let (this, resized) = (self.clone(), window.clone());

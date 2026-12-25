@@ -5,9 +5,12 @@
 //! around it: listeners for task and settings changes, a channel for settings
 //! that could not be written, the emitter that puts a flash on the bus, and a
 //! once-a-second tick on the GLib main loop that supplies the clock, the
-//! local time of day and the randomness.
+//! local time of day and the randomness. The sync server's replies are taken
+//! in on the same loop, as they come.
 
-use gtk::glib;
+use futures_channel::mpsc;
+use gtk::prelude::*;
+use gtk::{gio, glib};
 use qf_core::sync::Settlement;
 use qf_core::{
     Engine, EngineError, FlashEvent, FlashStatus, Outcome, Settings, Store, Submitted, Task,
@@ -78,8 +81,44 @@ impl Service {
     /// Tick once a second on the default main context, for as long as the
     /// service lives. Called once, when the application starts.
     pub fn run_on_main_loop(self: &Rc<Self>) {
+        if self.engine().sync_status().is_some() {
+            self.follow_server();
+        }
         self.request(|_| ());
         glib::timeout_add_seconds_local(1, wakeup(Rc::downgrade(self)));
+    }
+
+    /// Take in each of the server's replies as it comes: a change to Now is
+    /// confirmed when the server has confirmed it, not at the next tick, and
+    /// edits made offline go out one after the other. When the network comes
+    /// back, do not sit out the outage.
+    fn follow_server(self: &Rc<Self>) {
+        let (word, mut replies) = mpsc::unbounded();
+        self.host.borrow().on_reply(move || {
+            // Nobody listens once the service is gone.
+            let _ = word.unbounded_send(());
+        });
+        let service = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            while replies.recv().await.is_ok() {
+                let Some(service) = service.upgrade() else {
+                    return;
+                };
+                service.request(|_| ());
+            }
+        });
+        let service = Rc::downgrade(self);
+        gio::NetworkMonitor::default().connect_network_changed(move |_, available| {
+            if let Some(service) = service.upgrade().filter(|_| available) {
+                service.ask_server_soon();
+            }
+        });
+    }
+
+    /// Ask the server on the next tick rather than when it is next due, which
+    /// in an outage can be half a minute away.
+    pub fn ask_server_soon(&self) {
+        self.host.borrow_mut().wake();
     }
 
     // ---- reading -------------------------------------------------------

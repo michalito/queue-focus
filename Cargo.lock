@@ -1447,6 +1447,7 @@ name = "queue-focus"
 version = "0.7.2"
 dependencies = [
  "axum",
+ "futures-channel",
  "gio",
  "gtk4",
  "libadwaita",
