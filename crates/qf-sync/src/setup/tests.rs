@@ -88,7 +88,11 @@ fn setup_staged_before_network_and_lost_ack_resumes_same_ids() {
     // acknowledgement was lost before the setup record could be advanced.
     let response = server
         .database
-        .exchange(&caller(&server.config), &discovery(), qf_core::unix_now())
+        .exchange(
+            &caller(&server.config),
+            &discovery(),
+            ClockSample::now().unwrap(),
+        )
         .unwrap();
     stage.confirmed = response.snapshot;
     stage.server_time = response.server_time;
@@ -101,7 +105,11 @@ fn setup_staged_before_network_and_lost_ack_resumes_same_ids() {
     };
     let accepted = server
         .database
-        .exchange(&caller(&server.config), &request, qf_core::unix_now())
+        .exchange(
+            &caller(&server.config),
+            &request,
+            ClockSample::now().unwrap(),
+        )
         .unwrap();
     resume(&dir).unwrap();
     let joined: Envelope = read_private(&dir.join(STATE_FILE), MAX_ENVELOPE_BYTES).unwrap();
@@ -264,7 +272,7 @@ fn a_setup_0_7_left_unfinished_after_a_task_went_can_be_resumed() {
     };
     let after = server
         .database
-        .exchange(&caller(&config), &request, qf_core::unix_now())
+        .exchange(&caller(&config), &request, ClockSample::now().unwrap())
         .unwrap();
     journal.confirmed = after.snapshot.unwrap();
     journal.server_time = after.server_time;

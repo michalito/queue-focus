@@ -8,7 +8,8 @@ use axum::{
     Json, Router,
 };
 use qf_core::sync::{
-    ExchangeRequest, Rejection, ACCEPT_HEADER, ACCEPT_UNCHANGED, DEVICE_HEADER, MAX_HTTP_BYTES,
+    ClockSample, ExchangeRequest, Rejection, ACCEPT_HEADER, ACCEPT_UNCHANGED, DEVICE_HEADER,
+    MAX_HTTP_BYTES,
 };
 use serde::Serialize;
 use std::sync::{Arc, Mutex};
@@ -93,7 +94,7 @@ async fn exchange(
             .database
             .lock()
             .map_err(|_| Error::Storage("database worker failed".into()))?;
-        database.exchange(&caller, &request, qf_core::unix_now())
+        database.exchange(&caller, &request, ClockSample::now()?)
     })
     .await;
     match result {

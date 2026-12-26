@@ -158,15 +158,25 @@ A session contains task UUID, session UUID, accumulated elapsed seconds,
 running/paused state and a server timestamp anchor. The server samples its
 time once per accepted transition. Start/resume/pause never read a client
 timestamp. The reducer takes time as an argument and never reads the clock.
-The server persists its last observed timestamp and clamps subsequent samples
-to at least that value, including across restarts. It is saved with every
-command, as the server stops, and once a minute while devices only poll. A
-server that is killed, and whose clock is then set back, can so tell a time up
-to a minute before the last one it told. No session's anchor is ever after it,
-as anchors are saved with their time, and a device takes the server's time as
-it comes: the history hash, not the clock, says whether it is the same queue.
-Versions up to 0.7.2 do not, and suspend sync at a time that went back, so what
-they are told is always saved first.
+The server takes the time of day from the machine once, as it starts, and from
+there counts by the boot clock. So its time never goes back, and setting the
+machine's clock makes a running timer neither jump nor stand still. The new time
+of day is taken up at the next start.
+
+The last time told is saved with every command, as the server stops, and once
+a minute while devices only poll. A start takes it for the earliest the time
+can be. If the machine's clock is behind it, how long the server was away is
+not known. It then goes on 15 seconds after the saved time, by which every
+deadline set until then has passed; a running timer is off by the difference.
+Two servers on one file are provided for only as one takes over from the other:
+a later time the other saved is taken up as it is found.
+
+A server that is killed, and whose clock is then set back, can so tell a time
+up to a minute before the last one it told. No session's anchor is ever after
+it, as anchors are saved with their time, and a device takes the server's time
+as it comes: the history hash, not the clock, says whether it is the same
+queue. Versions up to 0.7.2 do not, and suspend sync at a time that went back,
+so what they are told is always saved first.
 In that same rare case a change to Now that was still on its way can be taken
 though its ten seconds were over by the time told before. It has to have been
 made on the very queue the server still has, as its revision guard holds

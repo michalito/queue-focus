@@ -1,3 +1,4 @@
+use crate::clock::ServerClock;
 use qf_core::sync::*;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use std::fmt;
@@ -79,8 +80,8 @@ pub struct Database {
     /// Which queue this is, to tell a device's by without reading it.
     dataset: Id,
     generation: Id,
-    /// The latest time told to a device. Time never goes back here, though
-    /// the machine's clock may.
+    clock: ServerClock,
+    /// The latest time told to a device.
     told: u64,
     /// The latest time saved, for the next start to go on from.
     saved: u64,
@@ -89,6 +90,9 @@ pub struct Database {
 impl Database {
     /// Explicit creation only. Starting the HTTP service never creates a DB.
     pub fn create(path: &Path) -> Result<Self, Error> {
+        Self::create_at(path, ClockSample::now()?)
+    }
+    pub(crate) fn create_at(path: &Path, now: ClockSample) -> Result<Self, Error> {
         let parent = parent(path);
         if parent.exists() {
             if fs::metadata(parent)?.permissions().mode() & 0o077 != 0 {
@@ -130,12 +134,17 @@ impl Database {
             connection,
             dataset: state.snapshot.dataset,
             generation: state.snapshot.generation,
+            clock: ServerClock::start(0, now),
             told: 0,
             saved: 0,
         })
     }
 
+    /// The server's clock starts here.
     pub fn open(path: &Path) -> Result<Self, Error> {
+        Self::open_at(path, ClockSample::now()?)
+    }
+    pub(crate) fn open_at(path: &Path, now: ClockSample) -> Result<Self, Error> {
         let metadata = fs::symlink_metadata(path)?;
         if !metadata.is_file() || metadata.file_type().is_symlink() {
             return Err(Error::Invalid(
@@ -156,6 +165,7 @@ impl Database {
             connection,
             dataset: state.snapshot.dataset,
             generation: state.snapshot.generation,
+            clock: ServerClock::start(last_time, now),
             told: last_time,
             saved: last_time,
         })
@@ -209,17 +219,17 @@ impl Database {
         Ok(())
     }
 
-    /// Answer one device's request at `sampled_time`, the machine's clock.
+    /// Answer one device's request. `now` is what the machine's clocks say.
     pub fn exchange(
         &mut self,
         caller: &Caller,
         request: &ExchangeRequest,
-        sampled_time: u64,
+        now: ClockSample,
     ) -> Result<ExchangeResponse, Error> {
         request.validate()?;
         match &request.command {
-            Some(command) => self.run(caller, request.checkpoint.as_ref(), command, sampled_time),
-            None => self.fetch(caller, request.checkpoint.as_ref(), sampled_time),
+            Some(command) => self.run(caller, request.checkpoint.as_ref(), command, now),
+            None => self.fetch(caller, request.checkpoint.as_ref(), now),
         }
     }
 
@@ -230,14 +240,14 @@ impl Database {
         caller: &Caller,
         checkpoint: Option<&Checkpoint>,
         command: &Command,
-        sampled_time: u64,
+        now: ClockSample,
     ) -> Result<ExchangeResponse, Error> {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         authenticate(&tx, caller)?;
         let (mut state, last_time) = read_dataset(&tx)?;
-        let server_time = sampled_time.max(self.told).max(last_time);
+        let server_time = self.clock.time(last_time, now);
         if let Some(checkpoint) = checkpoint {
             verify_checkpoint(&tx, &state, checkpoint)?;
         }
@@ -305,9 +315,9 @@ impl Database {
         &mut self,
         caller: &Caller,
         checkpoint: Option<&Checkpoint>,
-        sampled_time: u64,
+        now: ClockSample,
     ) -> Result<ExchangeResponse, Error> {
-        let mut server_time = sampled_time.max(self.told);
+        let mut saved = self.saved;
         let tx = self.connection.transaction()?;
         authenticate(&tx, caller)?;
         let up_to_date = match checkpoint {
@@ -322,13 +332,14 @@ impl Database {
             None
         } else {
             let (state, last_time) = read_dataset(&tx)?;
-            server_time = server_time.max(last_time);
+            saved = last_time;
             if let Some(checkpoint) = checkpoint {
                 verify_checkpoint(&tx, &state, checkpoint)?;
             }
             Some(state.snapshot)
         };
         tx.finish()?;
+        let server_time = self.clock.time(saved, now);
         self.told = server_time;
         let unsaved = self.told - self.saved;
         if unsaved >= CLOCK_SAVE_SECS || (unsaved > 0 && !caller.takes_unchanged) {

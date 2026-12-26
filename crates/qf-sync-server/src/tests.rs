@@ -7,6 +7,18 @@ use qf_core::{sync::*, Bucket};
 use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
 use tower::ServiceExt;
 
+/// What the machine's clocks say `time` seconds after both began.
+fn at(time: u64) -> ClockSample {
+    ClockSample {
+        wall: time,
+        boot: time * 1_000_000_000,
+    }
+}
+/// The same, once its wall clock was set to `wall`.
+fn set_to(wall: u64, time: u64) -> ClockSample {
+    ClockSample { wall, ..at(time) }
+}
+
 struct Fixture {
     directory: PathBuf,
     database: Database,
@@ -15,7 +27,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let directory = std::env::temp_dir().join(format!("qf-server-test-{}", Id::new_v4()));
-        let mut database = Database::create(&directory.join("queue.db")).unwrap();
+        let mut database = Database::create_at(&directory.join("queue.db"), at(100)).unwrap();
         let device = database.enroll("test Mac").unwrap();
         Self {
             directory,
@@ -26,19 +38,34 @@ impl Fixture {
     fn discover(&mut self) -> Snapshot {
         queue(
             self.database
-                .exchange(&caller(&self.device), &fetch(None), 100),
+                .exchange(&caller(&self.device), &fetch(None), at(100)),
         )
     }
     fn send(&mut self, snapshot: &Snapshot, command: Command, time: u64) -> Answer {
         let response = self
             .database
-            .exchange(&caller(&self.device), &request(snapshot, command), time)
+            .exchange(&caller(&self.device), &request(snapshot, command), at(time))
             .unwrap();
         Answer {
             device: response.device,
             snapshot: response.snapshot.expect("a command is answered in full"),
             receipt: response.receipt,
         }
+    }
+    /// Start another server on the same file, and stop the first.
+    fn restart(&mut self, now: ClockSample) {
+        self.database = Database::open_at(&self.directory.join("queue.db"), now).unwrap();
+    }
+    /// The time told to a device that only asks what is new.
+    fn poll(&mut self, snapshot: &Snapshot, now: ClockSample) -> u64 {
+        self.database
+            .exchange(
+                &up_to_date_caller(&self.device),
+                &fetch(Some(snapshot)),
+                now,
+            )
+            .unwrap()
+            .server_time
     }
     /// A second connection to the same file, as an operator's would be.
     fn aside(&self) -> rusqlite::Connection {
@@ -119,6 +146,12 @@ fn focus(snapshot: &Snapshot, action: FocusAction, time: u64) -> Command {
         },
     )
 }
+fn saved_time(connection: &rusqlite::Connection) -> u64 {
+    let time: i64 = connection
+        .query_row("SELECT last_time FROM dataset", [], |row| row.get(0))
+        .unwrap();
+    time as u64
+}
 fn rejection(response: &Answer) -> &Rejection {
     match &response.receipt.as_ref().unwrap().outcome {
         ReceiptOutcome::Rejected { reason } => reason,
@@ -132,7 +165,7 @@ fn lost_ack_retry_survives_reopen_and_does_not_duplicate() {
     let snapshot = f.initialize();
     let command = create(&snapshot, "created once");
     let first = f.send(&snapshot, command.clone(), 101);
-    f.database = Database::open(&f.directory.join("queue.db")).unwrap();
+    f.restart(at(150));
     let second = f.send(&snapshot, command, 200);
     assert_eq!(first.receipt, second.receipt);
     assert_eq!(first.snapshot, second.snapshot);
@@ -192,13 +225,13 @@ fn receipts_are_bound_to_content_and_device() {
     different.id = command.id;
     assert!(matches!(
         f.database
-            .exchange(&caller(&f.device), &request(&snapshot, different), 101),
+            .exchange(&caller(&f.device), &request(&snapshot, different), at(101)),
         Err(Error::ReceiptMismatch)
     ));
     let other = f.database.enroll("Ubuntu").unwrap();
     assert!(matches!(
         f.database
-            .exchange(&caller(&other), &request(&snapshot, command), 101),
+            .exchange(&caller(&other), &request(&snapshot, command), at(101)),
         Err(Error::ReceiptMismatch)
     ));
 }
@@ -211,36 +244,98 @@ fn revocation_and_rotation_preserve_receipt_owner() {
     let original = f.send(&snapshot, command.clone(), 100);
     f.database.revoke(f.device.device).unwrap();
     assert!(matches!(
-        f.database.exchange(&caller(&f.device), &fetch(None), 101),
+        f.database
+            .exchange(&caller(&f.device), &fetch(None), at(101)),
         Err(Error::Unauthorized)
     ));
     let rotated = f.database.rotate(f.device.device).unwrap();
     assert!(matches!(
-        f.database.exchange(&caller(&f.device), &fetch(None), 101),
+        f.database
+            .exchange(&caller(&f.device), &fetch(None), at(101)),
         Err(Error::Unauthorized)
     ));
     let retry = f
         .database
-        .exchange(&caller(&rotated), &request(&snapshot, command), 102)
+        .exchange(&caller(&rotated), &request(&snapshot, command), at(102))
         .unwrap();
     assert_eq!(retry.device, f.device.device);
     assert_eq!(retry.receipt, original.receipt);
 }
 
+/// Setting the machine's clock moves nothing: a running timer neither jumps
+/// nor stands still, for as long as the server runs.
 #[test]
-fn time_never_moves_backwards_across_restart() {
+fn time_goes_on_by_itself_when_the_machine_s_clock_is_set() {
     let mut f = Fixture::new();
-    f.database
-        .exchange(&caller(&f.device), &fetch(None), 500)
-        .unwrap();
-    f.database = Database::open(&f.directory.join("queue.db")).unwrap();
-    assert_eq!(
-        f.database
-            .exchange(&caller(&f.device), &fetch(None), 400)
-            .unwrap()
-            .server_time,
-        500
-    );
+    let snapshot = f.initialize();
+    for (wall, time) in [(3_710, 110), (20, 120), (130, 130)] {
+        assert_eq!(f.poll(&snapshot, set_to(wall, time)), time);
+        let answer = f
+            .database
+            .exchange(
+                &caller(&f.device),
+                &request(&snapshot, create(&snapshot, "one")),
+                set_to(wall, time + 1),
+            )
+            .unwrap();
+        assert_eq!(answer.server_time, time + 1);
+    }
+}
+
+/// As one server takes over from another, which may go by another clock, each
+/// goes on from the later time the other saved, whatever it is asked first.
+#[test]
+fn two_servers_on_one_file_go_by_the_later_time() {
+    for command in [false, true] {
+        let mut f = Fixture::new();
+        let snapshot = f.initialize();
+        let path = f.directory.join("queue.db");
+        let mut next = Database::open_at(&path, set_to(500, 101)).unwrap();
+        let older = caller(&f.device);
+        let ask = |database: &mut Database, command: bool, time| {
+            let request = if command {
+                request(&snapshot, create(&snapshot, "one"))
+            } else {
+                fetch(None)
+            };
+            database
+                .exchange(&older, &request, at(time))
+                .unwrap()
+                .server_time
+        };
+        assert_eq!(ask(&mut next, false, 102), 501);
+        assert_eq!(ask(&mut f.database, command, 102), 501);
+        assert_eq!(ask(&mut f.database, command, 104), 503);
+        assert_eq!(ask(&mut next, command, 114), 513);
+    }
+}
+
+/// What expired while the server ran is not good again after a restart with
+/// the clock set back: a completion nobody waits for any more would complete
+/// what is Now, and an undo would take back what was final.
+#[test]
+fn what_expired_stays_expired_across_a_restart_with_the_clock_set_back() {
+    let mut f = Fixture::new();
+    let snapshot = f.initialize();
+    let snapshot = f.send(&snapshot, create(&snapshot, "one"), 100).snapshot;
+    let task = snapshot.tasks[0].id;
+    let promote = focus(&snapshot, FocusAction::Promote { task }, 100);
+    let snapshot = f.send(&snapshot, promote, 101).snapshot;
+    let undelivered = focus(&snapshot, FocusAction::Complete, 101);
+    f.restart(set_to(50, 102));
+    let refused = f.send(&snapshot, undelivered, 102);
+    assert_eq!(rejection(&refused), &Rejection::Expired);
+
+    let now = f.poll(&snapshot, at(103));
+    let complete = focus(&snapshot, FocusAction::Complete, now);
+    let completion = complete.id;
+    let snapshot = f.send(&snapshot, complete, 103).snapshot;
+    assert!(snapshot.undo.is_some());
+    f.restart(set_to(50, 104));
+    let now = f.poll(&snapshot, at(104));
+    let undo = focus(&snapshot, FocusAction::Undo { completion }, now);
+    let refused = f.send(&snapshot, undo, 104);
+    assert_eq!(rejection(&refused), &Rejection::Expired);
 }
 
 #[test]
@@ -264,9 +359,9 @@ fn simultaneous_completions_only_advance_once() {
         .snapshot;
     let second = focus(&snapshot, FocusAction::Complete, 100);
     let first = f.send(&snapshot, focus(&snapshot, FocusAction::Complete, 100), 101);
-    let mut other_connection = Database::open(&f.directory.join("queue.db")).unwrap();
+    let mut other_connection = Database::open_at(&f.directory.join("queue.db"), at(101)).unwrap();
     let loser = other_connection
-        .exchange(&caller(&f.device), &request(&snapshot, second), 101)
+        .exchange(&caller(&f.device), &request(&snapshot, second), at(101))
         .unwrap();
     let loser = Answer {
         device: loser.device,
@@ -289,7 +384,7 @@ fn transaction_rolls_back_state_if_receipt_write_fails() {
         f.database.exchange(
             &caller(&f.device),
             &request(&snapshot, command.clone()),
-            100
+            at(100)
         ),
         Err(Error::Storage(_))
     ));
@@ -308,14 +403,14 @@ fn raw_restored_fork_is_detected_even_after_passing_client_revision() {
     f.database.backup(&backup).unwrap();
     let command = create(&snapshot, "same command different result time");
     let original = f.send(&snapshot, command.clone(), 101).snapshot;
-    let mut restored = Database::open(&backup).unwrap();
-    let fork = queue(restored.exchange(&caller(&f.device), &request(&snapshot, command), 102));
+    let mut restored = Database::open_at(&backup, at(101)).unwrap();
+    let fork = queue(restored.exchange(&caller(&f.device), &request(&snapshot, command), at(102)));
     assert_ne!(original.history, fork.history);
     restored
         .exchange(
             &caller(&f.device),
             &request(&fork, create(&fork, "past client")),
-            103,
+            at(103),
         )
         .unwrap();
     for req in [
@@ -323,12 +418,12 @@ fn raw_restored_fork_is_detected_even_after_passing_client_revision() {
         request(&original, create(&original, "must not execute")),
     ] {
         assert!(matches!(
-            restored.exchange(&caller(&f.device), &req, 104),
+            restored.exchange(&caller(&f.device), &req, at(104)),
             Err(Error::Protocol(Rejection::HistoryMismatch))
         ));
     }
     assert_eq!(
-        queue(restored.exchange(&caller(&f.device), &fetch(None), 105))
+        queue(restored.exchange(&caller(&f.device), &fetch(None), at(105)))
             .tasks
             .len(),
         2
@@ -359,17 +454,17 @@ fn backup_is_standalone_and_restore_rotates_generation() {
     assert!(f.database.backup(&backup).is_err());
     assert_eq!(fs::read(&backup).unwrap(), saved);
     assert!(!f.directory.join("backup.db-wal").exists());
-    let mut restored = Database::open(&backup).unwrap();
+    let mut restored = Database::open_at(&backup, at(101)).unwrap();
     assert_eq!(
-        queue(restored.exchange(&caller(&f.device), &fetch(Some(&snapshot)), 101)),
+        queue(restored.exchange(&caller(&f.device), &fetch(Some(&snapshot)), at(101))),
         snapshot
     );
     restored.restore_generation().unwrap();
     assert!(matches!(
-        restored.exchange(&caller(&f.device), &fetch(Some(&snapshot)), 101),
+        restored.exchange(&caller(&f.device), &fetch(Some(&snapshot)), at(101)),
         Err(Error::Protocol(Rejection::WrongDataset))
     ));
-    let fresh = queue(restored.exchange(&caller(&f.device), &fetch(None), 101));
+    let fresh = queue(restored.exchange(&caller(&f.device), &fetch(None), at(101)));
     assert_eq!(snapshot.revision, fresh.revision);
     assert_ne!(snapshot.generation, fresh.generation);
     assert_ne!(
@@ -484,7 +579,11 @@ fn a_device_that_is_up_to_date_costs_no_write_and_is_not_sent_the_queue() {
     for time in 100..150 {
         let answer = f
             .database
-            .exchange(&up_to_date_caller(&f.device), &fetch(Some(&snapshot)), time)
+            .exchange(
+                &up_to_date_caller(&f.device),
+                &fetch(Some(&snapshot)),
+                at(time),
+            )
             .unwrap();
         assert_eq!(answer.snapshot, None);
         assert_eq!((answer.device, answer.server_time), (f.device.device, time));
@@ -500,20 +599,20 @@ fn a_device_that_is_up_to_date_costs_no_write_and_is_not_sent_the_queue() {
 fn an_older_device_is_never_told_a_time_that_could_go_back() {
     let mut f = Fixture::new();
     let snapshot = f.initialize();
-    let path = f.directory.join("queue.db");
-    let device = caller(&f.device);
-    let new_device = up_to_date_caller(&f.device);
+    let aside = f.aside();
+    let mut time = 100;
     for request in [fetch(None), fetch(Some(&snapshot))] {
-        for time in [110, 111, 159] {
-            // What a newer device was told meanwhile may be ahead of it.
-            f.database
-                .exchange(&new_device, &fetch(Some(&snapshot)), time + 5)
+        for _ in 0..3 {
+            time += 10;
+            // A newer device may have been told the same time, unsaved.
+            assert_eq!(f.poll(&snapshot, at(time)), time);
+            assert!(saved_time(&aside) < time);
+            let told = f
+                .database
+                .exchange(&caller(&f.device), &request, at(time))
                 .unwrap();
-            let told = f.database.exchange(&device, &request, time).unwrap();
-            // As a second server finds it, the first never having stopped.
-            let mut next = Database::open(&path).unwrap();
-            let after = next.exchange(&device, &request, 50).unwrap();
-            assert!(after.server_time >= told.server_time);
+            assert_eq!(told.server_time, time);
+            assert_eq!(saved_time(&aside), time);
         }
     }
 }
@@ -526,7 +625,7 @@ fn the_queue_is_left_out_only_where_it_is_the_same() {
     let old = f.initialize();
     let new = f.send(&old, create(&old, "one"), 100).snapshot;
     let device = up_to_date_caller(&f.device);
-    let mut ask = |request: &ExchangeRequest| f.database.exchange(&device, request, 101);
+    let mut ask = |request: &ExchangeRequest| f.database.exchange(&device, request, at(101));
     assert_eq!(queue(ask(&fetch(None))), new);
     assert_eq!(queue(ask(&fetch(Some(&old)))), new);
     assert_eq!(ask(&fetch(Some(&new))).unwrap().snapshot, None);
@@ -554,7 +653,7 @@ fn the_queue_is_left_out_only_where_it_is_the_same() {
     ));
     f.database.revoke(f.device.device).unwrap();
     assert!(matches!(
-        f.database.exchange(&device, &fetch(Some(&newest)), 102),
+        f.database.exchange(&device, &fetch(Some(&newest)), at(102)),
         Err(Error::Unauthorized)
     ));
     let other = f.database.enroll("Ubuntu").unwrap();
@@ -563,7 +662,8 @@ fn the_queue_is_left_out_only_where_it_is_the_same() {
         ..up_to_date_caller(&other)
     };
     assert!(matches!(
-        f.database.exchange(&mistaken, &fetch(Some(&newest)), 102),
+        f.database
+            .exchange(&mistaken, &fetch(Some(&newest)), at(102)),
         Err(Error::Unauthorized)
     ));
 }
@@ -575,36 +675,49 @@ fn the_clock_is_saved_now_and_then_and_as_the_server_stops() {
     let mut f = Fixture::new();
     let snapshot = f.initialize();
     let aside = f.aside();
-    let saved = || -> u64 {
-        aside
-            .query_row("SELECT last_time FROM dataset", [], |row| {
-                row.get::<_, i64>(0)
-            })
-            .unwrap() as u64
+    assert_eq!(saved_time(&aside), 100);
+    f.poll(&snapshot, at(159));
+    assert_eq!(saved_time(&aside), 100);
+    f.poll(&snapshot, at(160));
+    assert_eq!(saved_time(&aside), 160);
+    f.poll(&snapshot, at(190));
+    assert_eq!(saved_time(&aside), 160);
+    f.restart(at(191));
+    assert_eq!(saved_time(&aside), 190);
+    assert_eq!(f.poll(&snapshot, at(191)), 191);
+}
+
+/// The clock starts with the server, by the machine's, and does not wait for
+/// the machine's to catch up with a time told before it was set back.
+#[tokio::test]
+async fn a_server_ahead_of_the_machine_s_clock_does_not_wait_for_it() {
+    let f = Fixture::new();
+    let ahead = qf_core::unix_now() + 3600;
+    f.aside()
+        .execute("UPDATE dataset SET last_time=?1", [ahead as i64])
+        .unwrap();
+    let app = router(Database::open(&f.directory.join("queue.db")).unwrap());
+    let time = || {
+        let poll = Request::post("/v1/exchange")
+            .header("content-type", "application/json")
+            .header("x-queue-focus-device", f.device.device.to_string())
+            .header("authorization", format!("Bearer {}", f.device.token))
+            .body(Body::from(serde_json::to_vec(&fetch(None)).unwrap()));
+        let answer = app.clone().oneshot(poll.unwrap());
+        async {
+            let body = answer.await.unwrap().into_body();
+            let data = to_bytes(body, MAX_HTTP_BYTES).await.unwrap();
+            serde_json::from_slice::<ExchangeResponse>(&data)
+                .unwrap()
+                .server_time
+        }
     };
-    let ask = |database: &mut Database, time| {
-        database
-            .exchange(&up_to_date_caller(&f.device), &fetch(Some(&snapshot)), time)
-            .unwrap()
-            .server_time
-    };
-    assert_eq!(saved(), 100);
-    ask(&mut f.database, 159);
-    assert_eq!(saved(), 100);
-    ask(&mut f.database, 160);
-    assert_eq!(saved(), 160);
-    ask(&mut f.database, 190);
-    assert_eq!(saved(), 160);
-    assert_eq!(ask(&mut f.database, 130), 190, "and it never goes back");
-    // Opened before the first is dropped, as the assignment does it.
-    let path = f.directory.join("queue.db");
-    drop(std::mem::replace(
-        &mut f.database,
-        Database::open(&path).unwrap(),
-    ));
-    assert_eq!(saved(), 190);
-    f.database = Database::open(&path).unwrap();
-    assert_eq!(ask(&mut f.database, 130), 190);
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let first = time().await;
+    assert!(first > ahead + 15, "counted from the start on");
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let later = time().await;
+    assert!(later > first && later < ahead + 3600);
 }
 
 /// Devices and servers are not upgraded together, and version 0.7.2 refuses a

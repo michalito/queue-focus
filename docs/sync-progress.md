@@ -158,6 +158,9 @@ Decided, and why:
 - Peers up to 0.7.2 work with this version in any mix. Such a device still
   costs the server a write with each poll, as it stops for good at a server
   time that went back.
+- The server's clock does not follow the machine's while it runs. It did up to
+  0.7.3: set back an hour, it stood still for that hour, and with it every
+  running timer.
 - A quarantine that could not be saved is not carried over a panic of the
   engine on macOS. The server says so again at the next exchange, which
   names the queue and so cannot do harm.
