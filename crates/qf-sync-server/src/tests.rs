@@ -42,9 +42,12 @@ impl Fixture {
         )
     }
     fn send(&mut self, snapshot: &Snapshot, command: Command, time: u64) -> Answer {
+        self.send_at(snapshot, command, at(time))
+    }
+    fn send_at(&mut self, snapshot: &Snapshot, command: Command, now: ClockSample) -> Answer {
         let response = self
             .database
-            .exchange(&caller(&self.device), &request(snapshot, command), at(time))
+            .exchange(&caller(&self.device), &request(snapshot, command), now)
             .unwrap();
         Answer {
             device: response.device,
@@ -262,57 +265,60 @@ fn revocation_and_rotation_preserve_receipt_owner() {
     assert_eq!(retry.receipt, original.receipt);
 }
 
-/// Setting the machine's clock moves nothing: a running timer neither jumps
-/// nor stands still, for as long as the server runs.
+/// It stood still up to 0.7.3 until the machine's clock had caught up, and
+/// every running timer with it.
 #[test]
-fn time_goes_on_by_itself_when_the_machine_s_clock_is_set() {
+fn time_goes_on_when_the_machine_s_clock_is_set_back() {
     let mut f = Fixture::new();
     let snapshot = f.initialize();
-    for (wall, time) in [(3_710, 110), (20, 120), (130, 130)] {
-        assert_eq!(f.poll(&snapshot, set_to(wall, time)), time);
-        let answer = f
-            .database
-            .exchange(
-                &caller(&f.device),
-                &request(&snapshot, create(&snapshot, "one")),
-                set_to(wall, time + 1),
-            )
-            .unwrap();
-        assert_eq!(answer.server_time, time + 1);
-    }
+    assert_eq!(f.poll(&snapshot, at(110)), 110);
+    assert_eq!(f.poll(&snapshot, set_to(20, 120)), 120);
+    let command = request(&snapshot, create(&snapshot, "one"));
+    let answer = f
+        .database
+        .exchange(&caller(&f.device), &command, set_to(25, 125))
+        .unwrap();
+    assert_eq!(answer.server_time, 125);
+    f.restart(set_to(26, 126));
+    let after = f
+        .database
+        .exchange(&caller(&f.device), &command, set_to(36, 136))
+        .unwrap();
+    assert_eq!(after.server_time, 135, "the time it was away is not known");
 }
 
-/// As one server takes over from another, which may go by another clock, each
-/// goes on from the later time the other saved, whatever it is asked first.
+/// As one server takes over from another, which may be ahead of the machine's
+/// clock, each goes on from the later time the other saved, whatever it is
+/// asked first. A device stops syncing at a time before its timer's start.
 #[test]
 fn two_servers_on_one_file_go_by_the_later_time() {
-    for command in [false, true] {
+    for first in ["poll", "poll of an older device", "command"] {
         let mut f = Fixture::new();
         let snapshot = f.initialize();
         let path = f.directory.join("queue.db");
-        let mut next = Database::open_at(&path, set_to(500, 101)).unwrap();
-        let older = caller(&f.device);
-        let ask = |database: &mut Database, command: bool, time| {
-            let request = if command {
-                request(&snapshot, create(&snapshot, "one"))
-            } else {
-                fetch(None)
-            };
-            database
-                .exchange(&older, &request, at(time))
-                .unwrap()
-                .server_time
+        let mut next = Database::open_at(&path, at(101)).unwrap();
+        let ahead = next
+            .exchange(&caller(&f.device), &fetch(None), set_to(500, 102))
+            .unwrap();
+        assert_eq!(ahead.server_time, 500);
+        let (caller, request) = match first {
+            "poll" => (up_to_date_caller(&f.device), fetch(Some(&snapshot))),
+            "command" => (
+                caller(&f.device),
+                request(&snapshot, create(&snapshot, "one")),
+            ),
+            _ => (caller(&f.device), fetch(Some(&snapshot))),
         };
-        assert_eq!(ask(&mut next, false, 102), 501);
-        assert_eq!(ask(&mut f.database, command, 102), 501);
-        assert_eq!(ask(&mut f.database, command, 104), 503);
-        assert_eq!(ask(&mut next, command, 114), 513);
+        for (time, told) in [(102, 500), (104, 502)] {
+            let answer = f.database.exchange(&caller, &request, at(time)).unwrap();
+            assert_eq!(answer.server_time, told, "{first}");
+        }
     }
 }
 
-/// What expired while the server ran is not good again after a restart with
-/// the clock set back: a completion nobody waits for any more would complete
-/// what is Now, and an undo would take back what was final.
+/// What expired is not good again after a restart with the clock set back: a
+/// completion nobody waits for any more would complete what is Now, and an
+/// undo would take back what was final.
 #[test]
 fn what_expired_stays_expired_across_a_restart_with_the_clock_set_back() {
     let mut f = Fixture::new();
@@ -322,19 +328,21 @@ fn what_expired_stays_expired_across_a_restart_with_the_clock_set_back() {
     let promote = focus(&snapshot, FocusAction::Promote { task }, 100);
     let snapshot = f.send(&snapshot, promote, 101).snapshot;
     let undelivered = focus(&snapshot, FocusAction::Complete, 101);
-    f.restart(set_to(50, 102));
-    let refused = f.send(&snapshot, undelivered, 102);
+    f.poll(&snapshot, at(112));
+    f.restart(set_to(50, 113));
+    let refused = f.send_at(&snapshot, undelivered, set_to(51, 114));
     assert_eq!(rejection(&refused), &Rejection::Expired);
 
-    let now = f.poll(&snapshot, at(103));
+    let now = f.poll(&snapshot, set_to(52, 115));
     let complete = focus(&snapshot, FocusAction::Complete, now);
     let completion = complete.id;
-    let snapshot = f.send(&snapshot, complete, 103).snapshot;
+    let snapshot = f.send_at(&snapshot, complete, set_to(52, 115)).snapshot;
     assert!(snapshot.undo.is_some());
-    f.restart(set_to(50, 104));
-    let now = f.poll(&snapshot, at(104));
+    f.poll(&snapshot, set_to(61, 124));
+    f.restart(set_to(50, 125));
+    let now = f.poll(&snapshot, set_to(50, 125));
     let undo = focus(&snapshot, FocusAction::Undo { completion }, now);
-    let refused = f.send(&snapshot, undo, 104);
+    let refused = f.send_at(&snapshot, undo, set_to(50, 125));
     assert_eq!(rejection(&refused), &Rejection::Expired);
 }
 
@@ -687,8 +695,8 @@ fn the_clock_is_saved_now_and_then_and_as_the_server_stops() {
     assert_eq!(f.poll(&snapshot, at(191)), 191);
 }
 
-/// The clock starts with the server, by the machine's, and does not wait for
-/// the machine's to catch up with a time told before it was set back.
+/// A server does not wait for the machine's clock to catch up with a time
+/// told before that was set back, and counts from its start on.
 #[tokio::test]
 async fn a_server_ahead_of_the_machine_s_clock_does_not_wait_for_it() {
     let f = Fixture::new();
@@ -714,10 +722,10 @@ async fn a_server_ahead_of_the_machine_s_clock_does_not_wait_for_it() {
     };
     tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
     let first = time().await;
-    assert!(first > ahead + 15, "counted from the start on");
+    assert!(first > ahead);
     tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
     let later = time().await;
-    assert!(later > first && later < ahead + 3600);
+    assert!(later > first);
 }
 
 /// Devices and servers are not upgraded together, and version 0.7.2 refuses a

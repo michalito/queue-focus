@@ -140,7 +140,6 @@ impl Database {
         })
     }
 
-    /// The server's clock starts here.
     pub fn open(path: &Path) -> Result<Self, Error> {
         Self::open_at(path, ClockSample::now()?)
     }
@@ -309,15 +308,14 @@ impl Database {
     }
 
     /// Say what is new since `checkpoint`. Every device asks every few
-    /// seconds and there is seldom anything, so that answer reads two short
-    /// rows, and writes nothing.
+    /// seconds and there is seldom anything, so that answer does not read the
+    /// queue, and writes nothing.
     fn fetch(
         &mut self,
         caller: &Caller,
         checkpoint: Option<&Checkpoint>,
         now: ClockSample,
     ) -> Result<ExchangeResponse, Error> {
-        let mut saved = self.saved;
         let tx = self.connection.transaction()?;
         authenticate(&tx, caller)?;
         let up_to_date = match checkpoint {
@@ -328,19 +326,19 @@ impl Database {
             }
             _ => false,
         };
-        let snapshot = if up_to_date {
-            None
+        let (snapshot, last_time) = if up_to_date {
+            (None, read_time(&tx)?)
         } else {
             let (state, last_time) = read_dataset(&tx)?;
-            saved = last_time;
             if let Some(checkpoint) = checkpoint {
                 verify_checkpoint(&tx, &state, checkpoint)?;
             }
-            Some(state.snapshot)
+            (Some(state.snapshot), last_time)
         };
         tx.finish()?;
-        let server_time = self.clock.time(saved, now);
+        let server_time = self.clock.time(last_time, now);
         self.told = server_time;
+        self.saved = last_time;
         let unsaved = self.told - self.saved;
         if unsaved >= CLOCK_SAVE_SECS || (unsaved > 0 && !caller.takes_unchanged) {
             self.save_clock()?;
@@ -472,9 +470,18 @@ fn read_dataset(conn: &Connection) -> Result<(ServerState, u64), Error> {
     )?;
     let state: ServerState = serde_json::from_str(&json)?;
     state.validate()?;
-    let last_time =
-        u64::try_from(last_time).map_err(|_| Error::Storage("invalid server time".into()))?;
-    Ok((state, last_time))
+    Ok((state, server_time(last_time)?))
+}
+/// The latest time saved. A timer the device has may have been started by
+/// another server on this file since, and no answer may be before it.
+fn read_time(conn: &Connection) -> Result<u64, Error> {
+    let last_time = conn.query_row("SELECT last_time FROM dataset WHERE id=1", [], |row| {
+        row.get(0)
+    })?;
+    server_time(last_time)
+}
+fn server_time(saved: i64) -> Result<u64, Error> {
+    u64::try_from(saved).map_err(|_| Error::Storage("invalid server time".into()))
 }
 /// Time is only ever moved on.
 fn save_time(conn: &Connection, time: u64) -> Result<(), Error> {

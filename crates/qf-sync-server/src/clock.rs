@@ -1,38 +1,26 @@
-use qf_core::sync::{ClockSample, FOCUS_TTL_SECS, FRESH_SECS};
+use qf_core::sync::ClockSample;
 
-/// The time this server goes by: the wall clock's as it starts, and from
-/// there a second each second. Set the machine's clock, and it neither jumps
-/// nor stands still. That it is then not the time of day matters to nobody:
-/// only what lies between two times does.
+/// The time this server goes by: the machine's, but where that is set back,
+/// it goes on by itself, a second each second.
 ///
-/// It holds the time last set, in place of the wall clock's, and the boot
-/// clock's then.
+/// It holds the time it goes on from, in place of the wall clock's, and the
+/// boot clock's then.
 pub(crate) struct ServerClock(ClockSample);
 impl ServerClock {
     /// `saved` is the last time saved, by this server or another.
     pub(crate) fn start(saved: u64, now: ClockSample) -> Self {
-        Self(if now.wall >= saved {
-            now
-        } else {
-            // A clock that is behind does not tell how long nobody was here.
-            // Long enough, then, for every deadline set by then to have
-            // passed: a client sets the last one when what it knows is about
-            // to be too old.
-            ClockSample {
-                wall: saved + FRESH_SECS + FOCUS_TTL_SECS,
-                ..now
-            }
-        })
+        Self(ClockSample { wall: saved, ..now })
     }
 
     /// The time, never before one it gave earlier, nor before `saved`.
     pub(crate) fn time(&mut self, saved: u64, now: ClockSample) -> u64 {
-        let time = self.0.wall + now.seconds_since(self.0).unwrap_or(0);
-        // The other server on this file, as one takes over, may be ahead.
-        if saved > time {
-            self.0 = ClockSample { wall: saved, ..now };
+        let count = self.0.wall + now.seconds_since(self.0).unwrap_or(0);
+        let time = count.max(now.wall).max(saved);
+        // Not otherwise, or each call would lose a part of a second.
+        if time > count {
+            self.0 = ClockSample { wall: time, ..now };
         }
-        time.max(saved)
+        time
     }
 }
 
@@ -40,36 +28,45 @@ impl ServerClock {
 mod tests {
     use super::*;
 
-    fn at(wall: u64, seconds: u64) -> ClockSample {
+    fn at(wall: u64, milliseconds: u64) -> ClockSample {
         ClockSample {
             wall,
-            boot: seconds * 1_000_000_000,
+            boot: milliseconds * 1_000_000,
         }
     }
 
-    /// The machine's clock put right, by an hour either way, moves no
-    /// deadline.
     #[test]
-    fn it_goes_on_by_itself() {
-        let mut clock = ServerClock::start(900, at(1000, 50));
-        assert_eq!(clock.time(900, at(1000, 50)), 1000);
-        assert_eq!(clock.time(1000, at(4607, 57)), 1007);
-        assert_eq!(clock.time(1007, at(10, 58)), 1008);
+    fn it_follows_the_machine_s_clock_but_never_back() {
+        let mut clock = ServerClock::start(900, at(1000, 50_000));
+        assert_eq!(clock.time(900, at(1000, 50_000)), 1000);
+        assert_eq!(clock.time(1000, at(1007, 57_000)), 1007);
+        assert_eq!(clock.time(1007, at(10, 58_000)), 1008, "set back");
+        assert_eq!(clock.time(1007, at(12, 60_000)), 1010);
+        assert_eq!(clock.time(1010, at(4000, 61_000)), 4000, "set forward");
+        assert_eq!(clock.time(4000, at(20, 62_000)), 4001);
     }
 
-    /// Also when nobody asks until the wall clock has passed the saved time.
+    /// Asked more than once a second, it still counts every second.
     #[test]
-    fn started_behind_it_lets_every_deadline_pass_and_goes_on() {
-        let mut clock = ServerClock::start(5000, at(4982, 3));
-        assert_eq!(clock.time(5000, at(5003, 24)), 5036);
-        assert_eq!(clock.time(5036, at(5004, 25)), 5037);
+    fn it_loses_no_part_of_a_second() {
+        let mut clock = ServerClock::start(1000, at(10, 0));
+        for tenths in 1..=100 {
+            let time = clock.time(1000, at(10, tenths * 100));
+            assert_eq!(time, 1000 + tenths / 10);
+        }
     }
 
-    /// It does not wait for the time to catch up with another server's.
+    /// From its start on, also when nobody asks until later.
     #[test]
-    fn it_goes_on_from_a_time_another_server_gave() {
-        let mut clock = ServerClock::start(900, at(1000, 50));
-        assert_eq!(clock.time(1012, at(1001, 51)), 1012);
-        assert_eq!(clock.time(1012, at(1002, 52)), 1013);
+    fn started_behind_the_saved_time_it_goes_on_from_there() {
+        let mut clock = ServerClock::start(5000, at(4982, 3_000));
+        assert_eq!(clock.time(5000, at(4992, 13_000)), 5010);
+    }
+
+    #[test]
+    fn it_goes_on_from_a_later_time_another_server_saved() {
+        let mut clock = ServerClock::start(900, at(1000, 50_000));
+        assert_eq!(clock.time(1012, at(1001, 51_000)), 1012);
+        assert_eq!(clock.time(1012, at(1002, 52_000)), 1013);
     }
 }

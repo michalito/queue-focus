@@ -38,6 +38,7 @@ fn resumable(directory: &Path, error: Box<dyn std::error::Error>) -> Box<dyn std
     {
         return error;
     }
+    let directory = std::path::absolute(directory).unwrap_or_else(|_| directory.into());
     let directory = directory.display().to_string().replace('\'', r"'\''");
     format!("{error}\nSetup is saved where it stopped. Go on with: qf-sync resume '{directory}'")
         .into()
