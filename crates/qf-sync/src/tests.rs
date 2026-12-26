@@ -108,7 +108,7 @@ fn native_retry_restarts_suspended_transport_with_the_same_pending_command() {
                 )
             } else {
                 let response = database
-                    .exchange(&device, &request, qf_core::unix_now())
+                    .exchange(&device, &request, ClockSample::now)
                     .unwrap();
                 ("200 OK", serde_json::to_vec(&response).unwrap())
             };
@@ -347,8 +347,10 @@ impl Server {
     /// Add a task as another device would, so there is something new.
     pub fn add_elsewhere(&mut self, title: &str) {
         let other = caller(&self.enroll());
-        let now = qf_core::unix_now();
-        let mut exchange = |request| self.database.exchange(&other, &request, now).unwrap();
+        let mut exchange = |request| {
+            let answer = self.database.exchange(&other, &request, ClockSample::now);
+            answer.unwrap()
+        };
         let snapshot = exchange(fetch()).snapshot.unwrap();
         let command = Command::new(
             &snapshot,

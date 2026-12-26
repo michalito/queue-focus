@@ -158,20 +158,33 @@ A session contains task UUID, session UUID, accumulated elapsed seconds,
 running/paused state and a server timestamp anchor. The server samples its
 time once per accepted transition. Start/resume/pause never read a client
 timestamp. The reducer takes time as an argument and never reads the clock.
-The server persists its last observed timestamp and clamps subsequent samples
-to at least that value, including across restarts. It is saved with every
-command, as the server stops, and once a minute while devices only poll. A
-server that is killed, and whose clock is then set back, can so tell a time up
-to a minute before the last one it told. No session's anchor is ever after it,
-as anchors are saved with their time, and a device takes the server's time as
-it comes: the history hash, not the clock, says whether it is the same queue.
+The server goes by the machine's clock, but its time never goes back. Where the
+clock is set back, the time goes on from where it was, a second each second by
+the boot clock, until the clock is ahead again. So no running timer stands
+still. Where the clock is set forward, a running timer jumps with it; that is
+right after a virtual machine was paused, and if the clock is then put right
+again, the timer keeps the difference.
+
+The last time told is saved with every command, as the server stops, and once a
+minute while devices only poll. No answer is before the last time its request
+found saved, also where that was by another server on the same file, as one
+takes over from the other. A server started on a clock that is behind it goes
+on from there. How long nobody was there is not known then, and not counted.
+
+A server that is killed, and whose clock is then set back, can so tell a time
+up to a minute before the last one it told. No timer starts after it, as the
+start of one is saved with its time, and a device takes the server's time as it
+comes: the history hash, not the clock, says whether it is the same queue.
 Versions up to 0.7.2 do not, and suspend sync at a time that went back, so what
 they are told is always saved first.
-In that same rare case a change to Now that was still on its way can be taken
-though its ten seconds were over by the time told before. It has to have been
+
+Where the clock was set back, a second server on the file does not know either
+what the first told since it last saved. In these rare cases, a clock that was
+set back and a start or a takeover since, a change to Now or an undo that was
+still on its way can be taken though its seconds were over. It has to have been
 made on the very queue the server still has, as its revision guard holds
 whatever the clock says, so it is only late. Ruling it out would take a synced
-write for every poll.
+write for every poll, and a record of how far the clock was off.
 
 Clients estimate server time from a timestamped response and bounded request
 round trip, then render locally against a boot clock that includes suspend:
@@ -201,9 +214,9 @@ a poll only once the two clocks are more than two seconds out of step.
 A device sends `X-Queue-Focus-Accept: unchanged` with every request. A server
 that knows it answers a poll from a device that is up to date without the
 `snapshot` field. Up to date means the checkpoint names this dataset and
-generation, and the newest revision and hash in the history. That takes two
-short reads, and no write but the clock's once a minute. Everything else, a command's receipt included, is
-answered in full. The bodies refuse fields they do not know, so this header
+generation, and the newest revision and hash in the history. That takes three
+short reads, and no write but the clock's once a minute. Everything else, a
+command's receipt included, is answered in full. The bodies refuse fields they do not know, so this header
 is where new abilities are agreed on: an older server passes over it and
 answers in full, and an older device never sends it. That device costs a write
 and the whole queue with each poll, as it always did.

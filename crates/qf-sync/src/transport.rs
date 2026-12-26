@@ -86,7 +86,7 @@ impl Config {
 /// its own, while the server restarts or is being replaced, and that passes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Failure {
-    /// Nothing answered.
+    /// No answer came, or not the whole of one.
     Network,
     /// What answered is not the sync server, or does not make itself clear:
     /// versions up to 0.7.2 say that they are busy in plain text.
@@ -127,7 +127,7 @@ impl Failure {
 impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Network => f.write_str("Sync is offline; saved changes will retry."),
+            Self::Network => f.write_str("No answer from the sync server."),
             Self::NoUsableAnswer { status } => write!(
                 f,
                 "No usable answer from the sync server (HTTP {status}). \

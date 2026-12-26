@@ -1,4 +1,4 @@
-use crate::{Caller, Database, Error};
+use crate::{clock, Caller, Database, Error};
 use axum::{
     extract::{rejection::JsonRejection, DefaultBodyLimit, Extension, Request, State},
     http::{HeaderMap, StatusCode},
@@ -93,7 +93,7 @@ async fn exchange(
             .database
             .lock()
             .map_err(|_| Error::Storage("database worker failed".into()))?;
-        database.exchange(&caller, &request, qf_core::unix_now())
+        database.exchange(&caller, &request, clock::now)
     })
     .await;
     match result {
