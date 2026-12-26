@@ -1,16 +1,12 @@
 # The engine, its Swift bindings and the macOS app, on Apple silicon and on
-# Intel (the universal app's other half), and a release dry run. The UI tests
-# drive the pointer and keyboard for a quarter of an hour, so they run only
-# when asked for.
+# Intel (the universal app's other half), and a release dry run. All of it is
+# heavy, so it runs only when started by hand: a pull request that touches the
+# macOS app or the engine is tested on a Mac before it is merged (the README's
+# "Developer commands" say how). The UI tests drive the pointer and keyboard
+# for a quarter of an hour, and are asked for apart.
 name: macOS
 
 on:
-  push:
-    branches: [main]
-    paths-ignore: ['**/*.md', 'docs/**', '.claude/**', 'AGENTS.md', 'CLAUDE.md']
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
-    paths-ignore: ['**/*.md', 'docs/**', '.claude/**', 'AGENTS.md', 'CLAUDE.md']
   workflow_dispatch:
     inputs:
       ui:
@@ -22,13 +18,11 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ github.ref }}
 
 jobs:
   test:
     name: Tests (${{ matrix.runner }})
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     strategy:
       fail-fast: false
       matrix:
@@ -64,10 +58,10 @@ jobs:
       - run: make test-mac-core
       - run: make test-mac-app
       - name: UI tests
-        if: github.event_name == 'workflow_dispatch' && inputs.ui
+        if: inputs.ui
         run: make test-mac-ui
       - name: Release dry run
-        if: matrix.runner == 'macos-26' && github.event_name != 'pull_request'
+        if: matrix.runner == 'macos-26'
         run: make release-mac-dry-run
       # The test plan keeps no screenshots, so the results hold none.
       - uses: actions/upload-artifact@v4
