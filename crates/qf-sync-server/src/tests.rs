@@ -607,7 +607,7 @@ fn the_clock_is_saved_now_and_then_and_as_the_server_stops() {
     assert_eq!(ask(&mut f.database, 130), 190);
 }
 
-/// Devices and servers are not upgraded together, and version 0.7 refuses a
+/// Devices and servers are not upgraded together, and version 0.7.2 refuses a
 /// body with a field it does not know. It is answered as it always was.
 #[tokio::test]
 async fn a_device_that_does_not_say_it_can_is_answered_as_before() {

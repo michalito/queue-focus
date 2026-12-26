@@ -155,7 +155,7 @@ Decided, and why:
   out, and with idle polls this cheap it would save little.
 - One command per exchange stays: with replies taken in as they come, the
   journal goes out as fast as the server answers.
-- Version 0.7 peers work with this version in any mix. A 0.7 device still
+- Peers up to 0.7.2 work with this version in any mix. Such a device still
   costs the server a write with each poll, as it stops for good at a server
   time that went back.
 - A quarantine that could not be saved is not carried over a panic of the
