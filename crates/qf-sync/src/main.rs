@@ -108,10 +108,13 @@ fn run() -> setup::Result<()> {
                 }
             } else {
                 let mut client = Client::open(&directory.join(STATE_FILE), config.device)?;
-                if args[0] == "dismiss" {
-                    client.dismiss_recovery(args[2].parse()?)?;
+                let saved = if args[0] == "dismiss" {
+                    client.dismiss_recovery(args[2].parse()?)?
                 } else {
-                    client.resume_after_repair()?;
+                    client.resume_after_repair()?
+                };
+                if let Some(warning) = saved.warning {
+                    eprintln!("qf-sync: {warning}");
                 }
             }
             println!("Saved. Start Queue Focus to continue syncing.");

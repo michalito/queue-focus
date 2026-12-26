@@ -15,6 +15,17 @@ pub const FOCUS_TTL_SECS: u64 = 10;
 pub const FRESH_SECS: u64 = 5;
 pub const UNDO_SECS: u64 = 8;
 
+/// The installation a request comes from, which its token must belong to.
+pub const DEVICE_HEADER: &str = "x-queue-focus-device";
+/// What a device understands beyond version 1 of the protocol. The bodies
+/// refuse fields they do not know, and devices and servers are not upgraded
+/// together, so what is new is agreed on here, where an older peer passes
+/// over it.
+pub const ACCEPT_HEADER: &str = "x-queue-focus-accept";
+/// In `ACCEPT_HEADER`: the answer may leave the snapshot out when the queue
+/// is as the request's checkpoint has it.
+pub const ACCEPT_UNCHANGED: &str = "unchanged";
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Versions {
@@ -110,6 +121,17 @@ impl Snapshot {
             .iter()
             .find(|t| t.id == id)
             .ok_or(Rejection::MissingTask)
+    }
+
+    /// A timer cannot have begun after the server's own time for this queue:
+    /// an answer that says so is not to be used, nor saved.
+    pub fn validate_clock(&self, server_time: u64) -> Result<(), Rejection> {
+        match &self.focus.session {
+            Some(session) if session.anchor > server_time => {
+                Err(invalid("timer anchor exceeds the observed server clock"))
+            }
+            _ => Ok(()),
+        }
     }
 
     pub fn current(&self) -> Option<&SyncTask> {
@@ -469,6 +491,20 @@ impl Command {
         matches!(self.action, Action::Focus { .. })
     }
 
+    /// The task this command adds to the queue, if it adds one.
+    pub fn created_task(&self) -> Option<Id> {
+        match &self.action {
+            Action::Queued {
+                action: QueuedAction::Create { task, .. },
+            }
+            | Action::Focus {
+                action: FocusAction::Create { task, .. },
+                ..
+            } => Some(*task),
+            _ => None,
+        }
+    }
+
     pub fn fingerprint(&self) -> Result<String, Rejection> {
         fingerprint(self)
     }
@@ -515,8 +551,77 @@ pub struct ExchangeResponse {
     pub version: u32,
     pub device: Id,
     pub server_time: u64,
-    pub snapshot: Snapshot,
+    /// `None` when the queue is as the request's checkpoint has it. Only a
+    /// device that sent `ACCEPT_UNCHANGED`, and no command, is told so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<Snapshot>,
     pub receipt: Option<Receipt>,
+}
+
+impl ExchangeResponse {
+    /// Whether this can be used at all, whatever it answers.
+    pub fn validate(&self) -> Result<(), Rejection> {
+        if self.version != PROTOCOL_VERSION {
+            return Err(Rejection::UnsupportedVersion);
+        }
+        if let Some(snapshot) = &self.snapshot {
+            snapshot.validate()?;
+            snapshot.validate_clock(self.server_time)?;
+        }
+        Ok(())
+    }
+
+    /// Whether this answers `request`, which was made from `confirmed`: the
+    /// same queue, no older than it was, and a receipt for the command that
+    /// was sent, if one was. Answers the queue as it is now, or `None` if it
+    /// is as confirmed. Whether that is sound in itself is
+    /// `Snapshot::validate`'s to say, as it is saved.
+    pub fn verify(
+        self,
+        request: &ExchangeRequest,
+        confirmed: &Snapshot,
+    ) -> Result<(Option<Snapshot>, Option<Receipt>), Rejection> {
+        let unrelated = || invalid("sync response does not extend the confirmed queue");
+        if request.version != PROTOCOL_VERSION
+            || self.version != PROTOCOL_VERSION
+            || request.checkpoint != Some(confirmed.checkpoint())
+            || (request.command.is_some() && self.snapshot.is_none())
+        {
+            return Err(unrelated());
+        }
+        let snapshot = self.snapshot.filter(|snapshot| snapshot != confirmed);
+        let revision = match &snapshot {
+            Some(snapshot)
+                if snapshot.dataset != confirmed.dataset
+                    || snapshot.generation != confirmed.generation
+                    || snapshot.revision <= confirmed.revision =>
+            {
+                return Err(unrelated())
+            }
+            Some(snapshot) => snapshot.revision,
+            None => confirmed.revision,
+        };
+        snapshot
+            .as_ref()
+            .unwrap_or(confirmed)
+            .validate_clock(self.server_time)?;
+        match (&request.command, &self.receipt) {
+            (None, None) => {}
+            (Some(command), Some(receipt)) if receipt.command == command.id => {
+                if let ReceiptOutcome::Applied { revision: applied } = receipt.outcome {
+                    if applied <= confirmed.revision || applied > revision {
+                        return Err(invalid("invalid receipt revision"));
+                    }
+                }
+            }
+            _ => {
+                return Err(invalid(
+                    "sync response is missing the requested command receipt",
+                ))
+            }
+        }
+        Ok((snapshot, self.receipt))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

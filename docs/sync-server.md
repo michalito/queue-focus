@@ -71,10 +71,14 @@ data directory must have mode 0700.
 `GET /health` checks database availability and returns no queue data.
 `POST /v1/exchange` requires `Authorization: Bearer TOKEN`,
 `X-Queue-Focus-Device: DEVICE_UUID` and protocol version
-1. It is the only data endpoint. Requests have a 4 MiB limit, at most eight
-requests are admitted before reading bodies, and request processing has a
-30-second deadline. A timeout does not mean a command failed: clients retain
-and retry the same command ID.
+1. It is the only data endpoint. A device that sends
+`X-Queue-Focus-Accept: unchanged` is answered without the queue while it is up
+to date, so polling costs little traffic, and one small write a minute to
+save the clock; versions up to 0.7.2 do not send it, and cost a write and the
+whole queue each time. Devices and the server can be upgraded in any order.
+Requests have a 4 MiB limit, at most eight requests are admitted before
+reading bodies, and request processing has a 30-second deadline. A timeout does
+not mean a command failed: clients retain and retry the same command ID.
 
 ## Consistent backups
 

@@ -1413,6 +1413,7 @@ version = "0.7.2"
 dependencies = [
  "qf-core",
  "qf-sync",
+ "serde_json",
  "uniffi",
 ]
 
@@ -1447,6 +1448,7 @@ name = "queue-focus"
 version = "0.7.2"
 dependencies = [
  "axum",
+ "futures-channel",
  "gio",
  "gtk4",
  "libadwaita",

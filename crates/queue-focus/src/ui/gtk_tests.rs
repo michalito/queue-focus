@@ -140,6 +140,7 @@ fn real_widgets_drive_placement_drops_focus_and_drag_feedback() {
     menus_are_built_when_they_open();
     receipts_settle_what_the_window_sent();
     a_shared_queue_takes_drops_and_adds_the_server_decides();
+    a_long_journal_goes_out_without_waiting_for_the_tick();
 }
 
 /// Check the stylesheet with the real parser, then the actual widgets' colors:
@@ -2118,6 +2119,43 @@ impl Drop for SyncServer {
         }
         let _ = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+/// On its own main loop the service takes in each of the server's replies as
+/// it comes. Edits made offline go out as fast as the server answers, not
+/// one a second, and the lists are not drawn again for receipts that change
+/// nothing in them.
+fn a_long_journal_goes_out_without_waiting_for_the_tick() {
+    const EDITS: usize = 25;
+    let (server, device) = SyncServer::start(&qf_core::Store::new());
+    let (service, _) = crate::service::Service::open_in(&device).unwrap();
+    // In one request, so that none is sent before the last is made.
+    service.request(|engine| {
+        for n in 0..EDITS {
+            let added = engine.add(&format!("edit {n}"), Some(Bucket::Later));
+            assert!(added.unwrap().applied().is_some());
+        }
+    });
+    let pending = || service.engine().sync_status().unwrap().pending;
+    assert_eq!(pending(), EDITS);
+    let drawn = Rc::new(Cell::new(0));
+    let count = drawn.clone();
+    service.on_change(move || count.set(count.get() + 1));
+
+    let started = std::time::Instant::now();
+    service.run_on_main_loop();
+    let context = glib::MainContext::default();
+    while pending() > 0 {
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(EDITS as u64 / 2),
+            "{} still to go",
+            pending()
+        );
+        context.iteration(true);
+    }
+    assert_eq!(drawn.get(), 0, "nothing in the lists changed");
+    assert_eq!(service.store().tasks.len(), EDITS);
+    drop((service, server));
 }
 
 /// The window against a real shared queue. A drop into Now and an add to it

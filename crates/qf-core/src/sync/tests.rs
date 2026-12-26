@@ -792,3 +792,125 @@ fn corrupt_private_state_is_detected_before_use() {
     wrong_revision.snapshot.revision += 1;
     assert!(wrong_revision.validate().is_err());
 }
+
+/// A repeatable stream of choices: xorshift, as good as this needs.
+struct Choices(u64);
+impl Choices {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % n as u64) as usize
+    }
+    fn of<T: Copy>(&mut self, from: &[T]) -> T {
+        from[self.below(from.len())]
+    }
+}
+
+/// An edit to one of `state`'s tasks that may or may not fit it: now and
+/// then it names a task that is gone, a token that is stale, a title that is
+/// no title, or a place in Now.
+fn some_edit(state: &ServerState, known: &mut Vec<Id>, choices: &mut Choices) -> QueuedAction {
+    const BUCKETS: [Bucket; 7] = [
+        Bucket::Next,
+        Bucket::Next,
+        Bucket::Later,
+        Bucket::Later,
+        Bucket::Side,
+        Bucket::Side,
+        Bucket::Now,
+    ];
+    let task = choices.of(known);
+    let versions = match state.snapshot.task(task) {
+        Ok(t) if choices.below(8) > 0 => t.versions.clone(),
+        _ => Versions::new(Id::new_v4()),
+    };
+    let title = choices.of(&["a title", "another", " untrimmed", ""]).into();
+    let bucket = choices.of(&BUCKETS);
+    match choices.below(5) {
+        0 => {
+            let task = if choices.below(6) > 0 {
+                Id::new_v4()
+            } else {
+                task
+            };
+            known.push(task);
+            QueuedAction::Create {
+                task,
+                title,
+                tag: None,
+                bucket,
+            }
+        }
+        1 => QueuedAction::Rename {
+            task,
+            expected: versions.title,
+            title,
+        },
+        2 => QueuedAction::SetTag {
+            task,
+            expected: versions.tag,
+            tag: choices.of(&[None, Some(Tag::Work), Some(Tag::Personal)]),
+        },
+        3 => QueuedAction::MoveBefore {
+            task,
+            expected: versions.placement,
+            bucket,
+            before: match choices.below(4) {
+                0 => None,
+                1 => Some(Anchor {
+                    task: choices.of(known),
+                    placement: Id::new_v4(),
+                }),
+                _ => {
+                    let before = choices.of(known);
+                    state.snapshot.task(before).ok().map(|t| Anchor {
+                        task: before,
+                        placement: t.versions.placement,
+                    })
+                }
+            },
+        },
+        _ => QueuedAction::Delete {
+            task,
+            title_version: versions.title,
+        },
+    }
+}
+
+/// What a device shows of its unsent edits is what the server will make of
+/// them: `replay` takes and refuses what `apply` does, for the same reasons,
+/// and leaves the same queue. Only the revision and its hash are the
+/// server's alone. A refused edit changes nothing.
+#[test]
+fn replaying_edits_shows_what_applying_them_does() {
+    let (mut taken, mut refused) = (0, 0);
+    for seed in 1..=150 {
+        let mut choices = Choices(seed);
+        let mut server = empty();
+        let mut known: Vec<Id> = [Bucket::Next, Bucket::Next, Bucket::Side, Bucket::Later]
+            .into_iter()
+            .map(|bucket| add(&mut server, "to begin with", bucket))
+            .collect();
+        promote(&mut server, known[0], 100);
+        let confirmed = server.snapshot.clone();
+        let mut shown = ServerState::from_confirmed(&confirmed);
+        for _ in 0..40 {
+            let action = some_edit(&server, &mut known, &mut choices);
+            let command = queued(&server, action.clone());
+            let before = shown.clone();
+            let result = shown.replay(command.id, &action, 200);
+            assert_eq!(result, server.apply(&command, 200), "{action:?}");
+            if result.is_err() {
+                assert_eq!(shown, before, "refused, yet changed: {action:?}");
+                refused += 1;
+            } else {
+                taken += 1;
+            }
+            assert_eq!(shown.snapshot.tasks, server.snapshot.tasks, "{action:?}");
+            assert_eq!(shown.snapshot.focus, server.snapshot.focus, "{action:?}");
+        }
+        assert_eq!(shown.snapshot.checkpoint(), confirmed.checkpoint());
+    }
+    assert!(taken > 1000 && refused > 1000, "{taken} and {refused}");
+}

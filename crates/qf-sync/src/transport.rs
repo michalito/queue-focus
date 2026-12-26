@@ -78,33 +78,46 @@ impl Config {
     }
 }
 
+/// Why an exchange came to nothing.
+///
+/// Who said so matters more than the number it came with. Only what the
+/// server itself refuses is worth stopping for, as only the user can put
+/// that right. A proxy in front of it answers too, with a 404 or a page of
+/// its own, while the server restarts or is being replaced, and that passes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Failure {
+    /// Nothing answered.
     Network,
-    Http {
+    /// What answered is not the sync server, or does not make itself clear:
+    /// versions up to 0.7.2 say that they are busy in plain text.
+    NoUsableAnswer {
+        status: u16,
+    },
+    /// The server refused, in its own words.
+    Refused {
         status: u16,
         reason: Option<Rejection>,
     },
+    /// The server's answer is not one to this device.
     InvalidResponse,
     Configuration(String),
     Clock,
+    /// The thread that talks to the server is gone.
+    Stopped,
 }
 impl Failure {
+    /// Whether the same request may do better later, with nothing changed.
     pub fn retryable(&self) -> bool {
-        matches!(
-            self,
-            Self::Network
-                | Self::Clock
-                | Self::Http {
-                    status: 408 | 429 | 500..=599,
-                    ..
-                }
-        )
+        match self {
+            Self::Network | Self::NoUsableAnswer { .. } | Self::Clock | Self::Stopped => true,
+            Self::Refused { status, .. } => matches!(status, 408 | 429 | 500..=599),
+            Self::InvalidResponse | Self::Configuration(_) => false,
+        }
     }
     pub fn recovery_required(&self) -> bool {
         matches!(
             self,
-            Self::Http {
+            Self::Refused {
                 status: 409,
                 reason: Some(Rejection::WrongDataset | Rejection::HistoryMismatch)
             }
@@ -115,18 +128,20 @@ impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Network => f.write_str("Sync is offline; saved changes will retry."),
-            Self::Http {
+            Self::NoUsableAnswer { status } => write!(
+                f,
+                "No usable answer from the sync server (HTTP {status}). \
+                 Changes are saved here meanwhile."
+            ),
+            Self::Refused {
                 status: 401 | 403, ..
             } => {
                 f.write_str("Sync credentials need attention. Pending commands have been retained.")
             }
-            Self::Http {
-                status: 409,
-                reason: Some(Rejection::WrongDataset | Rejection::HistoryMismatch),
-            } => f.write_str(
+            Self::Refused { .. } if self.recovery_required() => f.write_str(
                 "Server history changed. Export this queue into a new directory to recover.",
             ),
-            Self::Http { status, .. } => write!(
+            Self::Refused { status, .. } => write!(
                 f,
                 "Sync server returned HTTP {status}. Pending commands have been retained."
             ),
@@ -135,6 +150,10 @@ impl fmt::Display for Failure {
             ),
             Self::Configuration(message) => f.write_str(message),
             Self::Clock => f.write_str("The boot clock is unavailable; sync will retry."),
+            Self::Stopped => f.write_str(
+                "Sync stopped on an internal error and is starting again. \
+                 Pending commands have been retained.",
+            ),
         }
     }
 }
@@ -178,17 +197,19 @@ impl Transport {
             .client
             .post(self.endpoint.clone())
             .bearer_auth(&self.config.token)
-            .header("x-queue-focus-device", self.config.device.to_string())
+            .header(DEVICE_HEADER, self.config.device.to_string())
+            .header(ACCEPT_HEADER, ACCEPT_UNCHANGED)
             .header("content-type", "application/json")
             .body(bytes)
             .send()
             .map_err(|_| Failure::Network)?;
         let status = response.status().as_u16();
+        let no_usable_answer = Failure::NoUsableAnswer { status };
         if response
             .content_length()
             .is_some_and(|n| n > MAX_HTTP_BYTES as u64)
         {
-            return Err(Failure::InvalidResponse);
+            return Err(no_usable_answer);
         }
         let mut bytes = Vec::new();
         response
@@ -196,26 +217,30 @@ impl Transport {
             .read_to_end(&mut bytes)
             .map_err(|_| Failure::Network)?;
         if bytes.len() > MAX_HTTP_BYTES {
-            return Err(Failure::InvalidResponse);
+            return Err(no_usable_answer);
         }
         if status != 200 {
-            #[derive(Deserialize)]
-            struct ErrorBody {
-                reason: Option<Rejection>,
-            }
-            let reason = serde_json::from_slice::<ErrorBody>(&bytes)
-                .ok()
-                .and_then(|body| body.reason);
-            return Err(Failure::Http { status, reason });
+            return Err(match refusal(&bytes) {
+                Some(reason) => Failure::Refused { status, reason },
+                None => no_usable_answer,
+            });
         }
         let response: ExchangeResponse =
-            serde_json::from_slice(&bytes).map_err(|_| Failure::InvalidResponse)?;
-        if response.version != PROTOCOL_VERSION
-            || response.device != self.config.device
-            || response.snapshot.validate().is_err()
-        {
+            serde_json::from_slice(&bytes).map_err(|_| no_usable_answer)?;
+        if response.device != self.config.device || response.validate().is_err() {
             return Err(Failure::InvalidResponse);
         }
         Ok(response)
     }
+}
+
+/// The reason the server gives for a refusal, if `body` is one of its own:
+/// an object with a message and a reason. It always sends both, a reason it
+/// does not have as `null`, and nothing in front of it says no in just that
+/// way. A reason this version does not know is still a refusal.
+fn refusal(body: &[u8]) -> Option<Option<Rejection>> {
+    let body: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(body).ok()?;
+    body.get("message")?.as_str()?;
+    let reason = body.get("reason")?;
+    Some(serde_json::from_value(reason.clone()).unwrap_or(None))
 }

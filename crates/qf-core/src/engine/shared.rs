@@ -11,10 +11,9 @@
 
 use super::{invalid, EngineError, Submitted};
 use crate::sync::{
-    Anchor, Client, ClockSample, FocusAction, Id, QueuedAction, SyncStatus, SyncTask,
+    Anchor, Client, ClockSample, FocusAction, Id, JournalError, QueuedAction, SyncStatus, SyncTask,
 };
 use crate::{Bucket, Outcome, QuickAdd, Store, Tag, Task, MAX_TITLE_CHARS};
-use std::io;
 
 #[cfg(test)]
 mod tests;
@@ -85,9 +84,7 @@ impl Shared {
             self.status_revision = self.status_revision.wrapping_add(1);
         }
         let store = self.client.store(clock);
-        // Reserving a handle for a pending create moves next_id, which no
-        // view shows: only the tasks count.
-        if store.tasks != self.store.tasks {
+        if !looks_the_same(&store.tasks, &self.store.tasks) {
             self.revision = self.revision.wrapping_add(1);
         }
         self.store = store;
@@ -111,14 +108,14 @@ impl Shared {
         }
         let result = self.client.dismiss_recovery(command);
         self.refresh(clock);
-        result.map_err(command_error)
+        Ok(result?)
     }
 
     pub(super) fn retry(&mut self) -> Result<Outcome<()>, EngineError> {
         let clock = ClockSample::now()?;
         let result = self.client.resume_after_repair();
         self.refresh(clock);
-        result.map_err(command_error)
+        Ok(result?)
     }
 
     // ---- the requests ----------------------------------------------------
@@ -333,7 +330,7 @@ impl Shared {
             .identity(id)
             .ok_or_else(|| invalid("no such task"))?;
         self.client
-            .projected_snapshot()
+            .projected()
             .task(identity)
             .cloned()
             .map_err(|_| invalid("no such task"))
@@ -344,9 +341,7 @@ impl Shared {
         let clock = ClockSample::now()?;
         let result = self.client.enqueue_queued(action);
         self.refresh(clock);
-        result
-            .map(|outcome| outcome.map(|_| ()))
-            .map_err(command_error)
+        Ok(result?.map(|_| ()))
     }
 
     fn focus<T>(&mut self, action: FocusAction) -> Result<Submitted<T>, EngineError> {
@@ -368,7 +363,7 @@ impl Shared {
     ) -> Result<Submitted<T>, EngineError> {
         let result = self.client.enqueue_focus(action, clock);
         self.refresh(clock);
-        let outcome = result.map_err(command_error)?;
+        let outcome = result?;
         if let Some(warning) = outcome.warning {
             self.untold = Some(warning.to_string());
         }
@@ -376,20 +371,31 @@ impl Shared {
     }
 }
 
+/// Whether the views would draw the two alike. A task added here is given
+/// its time of creation by the server, with its receipt. Nothing shows that,
+/// and drawing the queue afresh for each receipt would make a long journal
+/// go out in fits and starts.
+fn looks_the_same(new: &[Task], old: &[Task]) -> bool {
+    new.len() == old.len()
+        && new.iter().zip(old).all(|(new, old)| {
+            let old = Task {
+                created_at: new.created_at,
+                ..old.clone()
+            };
+            *new == old
+        })
+}
+
 /// A title as the protocol takes it.
 fn bounded(title: &str) -> String {
     title.chars().take(MAX_TITLE_CHARS).collect()
 }
 
-/// The journal refuses a command it cannot take with invalid input or data;
-/// anything else is a failure to save.
-fn command_error(error: io::Error) -> EngineError {
-    if matches!(
-        error.kind(),
-        io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData
-    ) {
-        EngineError::InvalidArgument(error.to_string())
-    } else {
-        EngineError::Persistence(error)
+impl From<JournalError> for EngineError {
+    fn from(error: JournalError) -> Self {
+        match error {
+            JournalError::Refused(message) => EngineError::InvalidArgument(message),
+            JournalError::Unsaved(error) => EngineError::Persistence(error),
+        }
     }
 }

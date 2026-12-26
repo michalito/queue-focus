@@ -8,6 +8,11 @@ use std::time::Duration;
 
 const SCHEMA: i64 = 1;
 
+/// The clock is saved with every command. While devices only ask what is
+/// new, which they do every few seconds, this often is enough for one that
+/// can take a time a little before the last it was told.
+const CLOCK_SAVE_SECS: u64 = 60;
+
 #[derive(Debug)]
 pub enum Error {
     Unauthorized,
@@ -56,8 +61,29 @@ pub struct Enrollment {
     pub token: String,
 }
 
+/// Who a request comes from, as its headers say. Do not derive Debug: it
+/// holds the credential.
+pub struct Caller {
+    pub token: String,
+    /// The installation the token must belong to: a token copied to another
+    /// machine must not put its work down to the wrong one.
+    pub device: Id,
+    /// It takes an answer without the queue when there is nothing new, and
+    /// one that is told a little before the last. Versions up to 0.7.2 need
+    /// the queue every time, and stop for good at a time that went back.
+    pub takes_unchanged: bool,
+}
+
 pub struct Database {
     connection: Connection,
+    /// Which queue this is, to tell a device's by without reading it.
+    dataset: Id,
+    generation: Id,
+    /// The latest time told to a device. Time never goes back here, though
+    /// the machine's clock may.
+    told: u64,
+    /// The latest time saved, for the next start to go on from.
+    saved: u64,
 }
 
 impl Database {
@@ -100,7 +126,13 @@ impl Database {
         )?;
         tx.commit()?;
         fs::File::open(parent)?.sync_all()?;
-        Ok(Self { connection })
+        Ok(Self {
+            connection,
+            dataset: state.snapshot.dataset,
+            generation: state.snapshot.generation,
+            told: 0,
+            saved: 0,
+        })
     }
 
     pub fn open(path: &Path) -> Result<Self, Error> {
@@ -118,20 +150,15 @@ impl Database {
                 "unsupported database schema; refusing to serve".into(),
             ));
         }
-        let state = read_state(&connection)?;
-        state.validate()?;
-        let known: Option<String> = connection
-            .query_row(
-                "SELECT fingerprint FROM history WHERE revision=?1",
-                [integer(state.snapshot.revision)?],
-                |row| row.get(0),
-            )
-            .optional()?;
-        state
-            .snapshot
-            .checkpoint()
-            .verify(&state.snapshot, known.as_deref())?;
-        Ok(Self { connection })
+        let (state, last_time) = read_dataset(&connection)?;
+        verify_checkpoint(&connection, &state, &state.snapshot.checkpoint())?;
+        Ok(Self {
+            connection,
+            dataset: state.snapshot.dataset,
+            generation: state.snapshot.generation,
+            told: last_time,
+            saved: last_time,
+        })
     }
 
     pub fn enroll(&mut self, label: &str) -> Result<Enrollment, Error> {
@@ -182,133 +209,144 @@ impl Database {
         Ok(())
     }
 
+    /// Answer one device's request at `sampled_time`, the machine's clock.
     pub fn exchange(
         &mut self,
-        token: &str,
-        request: &ExchangeRequest,
-        sampled_time: u64,
-    ) -> Result<ExchangeResponse, Error> {
-        self.exchange_inner(token, None, request, sampled_time)
-    }
-
-    /// Bind the token to the persisted installation before executing work.
-    pub fn exchange_for_device(
-        &mut self,
-        token: &str,
-        device: Id,
-        request: &ExchangeRequest,
-        sampled_time: u64,
-    ) -> Result<ExchangeResponse, Error> {
-        self.exchange_inner(token, Some(device), request, sampled_time)
-    }
-
-    fn exchange_inner(
-        &mut self,
-        token: &str,
-        expected_device: Option<Id>,
+        caller: &Caller,
         request: &ExchangeRequest,
         sampled_time: u64,
     ) -> Result<ExchangeResponse, Error> {
         request.validate()?;
-        if token.len() > 256 {
-            return Err(Error::Unauthorized);
+        match &request.command {
+            Some(command) => self.run(caller, request.checkpoint.as_ref(), command, sampled_time),
+            None => self.fetch(caller, request.checkpoint.as_ref(), sampled_time),
         }
+    }
+
+    /// Run a command, or find what it came to if it ran before. The change,
+    /// its receipt and the clock are saved together or not at all.
+    fn run(
+        &mut self,
+        caller: &Caller,
+        checkpoint: Option<&Checkpoint>,
+        command: &Command,
+        sampled_time: u64,
+    ) -> Result<ExchangeResponse, Error> {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let device: Option<String> = tx
+        authenticate(&tx, caller)?;
+        let (mut state, last_time) = read_dataset(&tx)?;
+        let server_time = sampled_time.max(self.told).max(last_time);
+        if let Some(checkpoint) = checkpoint {
+            verify_checkpoint(&tx, &state, checkpoint)?;
+        }
+        let hash = command.fingerprint()?;
+        let prior: Option<(String, String, String)> = tx
             .query_row(
-                "SELECT id FROM devices WHERE token_hash=?1 AND revoked=0",
-                [fingerprint(&token)?],
-                |row| row.get(0),
+                "SELECT device,fingerprint,outcome FROM receipts WHERE command=?1",
+                [command.id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?;
-        let device = device
-            .ok_or(Error::Unauthorized)?
-            .parse::<Id>()
-            .map_err(|_| Error::Storage("invalid enrolled device identity".into()))?;
-        if expected_device.is_some_and(|expected| expected != device) {
-            return Err(Error::Unauthorized);
-        }
-        let mut state = read_state(&tx)?;
-        let last_time: i64 =
-            tx.query_row("SELECT last_time FROM dataset WHERE id=1", [], |row| {
-                row.get(0)
-            })?;
-        let server_time = sampled_time.max(
-            u64::try_from(last_time).map_err(|_| Error::Storage("invalid server time".into()))?,
-        );
-        if let Some(checkpoint) = &request.checkpoint {
-            let historical: Option<String> = tx
-                .query_row(
-                    "SELECT fingerprint FROM history WHERE revision=?1",
-                    [integer(checkpoint.revision)?],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            checkpoint.verify(&state.snapshot, historical.as_deref())?;
-        }
-        let receipt = if let Some(command) = &request.command {
-            let hash = command.fingerprint()?;
-            let prior: Option<(String, String, String)> = tx
-                .query_row(
-                    "SELECT device,fingerprint,outcome FROM receipts WHERE command=?1",
-                    [command.id.to_string()],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                )
-                .optional()?;
-            let outcome = if let Some((owner, fingerprint, outcome)) = prior {
-                if owner != device.to_string() || hash != fingerprint {
-                    return Err(Error::ReceiptMismatch);
-                }
-                serde_json::from_str::<ReceiptOutcome>(&outcome)?
-            } else {
-                let outcome = match state.apply(command, server_time) {
-                    Ok(()) => {
-                        tx.execute(
-                            "INSERT INTO history VALUES (?1,?2)",
-                            params![integer(state.snapshot.revision)?, state.snapshot.history],
-                        )?;
-                        tx.execute(
-                            "UPDATE dataset SET state=?1 WHERE id=1",
-                            [serde_json::to_string(&state)?],
-                        )?;
-                        ReceiptOutcome::Applied {
-                            revision: state.snapshot.revision,
-                        }
-                    }
-                    Err(reason) => ReceiptOutcome::Rejected { reason },
-                };
-                tx.execute(
-                    "INSERT INTO receipts VALUES (?1,?2,?3,?4)",
-                    params![
-                        command.id.to_string(),
-                        device.to_string(),
-                        hash,
-                        serde_json::to_string(&outcome)?
-                    ],
-                )?;
-                outcome
-            };
-            Some(Receipt {
-                command: command.id,
-                outcome,
-            })
+        let outcome = if let Some((owner, fingerprint, outcome)) = prior {
+            if owner != caller.device.to_string() || hash != fingerprint {
+                return Err(Error::ReceiptMismatch);
+            }
+            serde_json::from_str::<ReceiptOutcome>(&outcome)?
         } else {
-            None
+            let outcome = match state.apply(command, server_time) {
+                Ok(()) => {
+                    tx.execute(
+                        "INSERT INTO history VALUES (?1,?2)",
+                        params![integer(state.snapshot.revision)?, state.snapshot.history],
+                    )?;
+                    tx.execute(
+                        "UPDATE dataset SET state=?1 WHERE id=1",
+                        [serde_json::to_string(&state)?],
+                    )?;
+                    ReceiptOutcome::Applied {
+                        revision: state.snapshot.revision,
+                    }
+                }
+                Err(reason) => ReceiptOutcome::Rejected { reason },
+            };
+            tx.execute(
+                "INSERT INTO receipts VALUES (?1,?2,?3,?4)",
+                params![
+                    command.id.to_string(),
+                    caller.device.to_string(),
+                    hash,
+                    serde_json::to_string(&outcome)?
+                ],
+            )?;
+            outcome
         };
-        tx.execute(
-            "UPDATE dataset SET last_time=?1 WHERE id=1",
-            [integer(server_time)?],
-        )?;
+        save_time(&tx, server_time)?;
         tx.commit()?;
+        self.told = server_time;
+        self.saved = server_time;
         Ok(ExchangeResponse {
             version: PROTOCOL_VERSION,
-            device,
+            device: caller.device,
             server_time,
-            snapshot: state.snapshot,
-            receipt,
+            snapshot: Some(state.snapshot),
+            receipt: Some(Receipt {
+                command: command.id,
+                outcome,
+            }),
         })
+    }
+
+    /// Say what is new since `checkpoint`. Every device asks every few
+    /// seconds and there is seldom anything, so that answer reads two short
+    /// rows, and writes nothing.
+    fn fetch(
+        &mut self,
+        caller: &Caller,
+        checkpoint: Option<&Checkpoint>,
+        sampled_time: u64,
+    ) -> Result<ExchangeResponse, Error> {
+        let mut server_time = sampled_time.max(self.told);
+        let tx = self.connection.transaction()?;
+        authenticate(&tx, caller)?;
+        let up_to_date = match checkpoint {
+            Some(checkpoint) if caller.takes_unchanged => {
+                checkpoint.dataset == self.dataset
+                    && checkpoint.generation == self.generation
+                    && is_newest(&tx, checkpoint)?
+            }
+            _ => false,
+        };
+        let snapshot = if up_to_date {
+            None
+        } else {
+            let (state, last_time) = read_dataset(&tx)?;
+            server_time = server_time.max(last_time);
+            if let Some(checkpoint) = checkpoint {
+                verify_checkpoint(&tx, &state, checkpoint)?;
+            }
+            Some(state.snapshot)
+        };
+        tx.finish()?;
+        self.told = server_time;
+        let unsaved = self.told - self.saved;
+        if unsaved >= CLOCK_SAVE_SECS || (unsaved > 0 && !caller.takes_unchanged) {
+            self.save_clock()?;
+        }
+        Ok(ExchangeResponse {
+            version: PROTOCOL_VERSION,
+            device: caller.device,
+            server_time,
+            snapshot,
+            receipt: None,
+        })
+    }
+
+    fn save_clock(&mut self) -> Result<(), Error> {
+        save_time(&self.connection, self.told)?;
+        self.saved = self.told;
+        Ok(())
     }
 
     /// Produces a consistent, standalone DB artifact. Never copy a live WAL DB.
@@ -345,7 +383,7 @@ impl Database {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut state = read_state(&tx)?;
+        let (mut state, _) = read_dataset(&tx)?;
         state.reset_generation(Id::new_v4())?;
         tx.execute("DELETE FROM history", [])?;
         tx.execute(
@@ -357,6 +395,7 @@ impl Database {
             [serde_json::to_string(&state)?],
         )?;
         tx.commit()?;
+        self.generation = state.snapshot.generation;
         Ok(())
     }
 
@@ -366,6 +405,15 @@ impl Database {
                 r.get::<_, i64>(0)
             })
             .is_ok()
+    }
+}
+
+/// A server that is stopped goes on from the time it left off.
+impl Drop for Database {
+    fn drop(&mut self) {
+        if self.told > self.saved {
+            let _ = self.save_clock();
+        }
     }
 }
 
@@ -388,11 +436,66 @@ fn sqlite_path(path: &Path) -> Result<std::path::PathBuf, Error> {
         .ok_or_else(|| Error::Invalid("missing database filename".into()))?;
     Ok(fs::canonicalize(parent(path))?.join(filename))
 }
-fn read_state(conn: &Connection) -> Result<ServerState, Error> {
-    let json: String = conn.query_row("SELECT state FROM dataset WHERE id=1", [], |r| r.get(0))?;
+fn authenticate(conn: &Connection, caller: &Caller) -> Result<(), Error> {
+    if caller.token.len() > 256 {
+        return Err(Error::Unauthorized);
+    }
+    let device: Option<String> = conn
+        .query_row(
+            "SELECT id FROM devices WHERE token_hash=?1 AND revoked=0",
+            [fingerprint(&caller.token)?],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if device != Some(caller.device.to_string()) {
+        return Err(Error::Unauthorized);
+    }
+    Ok(())
+}
+/// The queue, and the latest time saved.
+fn read_dataset(conn: &Connection) -> Result<(ServerState, u64), Error> {
+    let (json, last_time): (String, i64) = conn.query_row(
+        "SELECT state, last_time FROM dataset WHERE id=1",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
     let state: ServerState = serde_json::from_str(&json)?;
     state.validate()?;
-    Ok(state)
+    let last_time =
+        u64::try_from(last_time).map_err(|_| Error::Storage("invalid server time".into()))?;
+    Ok((state, last_time))
+}
+/// Time is only ever moved on.
+fn save_time(conn: &Connection, time: u64) -> Result<(), Error> {
+    conn.execute(
+        "UPDATE dataset SET last_time=?1 WHERE id=1 AND last_time<?1",
+        [integer(time)?],
+    )?;
+    Ok(())
+}
+/// Whether this checkpoint is of the newest revision.
+fn is_newest(conn: &Connection, checkpoint: &Checkpoint) -> Result<bool, Error> {
+    let (revision, fingerprint): (i64, String) = conn.query_row(
+        "SELECT revision, fingerprint FROM history ORDER BY revision DESC LIMIT 1",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    Ok(integer(checkpoint.revision)? == revision && checkpoint.history == fingerprint)
+}
+/// Refuse a device whose queue is not an earlier state of this one.
+fn verify_checkpoint(
+    conn: &Connection,
+    state: &ServerState,
+    checkpoint: &Checkpoint,
+) -> Result<(), Error> {
+    let historical: Option<String> = conn
+        .query_row(
+            "SELECT fingerprint FROM history WHERE revision=?1",
+            [integer(checkpoint.revision)?],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(checkpoint.verify(&state.snapshot, historical.as_deref())?)
 }
 fn integer(value: u64) -> Result<i64, Error> {
     i64::try_from(value).map_err(|_| Error::Invalid("integer exceeds database range".into()))

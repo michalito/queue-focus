@@ -54,9 +54,14 @@ behavior and file format.
 Start with polling every two seconds while connected, immediate work after a
 local edit, and retries with bounded exponential backoff to 30 seconds after
 failure. Foreground/wake requests a fresh exchange. Only one exchange is in
-flight per client. SSE and database replication are deferred.
+flight per client. The worker tells the host when a reply is ready, and the
+host takes it in at once, so a journal goes out as fast as the server answers
+rather than one command per tick. SSE, long polling and database replication
+are deferred.
 The menu-bar current task is always visible, so the initial two-second polling
-interval applies even with the windows closed.
+interval applies even with the windows closed. A poll that brings nothing new
+must therefore cost next to nothing: no write but the server's clock, once a
+minute, and no queue on the wire (see [Idle polls](#idle-polls)).
 
 ## Identity and versions
 
@@ -154,7 +159,19 @@ running/paused state and a server timestamp anchor. The server samples its
 time once per accepted transition. Start/resume/pause never read a client
 timestamp. The reducer takes time as an argument and never reads the clock.
 The server persists its last observed timestamp and clamps subsequent samples
-to at least that value, including across restarts.
+to at least that value, including across restarts. It is saved with every
+command, as the server stops, and once a minute while devices only poll. A
+server that is killed, and whose clock is then set back, can so tell a time up
+to a minute before the last one it told. No session's anchor is ever after it,
+as anchors are saved with their time, and a device takes the server's time as
+it comes: the history hash, not the clock, says whether it is the same queue.
+Versions up to 0.7.2 do not, and suspend sync at a time that went back, so what
+they are told is always saved first.
+In that same rare case a change to Now that was still on its way can be taken
+though its ten seconds were over by the time told before. It has to have been
+made on the very queue the server still has, as its revision guard holds
+whatever the clock says, so it is only late. Ruling it out would take a synced
+write for every poll.
 
 Clients estimate server time from a timestamped response and bounded request
 round trip, then render locally against a boot clock that includes suspend:
@@ -173,11 +190,32 @@ wall/boot-clock offset drifts by more than one second. Identical polls do not
 bump the local view revision or broadcast `Changed`; status notifications are
 separate from queue revision changes.
 
+## Idle polls
+
+A connected device asks what is new every two seconds, all day, and there is
+seldom anything. The device does not save such an answer. The journal holds
+the server's clock and the device's as a pair, from which a start without the
+server works out the timer; the pair is saved with every real change, and by
+a poll only once the two clocks are more than two seconds out of step.
+
+A device sends `X-Queue-Focus-Accept: unchanged` with every request. A server
+that knows it answers a poll from a device that is up to date without the
+`snapshot` field. Up to date means the checkpoint names this dataset and
+generation, and the newest revision and hash in the history. That takes two
+short reads, and no write but the clock's once a minute. Everything else, a command's receipt included, is
+answered in full. The bodies refuse fields they do not know, so this header
+is where new abilities are agreed on: an older server passes over it and
+answers in full, and an older device never sends it. That device costs a write
+and the whole queue with each poll, as it always did.
+
 ## Journal and reconciliation
 
 Each client saves a versioned private JSON envelope in `sync-state.json`:
 dataset identity, confirmed snapshot, ordered pending immutable commands,
-stable numeric handle mapping, and recoverable rejected changes. The displayed
+stable numeric handle mapping, and recoverable rejected changes. The mapping
+covers the live tasks, the one the snapshot offers to undo, and those created
+by a pending or refused command; the numbers of the rest are let go, and never
+given again. The displayed
 view is derived from the confirmed snapshot plus replayable queued commands.
 A pending focus command is never optimistically applied.
 
@@ -191,6 +229,9 @@ an ordinary rejected edit or enqueue a replacement command after this outcome.
 This rule applies to both enqueue and acknowledgement saves. The same command
 ID is retried after a lost acknowledgement. A response
 must never be applied by replaying commands over an already optimistic view.
+Replaying uses the server's reducer without making revisions of its own:
+hashing and checking the whole queue for each edit of a long journal took
+seconds. A test holds the two to the same outcome.
 
 Process commands in journal order. Field tokens make dependencies explicit:
 if a predecessor is rejected, later commands requiring its token become
@@ -227,8 +268,9 @@ rather than depend on an unsaved response surviving in memory.
 ## HTTP and server persistence
 
 One authenticated `POST /v1/exchange` sends either no command (fetch) or one
-immutable command. It returns the current snapshot, server timestamp and,
-when submitted, a definitive receipt with applied/rejected status and reason.
+immutable command. It returns the server timestamp, the current snapshot
+unless an [idle poll](#idle-polls) needs none, and, when a command was
+submitted, a definitive receipt with applied/rejected status and reason.
 Use an explicit protocol version and reject unsupported versions.
 The client includes its persisted device UUID in `X-Queue-Focus-Device`.
 The server checks that the token belongs to that UUID before executing any
@@ -257,11 +299,28 @@ Validate bounds, identifiers, uniqueness, bucket invariants and version
 compatibility before applying a remote snapshot or command. HTTP timeouts,
 response limits and disabled cross-origin redirects prevent unbounded work or
 credential forwarding. HTTPS is required except explicit loopback development.
-Authentication/configuration/protocol 4xx failures suspend exchange with
-Needs attention and an actionable repair/export path. Do not discard the
-head: a prior attempt may have committed before its response was lost. A
-4xx without a receipt does not prove the command never applied. After token
-or server configuration repair, retry the same command identity.
+Only the server itself can stop a device. It refuses in JSON with a `message`
+and a `reason`, both always there. Such a 4xx for authentication,
+configuration or protocol suspends exchange with Needs attention and an
+actionable repair/export path. Do not discard the head: a prior attempt may
+have committed before its response was lost. A 4xx without a receipt does not
+prove the command never applied. After token or server configuration repair,
+retry the same command identity. The suspension is saved, for `qf-sync status`
+to show, and lifted by a retry or by the next start of the app, which finds out
+whether it still holds. A history mismatch is never lifted. Either holds from
+the moment it is known, even if the journal cannot be written to say so.
+
+Any other answer is no word of the server's: most come from something in front
+of it. Traefik, for one, answers with a 502, and then with a 404 of its own
+until a new container is healthy, each time the server is deployed. That is no
+more than an outage: the device goes on asking, and its status line gives the
+number that came. Versions up to 0.7.2 word a few refusals in plain text, as
+when they are busy; those are waited out as well.
+
+A request that fails is tried again at once, and nothing is shown for it, as
+one lost among many is common. Then the device counts as offline, and waits 1,
+2, 4 seconds and so on up to 30. An edit, a wake from sleep, a window that is
+turned to or, on GNOME, a network that comes back ends the wait.
 
 ## Native result and observation contract
 
@@ -301,9 +360,11 @@ then refused. Hosts refresh on every tick and disable the controls that
 change Now while it is false. An extension running against an older
 service, which lacks both fields, falls back to `state == online && pending
 == 0` and the raw `message`.
-A `CommandSettled` signal reports a durably processed receipt; FFI drains
-equivalent settlement events on tick. Events are conveniences, not durable
-truth: snapshots/status retain the pending state and undo eligibility.
+A `CommandSettled` signal reports a durably processed receipt; the FFI hands
+over equivalent settlement events, every one and in order, as a reply is taken
+in or with the next tick, and the Mac model hears them before it reads the
+status. Events are conveniences, not durable truth: snapshots/status retain the
+pending state and undo eligibility.
 
 New Swift and extension code offer sync undo only from the server metadata,
 never merely because Complete returned successfully. Queued completions in

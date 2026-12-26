@@ -9,6 +9,8 @@ pub struct Host {
     /// The clock could not be read, and that has been told: every pump after
     /// finds it so, and says nothing new.
     clock_failed: bool,
+    /// What a save made on opening had to say, for the first pump to tell.
+    untold: Option<String>,
 }
 
 impl Host {
@@ -23,23 +25,45 @@ impl Host {
         now: impl FnOnce() -> u64,
     ) -> io::Result<(Self, Engine, Option<String>)> {
         let lock = DataLock::acquire(directory)?;
-        let (engine, warning) = open_engine_at(directory, now)?;
-        let worker = if engine.sync_status().is_some() {
-            Some(Worker::start(Config::load(directory)?)?)
-        } else {
-            None
+        let (mut engine, warning) = open_engine_at(directory, now)?;
+        let mut untold = None;
+        let worker = match engine.sync_status().map(|status| status.state) {
+            None => None,
+            Some(state) => {
+                // What stopped sync last time may have passed since, or been
+                // put right: a start tries again, with the same commands. If
+                // it has not, the server says so again.
+                if state == ConnectionState::NeedsAttention {
+                    untold = match engine.retry_sync() {
+                        Ok(saved) => saved.warning.map(|w| w.to_string()),
+                        Err(error) => Some(error.to_string()),
+                    };
+                }
+                Some(Worker::start(Config::load(directory)?)?)
+            }
         };
         Ok((
             Self {
                 _lock: lock,
                 worker,
                 clock_failed: false,
+                untold,
             },
             engine,
             warning,
         ))
     }
 
+    /// Have `f` called when a reply from the server is ready for `pump` to
+    /// take in. It is called on another thread, and must only pass the word
+    /// on to the one that pumps. Never called for a standalone queue.
+    pub fn on_reply(&self, f: impl Fn() + Send + Sync + 'static) {
+        if let Some(worker) = &self.worker {
+            worker.on_reply(f);
+        }
+    }
+
+    /// Ask the server at the next pump, rather than when it is next due.
     pub fn wake(&mut self) {
         if let Some(worker) = &mut self.worker {
             worker.wake();
@@ -80,7 +104,7 @@ impl Host {
     pub fn pump(&mut self, engine: &mut Engine) -> WorkerUpdate {
         // A focus command saved short of durable storage was answered only
         // that it is pending; the host tells the rest.
-        let untold = engine.take_untold_warning();
+        let untold = [self.untold.take(), engine.take_untold_warning()];
         let mut update = match ClockSample::now() {
             Ok(clock) => {
                 self.clock_failed = false;
@@ -99,7 +123,7 @@ impl Host {
                     .collect(),
             },
         };
-        update.warnings.splice(0..0, untold);
+        update.warnings.splice(0..0, untold.into_iter().flatten());
         update
     }
 }
@@ -138,5 +162,36 @@ fn present(path: &Path) -> io::Result<bool> {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A start that cannot save that it tries again says why, once, with the
+    /// first pump: not lost, nor passed for a warning about the settings.
+    #[test]
+    fn a_start_that_cannot_lift_a_suspension_says_so() {
+        let mut server = crate::tests::Server::new();
+        let directory = server.initialize();
+        let state = directory.join(STATE_FILE);
+        Client::open(&state, server.config.device)
+            .unwrap()
+            .suspend("a refusal from before", false)
+            .unwrap();
+        // The time is asked for once the journal is read. A directory in its
+        // place then makes every save fail.
+        let (mut host, mut engine, warning) = Host::open_at(&directory, || {
+            fs::remove_file(&state).unwrap();
+            fs::create_dir(&state).unwrap();
+            qf_core::unix_now()
+        })
+        .unwrap();
+        assert!(warning.is_none());
+        assert_eq!(host.pump(&mut engine).warnings.len(), 1);
+        assert!(host.pump(&mut engine).warnings.is_empty());
+        let status = engine.sync_status().unwrap();
+        assert_eq!(status.message.as_deref(), Some("a refusal from before"));
     }
 }

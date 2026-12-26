@@ -63,7 +63,7 @@ impl Fixture {
             version: PROTOCOL_VERSION,
             device: client.envelope().device,
             server_time: clock.wall,
-            snapshot: self.server.snapshot.clone(),
+            snapshot: Some(self.server.snapshot.clone()),
             receipt,
         };
         let settlement = client.accept(&request, response, clock).unwrap().value;
@@ -449,4 +449,33 @@ fn availability_is_as_of_the_last_refresh_and_lapsing_changes_only_the_status() 
         !f.engine.sync_status().unwrap().focus_available,
         "refreshed"
     );
+}
+
+/// A receipt that only confirms what is shown already is not a change to
+/// the queue, though the server gives the task its time of creation.
+#[test]
+fn a_receipt_that_changes_nothing_shown_draws_nothing() {
+    let mut f = Fixture::new();
+    f.exchange();
+    let task = done(f.engine.add("shown at once", None)).value;
+    let shown = f.engine.revision();
+    let mut later = ClockSample::now().unwrap();
+    later.wall += 60;
+    assert!(f.exchange_at(later).is_some());
+    assert_eq!(f.engine.revision(), shown);
+    assert_eq!(f.engine.store().get(task).unwrap().created_at, later.wall);
+
+    let rename = Command::new(
+        &f.server.snapshot,
+        Action::Queued {
+            action: QueuedAction::Rename {
+                task: f.server.snapshot.tasks[0].id,
+                expected: f.server.snapshot.tasks[0].versions.title,
+                title: "renamed elsewhere".into(),
+            },
+        },
+    );
+    f.server.apply(&rename, later.wall).unwrap();
+    f.exchange_at(later);
+    assert_eq!(f.engine.revision(), shown + 1);
 }

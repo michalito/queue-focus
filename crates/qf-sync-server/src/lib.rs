@@ -3,7 +3,7 @@
 mod database;
 mod http;
 
-pub use database::{Database, Enrollment, Error};
+pub use database::{Caller, Database, Enrollment, Error};
 pub use http::router;
 
 #[cfg(test)]

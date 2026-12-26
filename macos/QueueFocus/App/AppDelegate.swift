@@ -150,10 +150,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// System Settings can change the login item while the app is away. A
-    /// copy that stopped at a guard has no model, and must not read it.
+    /// copy that stopped at a guard has no model, and must not read it. The
+    /// popover and the windows make the app active as they open, and that is
+    /// a good time to hear from the sync server.
     func applicationDidBecomeActive(_ notification: Notification) {
-        guard model != nil else { return }
+        guard let model else { return }
         loginItem.refresh()
+        model.askServerSoon()
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {

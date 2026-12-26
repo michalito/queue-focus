@@ -780,7 +780,9 @@ team to run at all.
 3. With `CI` set, the hosted tests fail on a shortcut the system holds
    (`TEST_RUNNER_CI`).
 4. macOS CI on Apple silicon and Intel, Xcode 26.6 pinned, Rust with both
-   targets, caches, the UI tests by hand only.
+   targets, caches, the UI tests by hand only. (Since the end of December
+   2026 all of it is by hand only; the README says what to run on a Mac
+   before a merge.)
 5. `set-version` writes the project's version (prerelease kept, quoted;
    build metadata dropped) and build number (the extension's revision),
    requires both Debug and Release lines, and checks the result with plutil.

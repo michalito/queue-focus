@@ -14,7 +14,7 @@ import Testing
     /// Its hosting view must settle before it is ever opened, and resize
     /// when a message is added or cleared without a constraint feedback loop.
     @Test func aHiddenSyncedPanelLaysOutAndItsMessagesCanChange() async throws {
-        let dir = try OfflineSyncDirectory()
+        let dir = try SyncDirectory()
         defer { dir.remove() }
         let model = QueueModel(engine: try QueueEngine(dir: dir.url.path))
         #expect(model.syncMessage != nil)

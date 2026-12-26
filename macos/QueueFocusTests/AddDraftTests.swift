@@ -38,7 +38,7 @@ import Testing
     /// Offline, the views show the core's line and keep Now's controls off;
     /// an add for Now is refused and its text stays for another try.
     @Test func offlineTheDraftForNowStaysAndTheCoreSaysWhy() throws {
-        let dir = try OfflineSyncDirectory()
+        let dir = try SyncDirectory()
         defer { dir.remove() }
         let model = QueueModel(engine: try QueueEngine(dir: dir.url.path))
         let sync = try #require(model.snapshot.sync)

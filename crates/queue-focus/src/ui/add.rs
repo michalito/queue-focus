@@ -92,6 +92,7 @@ impl Ui {
             .child(&content)
             .css_classes(["quick-add"])
             .build();
+        self.ask_server_when_active(&window);
         let this = self.clone();
         window.connect_close_request(move |_| {
             if let Some(quick) = this.quick.get() {

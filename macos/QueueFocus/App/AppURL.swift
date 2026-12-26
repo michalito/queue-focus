@@ -81,8 +81,7 @@ final class Links {
     }
 }
 
-/// What a link does once the queue is open. A link that fails says why, at
-/// once: the reason is gone with the next request.
+/// What a link does once the queue is open. A link that fails says why.
 @MainActor
 struct LinkFollower {
     let model: QueueModel
@@ -98,8 +97,10 @@ struct LinkFollower {
             case .pending:
                 // The queue shows the change once the server confirms it.
                 show(.queue)
-            case .notAdded:
-                failed("Could not add the task", model.actionError)
+            case .empty:
+                failed("Could not add the task", "There was nothing to add.")
+            case .failed(let reason):
+                failed("Could not add the task", reason)
             }
         case .show(let view):
             show(view)

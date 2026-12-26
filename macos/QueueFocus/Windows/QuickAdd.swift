@@ -7,9 +7,11 @@ import SwiftUI
 @MainActor
 final class QuickAddController: NSObject, NSWindowDelegate {
     static let identifier = NSUserInterfaceItemIdentifier("quick-add")
+    private let model: QueueModel
     private let panel: QuickAddPanel
 
     init(model: QueueModel, display: Display) {
+        self.model = model
         panel = QuickAddPanel(
             contentRect: NSRect(x: 0, y: 0, width: 520, height: 60),
             styleMask: [.nonactivatingPanel, .titled, .fullSizeContentView],
@@ -56,6 +58,8 @@ final class QuickAddController: NSObject, NSWindowDelegate {
             panel.setFrameOrigin(NSPoint(x: area.midX - size.width / 2, y: area.midY + area.height / 6))
         }
         panel.makeKeyAndOrderFront(nil)
+        // The app does not become active for it, which would do this.
+        model.askServerSoon()
         // SwiftUI's focus does not reach a field in a panel that never
         // activates the app, so hand it the keyboard the AppKit way. SwiftUI
         // builds the field on the panel's first layout, so lay it out now;
