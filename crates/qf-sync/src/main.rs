@@ -1,7 +1,7 @@
 use qf_core::sync::*;
 use qf_sync::{
     setup::{self, Mode},
-    Config,
+    Config, Failure,
 };
 use serde::Deserialize;
 use std::path::Path;
@@ -28,6 +28,19 @@ fn main() {
         eprintln!("qf-sync: {error}");
         std::process::exit(1);
     }
+}
+/// Setup is saved before the server is first asked, so an outage only stops
+/// it where it is: say how to go on, in a line that can be pasted into a shell.
+fn resumable(directory: &Path, error: Box<dyn std::error::Error>) -> Box<dyn std::error::Error> {
+    if !error
+        .downcast_ref::<Failure>()
+        .is_some_and(Failure::retryable)
+    {
+        return error;
+    }
+    let directory = directory.display().to_string().replace('\'', r"'\''");
+    format!("{error}\nSetup is saved where it stopped. Go on with: qf-sync resume '{directory}'")
+        .into()
 }
 fn run() -> setup::Result<()> {
     let mut args: Vec<_> = std::env::args().skip(1).collect();
@@ -67,12 +80,12 @@ fn run() -> setup::Result<()> {
                     "shared" => Mode::Shared,
                     _ => return Err(USAGE.into()),
                 };
-                setup::setup(directory, config, mode)?;
+                setup::setup(directory, config, mode).map_err(|e| resumable(directory, e))?;
                 println!("Sync activated. Local backup retained. Start Queue Focus to connect.");
             }
         }
         "resume" if args.len() == 2 => {
-            setup::resume(directory)?;
+            setup::resume(directory).map_err(|e| resumable(directory, e))?;
             println!("Setup completed. Start Queue Focus to connect.");
         }
         "status" if args.len() == 2 => {

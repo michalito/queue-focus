@@ -127,7 +127,7 @@ impl Failure {
 impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Network => f.write_str("Sync is offline; saved changes will retry."),
+            Self::Network => f.write_str("The sync server could not be reached."),
             Self::NoUsableAnswer { status } => write!(
                 f,
                 "No usable answer from the sync server (HTTP {status}). \
