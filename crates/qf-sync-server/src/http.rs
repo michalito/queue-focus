@@ -1,4 +1,4 @@
-use crate::{Caller, Database, Error};
+use crate::{clock, Caller, Database, Error};
 use axum::{
     extract::{rejection::JsonRejection, DefaultBodyLimit, Extension, Request, State},
     http::{HeaderMap, StatusCode},
@@ -8,8 +8,7 @@ use axum::{
     Json, Router,
 };
 use qf_core::sync::{
-    ClockSample, ExchangeRequest, Rejection, ACCEPT_HEADER, ACCEPT_UNCHANGED, DEVICE_HEADER,
-    MAX_HTTP_BYTES,
+    ExchangeRequest, Rejection, ACCEPT_HEADER, ACCEPT_UNCHANGED, DEVICE_HEADER, MAX_HTTP_BYTES,
 };
 use serde::Serialize;
 use std::sync::{Arc, Mutex};
@@ -94,7 +93,7 @@ async fn exchange(
             .database
             .lock()
             .map_err(|_| Error::Storage("database worker failed".into()))?;
-        database.exchange(&caller, &request, ClockSample::now)
+        database.exchange(&caller, &request, clock::now)
     })
     .await;
     match result {

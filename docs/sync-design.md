@@ -166,10 +166,10 @@ right after a virtual machine was paused, and if the clock is then put right
 again, the timer keeps the difference.
 
 The last time told is saved with every command, as the server stops, and once a
-minute while devices only poll. No answer is before the last time saved, also
-where that was by another server on the same file, as one takes over from the
-other. A server started on a clock that is behind it goes on from there. How
-long nobody was there is not known then, and not counted.
+minute while devices only poll. No answer is before the last time its request
+found saved, also where that was by another server on the same file, as one
+takes over from the other. A server started on a clock that is behind it goes
+on from there. How long nobody was there is not known then, and not counted.
 
 A server that is killed, and whose clock is then set back, can so tell a time
 up to a minute before the last one it told. No timer starts after it, as the

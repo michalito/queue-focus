@@ -1,4 +1,13 @@
 use qf_core::sync::ClockSample;
+use std::io;
+
+/// Read the machine's clocks, the wall clock first: a pause before the other is
+/// read must not make a time counted from the two run ahead.
+pub(crate) fn now() -> io::Result<ClockSample> {
+    let wall = qf_core::unix_now();
+    let boot = ClockSample::now()?.boot;
+    Ok(ClockSample { wall, boot })
+}
 
 /// The time this server goes by: the machine's, but where that is set back,
 /// it goes on by itself, a second each second.

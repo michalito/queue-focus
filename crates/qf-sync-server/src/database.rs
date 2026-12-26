@@ -1,4 +1,4 @@
-use crate::clock::ServerClock;
+use crate::clock::{self, ServerClock};
 use qf_core::sync::*;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use std::fmt;
@@ -76,7 +76,7 @@ pub struct Caller {
     pub takes_unchanged: bool,
 }
 
-/// Reads the machine's clocks: `ClockSample::now`, but in tests.
+/// Reads the machine's clocks.
 pub trait Now: FnOnce() -> io::Result<ClockSample> {}
 impl<F: FnOnce() -> io::Result<ClockSample>> Now for F {}
 
@@ -95,9 +95,10 @@ pub struct Database {
 impl Database {
     /// Explicit creation only. Starting the HTTP service never creates a DB.
     pub fn create(path: &Path) -> Result<Self, Error> {
-        Self::create_at(path, ClockSample::now)
+        Self::create_at(path, clock::now)
     }
     pub(crate) fn create_at(path: &Path, now: impl Now) -> Result<Self, Error> {
+        let clock = ServerClock::start(0, now()?);
         let parent = parent(path);
         if parent.exists() {
             if fs::metadata(parent)?.permissions().mode() & 0o077 != 0 {
@@ -139,14 +140,14 @@ impl Database {
             connection,
             dataset: state.snapshot.dataset,
             generation: state.snapshot.generation,
-            clock: ServerClock::start(0, now()?),
+            clock,
             told: 0,
             saved: 0,
         })
     }
 
     pub fn open(path: &Path) -> Result<Self, Error> {
-        Self::open_at(path, ClockSample::now)
+        Self::open_at(path, clock::now)
     }
     pub(crate) fn open_at(path: &Path, now: impl Now) -> Result<Self, Error> {
         let metadata = fs::symlink_metadata(path)?;
@@ -317,7 +318,7 @@ impl Database {
 
     /// Say what is new since `checkpoint`. Every device asks every few
     /// seconds and there is seldom anything, so that answer does not read the
-    /// queue, and writes nothing.
+    /// queue, and writes nothing but the time, once a minute.
     fn fetch(
         &mut self,
         caller: &Caller,
@@ -344,12 +345,15 @@ impl Database {
             (Some(state.snapshot), last_time)
         };
         tx.finish()?;
-        let server_time = self.clock.time(last_time, now()?);
-        self.told = server_time;
-        let unsaved = self.told - self.saved;
+        let mut clock = self.clock;
+        let server_time = clock.time(last_time, now()?);
+        let unsaved = server_time - self.saved;
         if unsaved >= CLOCK_SAVE_SECS || (unsaved > 0 && !caller.takes_unchanged) {
-            self.save_clock()?;
+            save_time(&self.connection, server_time)?;
+            self.saved = server_time;
         }
+        self.clock = clock;
+        self.told = server_time;
         Ok(ExchangeResponse {
             version: PROTOCOL_VERSION,
             device: caller.device,
@@ -357,12 +361,6 @@ impl Database {
             snapshot,
             receipt: None,
         })
-    }
-
-    fn save_clock(&mut self) -> Result<(), Error> {
-        save_time(&self.connection, self.told)?;
-        self.saved = self.told;
-        Ok(())
     }
 
     /// Produces a consistent, standalone DB artifact. Never copy a live WAL DB.
@@ -428,7 +426,7 @@ impl Database {
 impl Drop for Database {
     fn drop(&mut self) {
         if self.told > self.saved {
-            let _ = self.save_clock();
+            let _ = save_time(&self.connection, self.told);
         }
     }
 }

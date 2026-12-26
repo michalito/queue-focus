@@ -314,6 +314,21 @@ fn two_servers_on_one_file_go_by_the_later_time() {
     }
 }
 
+/// A time nobody was told is not gone on from.
+#[test]
+fn a_poll_that_cannot_save_the_time_does_not_move_it() {
+    let mut f = Fixture::new();
+    let snapshot = f.initialize();
+    let sabotage = f.aside();
+    sabotage.execute_batch("CREATE TRIGGER fail_time BEFORE UPDATE ON dataset BEGIN SELECT RAISE(ABORT, 'test failure'); END;").unwrap();
+    let failed = f
+        .database
+        .exchange(&caller(&f.device), &fetch(None), set_to(3700, 101));
+    assert!(matches!(failed, Err(Error::Storage(_))));
+    sabotage.execute_batch("DROP TRIGGER fail_time").unwrap();
+    assert_eq!(f.poll(&snapshot, at(102)), 102);
+}
+
 /// The time last saved may have to be waited for. Counted from a reading of
 /// the machine's clock before that, the time would run ahead.
 #[test]
@@ -521,6 +536,8 @@ fn backup_is_standalone_and_restore_rotates_generation() {
 fn startup_never_creates_or_overwrites_and_storage_is_private() {
     let f = Fixture::new();
     assert!(Database::open(&f.directory.join("missing.db")).is_err());
+    let no_clock = || Err(std::io::Error::other("no clock"));
+    assert!(Database::create_at(&f.directory.join("missing.db"), no_clock).is_err());
     assert!(!f.directory.join("missing.db").exists());
     assert!(Database::create(&f.directory.join("queue.db")).is_err());
     assert_eq!(
