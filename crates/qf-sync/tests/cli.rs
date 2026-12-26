@@ -52,18 +52,18 @@ fn an_outage_says_how_to_go_on() {
     assert_eq!(mistaken.lines().count(), 1, "{mistaken}");
     let outage = "qf-sync: No answer from the sync server.\n";
     assert_eq!(local(&preview), outage);
-    for stopped in [local(&setup), refused(&root, &["resume", dir])] {
-        let (_, pasted) = stopped
-            .strip_prefix(outage)
-            .and_then(|rest| rest.split_once("Go on with: qf-sync resume "))
-            .unwrap_or_else(|| panic!("{stopped}"));
-        // From wherever it is pasted.
-        let shell = Command::new("sh")
-            .args(["-c", &format!("printf %s {pasted}")])
-            .output()
-            .unwrap();
-        let named = String::from_utf8(shell.stdout).unwrap();
-        assert_eq!(Path::new(&named), root.join(dir));
-    }
+    let stopped = local(&setup);
+    let (_, pasted) = stopped
+        .strip_prefix(outage)
+        .and_then(|rest| rest.split_once("Go on with:\n"))
+        .unwrap_or_else(|| panic!("{stopped}"));
+    // Pasted in another directory it goes on with the same setup, and says
+    // the same again, as there is still no answer.
+    let shell = Command::new("sh")
+        .current_dir("/")
+        .args(["-c", pasted])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8(shell.stderr).unwrap(), stopped);
     fs::remove_dir_all(root).unwrap();
 }

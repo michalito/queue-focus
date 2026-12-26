@@ -30,7 +30,8 @@ fn main() {
     }
 }
 /// Setup is saved before the server is first asked, so an outage only stops
-/// it where it is: say how to go on, in a line that can be pasted into a shell.
+/// it where it is: say how to go on, in a line that can be pasted into a shell
+/// anywhere. This program is often not on the PATH, as in the Mac app.
 fn resumable(directory: &Path, error: Box<dyn std::error::Error>) -> Box<dyn std::error::Error> {
     if !error
         .downcast_ref::<Failure>()
@@ -38,10 +39,15 @@ fn resumable(directory: &Path, error: Box<dyn std::error::Error>) -> Box<dyn std
     {
         return error;
     }
+    let quoted = |path: &Path| format!("'{}'", path.display().to_string().replace('\'', r"'\''"));
+    let program = std::env::current_exe().unwrap_or_else(|_| "qf-sync".into());
     let directory = std::path::absolute(directory).unwrap_or_else(|_| directory.into());
-    let directory = directory.display().to_string().replace('\'', r"'\''");
-    format!("{error}\nSetup is saved where it stopped. Go on with: qf-sync resume '{directory}'")
-        .into()
+    format!(
+        "{error}\nSetup is saved where it stopped. Go on with:\n{} resume {}",
+        quoted(&program),
+        quoted(&directory)
+    )
+    .into()
 }
 fn run() -> setup::Result<()> {
     let mut args: Vec<_> = std::env::args().skip(1).collect();
