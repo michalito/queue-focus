@@ -225,9 +225,9 @@ fn locks_and_corrupt_backup_stop_setup_without_network_mutations() {
     assert!(!snapshot.initialized);
 }
 
-/// Version 0.7 kept the numbers of tasks that were gone, so a setup it was
-/// stopped in just before the end left a journal that has one more than
-/// this version gives it. It is the same journal, and setup finishes.
+/// Versions up to 0.7.2 kept the numbers of tasks that were gone, so a setup
+/// that one was stopped in just before the end left a journal that has one
+/// more than this version gives it. It is the same journal, and setup finishes.
 #[test]
 fn a_setup_0_7_left_unfinished_after_a_task_went_can_be_resumed() {
     let mut server = Server::new();
@@ -272,7 +272,7 @@ fn a_setup_0_7_left_unfinished_after_a_task_went_can_be_resumed() {
     stage.confirmed = Some(journal.confirmed.clone());
     stage.server_time = journal.server_time;
     stage.wall_time = journal.wall_time;
-    assert_eq!(journal.handles, stage.handles, "as 0.7 left them");
+    assert_eq!(journal.handles, stage.handles, "as 0.7.2 left them");
     stage.save(&dir).unwrap();
     save_private(&dir.join(STATE_FILE), &journal, MAX_ENVELOPE_BYTES).unwrap();
 
