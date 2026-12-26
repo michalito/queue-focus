@@ -731,7 +731,7 @@ A release goes:
 4. Push the commit and the tag, then `gh release create v<version> --verify-tag dist/QueueFocus-<app version>.dmg dist/QueueFocus-<app version>.dmg.sha256 dist/QueueFocus-<app version>.dSYM.zip`, with the names `ls dist` shows. `--verify-tag` stops `gh` from making its own tag on another commit when the tag is not on GitHub.
 5. In michalito/homebrew-tap, set `version` and `sha256` in `Casks/queue-focus.rb` to the release's: the version the files in `dist/` are named by, and the checksum from the `.dmg.sha256` file. The cask's `url` builds both the tag and the file name from `version`, so a tag with `+` build metadata needs the tag written out in it.
 
-On GitHub, each pull request and each push to main runs `make check`, `make test`, `make test-ui`, and `make test-service` on Linux, in an Ubuntu 26.04 container for GTK 4.16 and libadwaita 1.6. `make test-extension-dbus` and `make test-extension-shell` run in a container of a distribution with each GNOME Shell version the extension supports.
+On GitHub, a pull request that is not a draft and a push to main run `make check`, `make test`, `make test-ui`, and `make test-service` on Linux, in an Ubuntu 26.04 container for GTK 4.16 and libadwaita 1.6. `make test-extension-dbus` and `make test-extension-shell` run in a container of a distribution with each GNOME Shell version the extension supports. A change to documentation alone runs nothing.
 
 The macOS tests do not run there by themselves: nothing on GitHub shows that the macOS app still builds. Before merging a change to `macos/`, `qf-core`, `qf-sync`, or `qf-ffi`, run them on a Mac, on the commit to be merged:
 
@@ -739,7 +739,7 @@ The macOS tests do not run there by themselves: nothing on GitHub shows that the
 make check-core test-core test-mac-core test-mac-app
 ```
 
-The macOS workflow, started by hand, runs the same on Apple silicon and on Intel, with a release dry run and, if asked, the UI tests.
+They test the app for that Mac's own architecture. A default shortcut that macOS itself holds there is reported as a known issue; with `CI=1` it fails, as on a clean Mac. The macOS workflow, started by hand, runs the same on Apple silicon and on Intel, with a release dry run and, if asked, the UI tests.
 
 `make clean` removes Cargo build output and the compiled GNOME schema in the source tree.
 
