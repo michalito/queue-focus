@@ -178,12 +178,13 @@ comes: the history hash, not the clock, says whether it is the same queue.
 Versions up to 0.7.2 do not, and suspend sync at a time that went back, so what
 they are told is always saved first.
 
-In these rare cases, a clock that was set back and a start since, a change to
-Now or an undo that was still on its way can be taken though its seconds were
-over. It has to have been made on the very queue the server still has, as its
-revision guard holds whatever the clock says, so it is only late. Ruling it out
-would take a synced write for every poll, and a record of how far the clock was
-off.
+Where the clock was set back, a second server on the file does not know either
+what the first told since it last saved. In these rare cases, a clock that was
+set back and a start or a takeover since, a change to Now or an undo that was
+still on its way can be taken though its seconds were over. It has to have been
+made on the very queue the server still has, as its revision guard holds
+whatever the clock says, so it is only late. Ruling it out would take a synced
+write for every poll, and a record of how far the clock was off.
 
 Clients estimate server time from a timestamped response and bounded request
 round trip, then render locally against a boot clock that includes suspend:

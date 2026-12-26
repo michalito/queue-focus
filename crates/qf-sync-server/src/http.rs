@@ -94,7 +94,7 @@ async fn exchange(
             .database
             .lock()
             .map_err(|_| Error::Storage("database worker failed".into()))?;
-        database.exchange(&caller, &request, ClockSample::now()?)
+        database.exchange(&caller, &request, ClockSample::now)
     })
     .await;
     match result {

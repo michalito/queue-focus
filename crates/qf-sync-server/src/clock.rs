@@ -5,6 +5,7 @@ use qf_core::sync::ClockSample;
 ///
 /// It holds the time it goes on from, in place of the wall clock's, and the
 /// boot clock's then.
+#[derive(Clone, Copy)]
 pub(crate) struct ServerClock(ClockSample);
 impl ServerClock {
     /// `saved` is the last time saved, by this server or another.
@@ -12,7 +13,9 @@ impl ServerClock {
         Self(ClockSample { wall: saved, ..now })
     }
 
-    /// The time, never before one it gave earlier, nor before `saved`.
+    /// The time, never before one it gave earlier, nor before `saved`. `now`
+    /// has to be from after `saved` was read, or the time would run ahead by
+    /// what lay between.
     pub(crate) fn time(&mut self, saved: u64, now: ClockSample) -> u64 {
         let count = self.0.wall + now.seconds_since(self.0).unwrap_or(0);
         let time = count.max(now.wall).max(saved);

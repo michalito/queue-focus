@@ -50,7 +50,7 @@ fn an_outage_says_how_to_go_on() {
     // What does not pass by itself is not to be gone on with as it is.
     let mistaken = refused(&root, &setup);
     assert_eq!(mistaken.lines().count(), 1, "{mistaken}");
-    let outage = "qf-sync: The sync server could not be reached.\n";
+    let outage = "qf-sync: No answer from the sync server.\n";
     assert_eq!(local(&preview), outage);
     for stopped in [local(&setup), refused(&root, &["resume", dir])] {
         let (_, pasted) = stopped

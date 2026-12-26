@@ -3,6 +3,7 @@ use qf_core::sync::*;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use std::fmt;
 use std::fs::{self, OpenOptions};
+use std::io;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::time::Duration;
@@ -75,6 +76,10 @@ pub struct Caller {
     pub takes_unchanged: bool,
 }
 
+/// Reads the machine's clocks: `ClockSample::now`, but in tests.
+pub trait Now: FnOnce() -> io::Result<ClockSample> {}
+impl<F: FnOnce() -> io::Result<ClockSample>> Now for F {}
+
 pub struct Database {
     connection: Connection,
     /// Which queue this is, to tell a device's by without reading it.
@@ -90,9 +95,9 @@ pub struct Database {
 impl Database {
     /// Explicit creation only. Starting the HTTP service never creates a DB.
     pub fn create(path: &Path) -> Result<Self, Error> {
-        Self::create_at(path, ClockSample::now()?)
+        Self::create_at(path, ClockSample::now)
     }
-    pub(crate) fn create_at(path: &Path, now: ClockSample) -> Result<Self, Error> {
+    pub(crate) fn create_at(path: &Path, now: impl Now) -> Result<Self, Error> {
         let parent = parent(path);
         if parent.exists() {
             if fs::metadata(parent)?.permissions().mode() & 0o077 != 0 {
@@ -134,16 +139,16 @@ impl Database {
             connection,
             dataset: state.snapshot.dataset,
             generation: state.snapshot.generation,
-            clock: ServerClock::start(0, now),
+            clock: ServerClock::start(0, now()?),
             told: 0,
             saved: 0,
         })
     }
 
     pub fn open(path: &Path) -> Result<Self, Error> {
-        Self::open_at(path, ClockSample::now()?)
+        Self::open_at(path, ClockSample::now)
     }
-    pub(crate) fn open_at(path: &Path, now: ClockSample) -> Result<Self, Error> {
+    pub(crate) fn open_at(path: &Path, now: impl Now) -> Result<Self, Error> {
         let metadata = fs::symlink_metadata(path)?;
         if !metadata.is_file() || metadata.file_type().is_symlink() {
             return Err(Error::Invalid(
@@ -164,7 +169,7 @@ impl Database {
             connection,
             dataset: state.snapshot.dataset,
             generation: state.snapshot.generation,
-            clock: ServerClock::start(last_time, now),
+            clock: ServerClock::start(last_time, now()?),
             told: last_time,
             saved: last_time,
         })
@@ -218,12 +223,13 @@ impl Database {
         Ok(())
     }
 
-    /// Answer one device's request. `now` is what the machine's clocks say.
+    /// Answer one device's request. `now` reads the machine's clocks; that is
+    /// done once it is this request's turn on the file.
     pub fn exchange(
         &mut self,
         caller: &Caller,
         request: &ExchangeRequest,
-        now: ClockSample,
+        now: impl Now,
     ) -> Result<ExchangeResponse, Error> {
         request.validate()?;
         match &request.command {
@@ -239,14 +245,15 @@ impl Database {
         caller: &Caller,
         checkpoint: Option<&Checkpoint>,
         command: &Command,
-        now: ClockSample,
+        now: impl Now,
     ) -> Result<ExchangeResponse, Error> {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         authenticate(&tx, caller)?;
         let (mut state, last_time) = read_dataset(&tx)?;
-        let server_time = self.clock.time(last_time, now);
+        let mut clock = self.clock;
+        let server_time = clock.time(last_time, now()?);
         if let Some(checkpoint) = checkpoint {
             verify_checkpoint(&tx, &state, checkpoint)?;
         }
@@ -293,6 +300,7 @@ impl Database {
         };
         save_time(&tx, server_time)?;
         tx.commit()?;
+        self.clock = clock;
         self.told = server_time;
         self.saved = server_time;
         Ok(ExchangeResponse {
@@ -314,7 +322,7 @@ impl Database {
         &mut self,
         caller: &Caller,
         checkpoint: Option<&Checkpoint>,
-        now: ClockSample,
+        now: impl Now,
     ) -> Result<ExchangeResponse, Error> {
         let tx = self.connection.transaction()?;
         authenticate(&tx, caller)?;
@@ -336,9 +344,8 @@ impl Database {
             (Some(state.snapshot), last_time)
         };
         tx.finish()?;
-        let server_time = self.clock.time(last_time, now);
+        let server_time = self.clock.time(last_time, now()?);
         self.told = server_time;
-        self.saved = last_time;
         let unsaved = self.told - self.saved;
         if unsaved >= CLOCK_SAVE_SECS || (unsaved > 0 && !caller.takes_unchanged) {
             self.save_clock()?;

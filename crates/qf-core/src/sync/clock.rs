@@ -9,6 +9,9 @@ pub struct ClockSample {
 }
 impl ClockSample {
     pub fn now() -> io::Result<Self> {
+        // First: a pause before the other is read must not make what is
+        // counted from this pair run ahead of the wall clock.
+        let wall = crate::unix_now();
         #[cfg(target_os = "macos")]
         let id = libc::CLOCK_MONOTONIC_RAW;
         #[cfg(not(target_os = "macos"))]
@@ -26,7 +29,7 @@ impl ClockSample {
         let nanos =
             u64::try_from(value.tv_nsec).map_err(|_| io::Error::other("invalid boot clock"))?;
         Ok(Self {
-            wall: crate::unix_now(),
+            wall,
             boot: seconds.saturating_mul(1_000_000_000).saturating_add(nanos),
         })
     }

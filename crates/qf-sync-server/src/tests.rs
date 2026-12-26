@@ -1,4 +1,4 @@
-use super::*;
+use super::{database::Now, *};
 use axum::{
     body::{to_bytes, Body},
     http::{Request, StatusCode},
@@ -8,15 +8,13 @@ use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
 use tower::ServiceExt;
 
 /// What the machine's clocks say `time` seconds after both began.
-fn at(time: u64) -> ClockSample {
-    ClockSample {
-        wall: time,
-        boot: time * 1_000_000_000,
-    }
+fn at(time: u64) -> impl Now {
+    set_to(time, time)
 }
 /// The same, once its wall clock was set to `wall`.
-fn set_to(wall: u64, time: u64) -> ClockSample {
-    ClockSample { wall, ..at(time) }
+fn set_to(wall: u64, time: u64) -> impl Now {
+    let boot = time * 1_000_000_000;
+    move || Ok(ClockSample { wall, boot })
 }
 
 struct Fixture {
@@ -44,7 +42,7 @@ impl Fixture {
     fn send(&mut self, snapshot: &Snapshot, command: Command, time: u64) -> Answer {
         self.send_at(snapshot, command, at(time))
     }
-    fn send_at(&mut self, snapshot: &Snapshot, command: Command, now: ClockSample) -> Answer {
+    fn send_at(&mut self, snapshot: &Snapshot, command: Command, now: impl Now) -> Answer {
         let response = self
             .database
             .exchange(&caller(&self.device), &request(snapshot, command), now)
@@ -56,11 +54,11 @@ impl Fixture {
         }
     }
     /// Start another server on the same file, and stop the first.
-    fn restart(&mut self, now: ClockSample) {
+    fn restart(&mut self, now: impl Now) {
         self.database = Database::open_at(&self.directory.join("queue.db"), now).unwrap();
     }
     /// The time told to a device that only asks what is new.
-    fn poll(&mut self, snapshot: &Snapshot, now: ClockSample) -> u64 {
+    fn poll(&mut self, snapshot: &Snapshot, now: impl Now) -> u64 {
         self.database
             .exchange(
                 &up_to_date_caller(&self.device),
@@ -316,6 +314,38 @@ fn two_servers_on_one_file_go_by_the_later_time() {
     }
 }
 
+/// The time last saved may have to be waited for. Counted from a reading of
+/// the machine's clock before that, the time would run ahead.
+#[test]
+fn the_machine_s_clock_is_read_after_the_saved_time() {
+    let mut f = Fixture::new();
+    let snapshot = f.initialize();
+    let aside = f.aside();
+    aside.busy_timeout(std::time::Duration::ZERO).unwrap();
+    let save = |time: i64| aside.execute("UPDATE dataset SET last_time=?1", [time]);
+    // Another server saves a later time just as the clock is read.
+    let told = f.poll(&snapshot, || {
+        save(900).unwrap();
+        at(101)()
+    });
+    assert_eq!(told, 101);
+    let path = f.directory.join("queue.db");
+    save(101).unwrap();
+    let mut next = Database::open_at(&path, || {
+        save(900).unwrap();
+        at(102)()
+    })
+    .unwrap();
+    save(101).unwrap();
+    let answer = next.exchange(&caller(&f.device), &fetch(None), at(103));
+    assert_eq!(answer.unwrap().server_time, 103);
+    // A command has the file to itself by then.
+    f.send_at(&snapshot, create(&snapshot, "one"), || {
+        assert!(save(900).is_err());
+        at(104)()
+    });
+}
+
 /// What expired is not good again after a restart with the clock set back: a
 /// completion nobody waits for any more would complete what is Now, and an
 /// undo would take back what was final.
@@ -392,10 +422,11 @@ fn transaction_rolls_back_state_if_receipt_write_fails() {
         f.database.exchange(
             &caller(&f.device),
             &request(&snapshot, command.clone()),
-            at(100)
+            set_to(3700, 100)
         ),
         Err(Error::Storage(_))
     ));
+    assert_eq!(f.poll(&snapshot, at(100)), 100, "nor is that time told");
     assert_eq!(f.discover(), snapshot);
     sabotage.execute_batch("DROP TRIGGER fail_receipt").unwrap();
     let committed = f.send(&snapshot, command, 100);
