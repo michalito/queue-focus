@@ -11,7 +11,7 @@
 
 use crate::cli::Status;
 use crate::commands;
-use crate::dbus::{self, Bus, Call};
+use crate::dbus::{self, Bus, ReadCall};
 use crate::service::{Service, SharedService};
 use crate::ui::{self, Page, Ui};
 use crate::wait::Waiters;
@@ -34,7 +34,7 @@ const STOPPING: &str = "Queue Focus is stopping.";
 
 /// A D-Bus call that came before the queue was open.
 struct EarlyCall {
-    call: Call,
+    call: ReadCall,
     invocation: gio::DBusMethodInvocation,
 }
 
@@ -149,7 +149,7 @@ pub fn serve() -> glib::ExitCode {
     // goes without a word. One that comes while it starts is taken after.
     let signals = app.stop_on_signals();
     if let Err(error) = app.register(gio::Cancellable::NONE) {
-        eprintln!("queue-focus: {}", error.message());
+        crate::complain(error.message());
         return Status::Failed.into();
     }
     if app.is_remote() {
@@ -217,7 +217,7 @@ impl QfApplication {
         }
         listen_for_problems(&service, &ui, bus.clone());
         if let Some(warning) = warning {
-            eprintln!("queue-focus: {warning}");
+            crate::complain(&warning);
             teller(&ui, bus)("Could not load your settings", &warning);
         }
         let open = Rc::new(Open {
@@ -237,7 +237,9 @@ impl QfApplication {
     /// who waited and those who come while the process is still there, and
     /// then end it.
     fn fail(&self, error: String) {
-        eprintln!("queue-focus: {error}; refusing to start to protect the task file");
+        crate::complain(format!(
+            "{error}; refusing to start to protect the task file"
+        ));
         self.imp().failed.set(true);
         for call in self.enter(Stage::Failed(error.clone())) {
             call.invocation
@@ -264,7 +266,7 @@ impl QfApplication {
 
     /// A call on our object: answered, kept until the queue is open, or told
     /// why there is none.
-    pub fn dispatch(&self, call: Call, invocation: gio::DBusMethodInvocation) {
+    pub fn dispatch(&self, call: ReadCall, invocation: gio::DBusMethodInvocation) {
         if let Stage::Starting(early) = &mut *self.imp().stage.borrow_mut() {
             if early.len() < MAX_EARLY_CALLS {
                 early.push(EarlyCall { call, invocation });
@@ -279,7 +281,7 @@ impl QfApplication {
         }
     }
 
-    fn answer(&self, open: &Open, call: Call, invocation: gio::DBusMethodInvocation) {
+    fn answer(&self, open: &Open, call: ReadCall, invocation: gio::DBusMethodInvocation) {
         let bus = self.bus().expect("a call came over the bus");
         bus.answer(&open.service, &open.ui, call, invocation);
     }
@@ -309,7 +311,7 @@ impl QfApplication {
         };
         let bus = self.bus();
         if let Some(problem) = &problem {
-            eprintln!("queue-focus: {problem}");
+            crate::complain(problem);
             if let Some(bus) = &bus {
                 bus.warn(problem);
             }

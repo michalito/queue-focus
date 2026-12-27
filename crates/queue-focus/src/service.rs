@@ -315,7 +315,7 @@ impl Service {
         let Some(message) = problem else {
             return;
         };
-        eprintln!("queue-focus: {message}");
+        crate::complain(&message);
         // Cloned out of the borrow, so a listener may register another.
         let problems: Vec<Problem> = self.problems.borrow().clone();
         for f in problems {

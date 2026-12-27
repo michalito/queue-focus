@@ -8,6 +8,7 @@ use crate::wait;
 use gtk::gio;
 use gtk::prelude::*;
 use qf_core::{EngineError, Submitted};
+use std::fmt::Display;
 
 /// Run the command on `line`. One that waits for the sync server keeps its
 /// line open: the status returned stands until the answer replaces it.
@@ -16,10 +17,11 @@ pub fn run(app: &QfApplication, line: &gio::ApplicationCommandLine) -> Status {
     let command = match cli::parse(words.get(1..).unwrap_or_default()) {
         Ok(command) => command,
         Err(error) => {
-            line.printerr_literal(&format!("{error}\n"));
+            line.printerr_literal(&format!("queue-focus: {error}\n"));
             return Status::Usage;
         }
     };
+    let waits = command.waits();
     match (command, app.opened()) {
         // Whoever sends `restart` starts the service again.
         (Command::Quit | Command::Restart, _) => {
@@ -29,10 +31,7 @@ pub fn run(app: &QfApplication, line: &gio::ApplicationCommandLine) -> Status {
         }
         // The service's own, which has said itself what became of it.
         (Command::Service, _) if !line.is_remote() => {}
-        (_, Err(why)) => {
-            line.printerr_literal(&format!("queue-focus: {why}\n"));
-            return Status::Failed;
-        }
+        (_, Err(why)) => return refuse(line, why, waits),
         (Command::Service, Ok(_)) => line.print_literal("the service is already running\n"),
         (Command::Toggle, Ok(open)) => open.ui.toggle(),
         (Command::Show(page), Ok(open)) => open.ui.show(page),
@@ -93,9 +92,17 @@ fn answer<T>(
             }
             None => wait::pending(line, command),
         },
-        Err(error) => {
-            line.printerr_literal(&format!("queue-focus: {error}\n"));
-            Status::Failed
-        }
+        Err(error) => refuse(line, error, wait.is_some()),
+    }
+}
+
+/// Say why nothing was done, and nothing sent to the sync server: a command
+/// that `waits` has to know it from an answer that was lost.
+fn refuse(line: &gio::ApplicationCommandLine, why: impl Display, waits: bool) -> Status {
+    line.printerr_literal(&format!("queue-focus: {why}\n"));
+    if waits {
+        Status::Unsent
+    } else {
+        Status::Failed
     }
 }

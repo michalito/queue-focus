@@ -10,7 +10,6 @@ use crate::cli::{Command, Status};
 use crate::{dbus, APP_ID};
 use gtk::prelude::*;
 use gtk::{gio, glib};
-use std::ffi::OsString;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -25,11 +24,11 @@ const POLL: Duration = Duration::from_millis(50);
 /// The service threw its output away, started from here or by the bus.
 const SEE_WHY: &str = "run `queue-focus service` to see why";
 
-/// Have the service run `command`, which is what `words` ask for.
-pub fn run(command: &Command, words: &[OsString]) -> glib::ExitCode {
-    let ended = Session::open().and_then(|session| session.run(command, words));
+/// Have the service run `command`.
+pub fn run(command: &Command) -> glib::ExitCode {
+    let ended = Session::open().and_then(|session| session.run(command));
     ended.unwrap_or_else(|error| {
-        eprintln!("queue-focus: {error}");
+        crate::complain(error);
         Status::Failed.into()
     })
 }
@@ -44,7 +43,7 @@ impl Session {
             .map_err(|error| format!("no session bus: {}", error.message()))
     }
 
-    fn run(&self, command: &Command, words: &[OsString]) -> Result<glib::ExitCode, String> {
+    fn run(&self, command: &Command) -> Result<glib::ExitCode, String> {
         match (command, self.owner()?) {
             // Nothing to hide or to stop, and nothing to start for it.
             (Command::Hide | Command::Quit, None) => Ok(Status::Done.into()),
@@ -59,11 +58,9 @@ impl Session {
             }
             _ => {
                 self.await_service()?;
-                let (code, lost) = self.forward(words)?;
+                let (code, lost) = self.forward(command)?;
                 if lost && command.waits() {
-                    eprintln!(
-                        "queue-focus: the service stopped before the server answered; the change it sent may still be applied"
-                    );
+                    crate::complain("the service stopped before the server answered; the change it sent may still be applied");
                     return Ok(Status::Pending.into());
                 }
                 Ok(code)
@@ -71,10 +68,10 @@ impl Session {
         }
     }
 
-    /// Have the service run `words` as its command line: what its exit status
-    /// is, and whether that is only an answer lost with the service. An error
-    /// is a command that was not sent.
-    fn forward(&self, words: &[OsString]) -> Result<(glib::ExitCode, bool), String> {
+    /// Have the service run `command`: what the exit status is, and whether
+    /// that may be only an answer lost with the service. An error is a command
+    /// that was not sent.
+    fn forward(&self, command: &Command) -> Result<(glib::ExitCode, bool), String> {
         // A launcher does not become the service where there is none: it fails.
         let app = gtk::Application::new(
             Some(APP_ID),
@@ -83,12 +80,14 @@ impl Session {
         app.register(gio::Cancellable::NONE)
             .map_err(|error| format!("the service cannot be reached: {}", error.message()))?;
         let taker = self.owner()?;
-        // Read as a command before, so they are text.
-        let words = words.iter().map(|word| word.to_string_lossy());
-        let line: Vec<_> = std::iter::once("queue-focus".into()).chain(words).collect();
+        let mut line = command.words();
+        line.insert(0, "queue-focus".into());
         let code = app.run_with_args(&line);
-        // `Failed` is the service's own answer while it is still there. From
-        // one that has gone it is GApplication's, for want of any.
+        if code == Status::Unsent.into() {
+            return Ok((Status::Failed.into(), false));
+        }
+        // GApplication's own, for want of an answer from a service that has
+        // gone. One up to 0.7.4 has it for a refusal too, and is still there.
         let lost = code == Status::Failed.into() && self.owner()? != taker;
         Ok((code, lost))
     }
@@ -98,7 +97,7 @@ impl Session {
     /// starting it again to whoever wants it.
     fn stop(&self, owner: &str) -> Result<glib::ExitCode, String> {
         let _limit = give_up_after(STOP_WAIT, "the running service did not stop");
-        let (code, _) = self.forward(&["quit".into()])?;
+        let (code, _) = self.forward(&Command::Quit)?;
         while self.owner()?.as_deref() == Some(owner) {
             std::thread::sleep(POLL);
         }
@@ -229,13 +228,21 @@ fn timed_out(error: &glib::Error) -> bool {
 
 /// End this process with `error`, unless what is returned is dropped within
 /// `limit`. GApplication waits for an answer as long as it takes, on a loop of
-/// its own that nothing else can end.
+/// its own that nothing else can end. Nor may this wait for whoever reads the
+/// error, who may not be reading, or for what the C library would tidy up,
+/// which that loop may be in the middle of.
 fn give_up_after(limit: Duration, error: &'static str) -> mpsc::Sender<()> {
     let (guard, dropped) = mpsc::channel();
     std::thread::spawn(move || {
         if dropped.recv_timeout(limit) == Err(mpsc::RecvTimeoutError::Timeout) {
-            eprintln!("queue-focus: {error}");
-            std::process::exit(Status::Failed as i32);
+            let (said, heard) = mpsc::channel::<()>();
+            std::thread::spawn(move || {
+                crate::complain(error);
+                drop(said);
+            });
+            let _ = heard.recv_timeout(Duration::from_secs(1));
+            // SAFETY: it ends the process, and touches nothing of it.
+            unsafe { libc::_exit(Status::Failed as libc::c_int) };
         }
     });
     guard

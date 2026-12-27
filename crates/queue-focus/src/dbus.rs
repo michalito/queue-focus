@@ -88,13 +88,14 @@ pub fn export(
             let Some(app) = app.upgrade() else {
                 return inv.return_dbus_error(ERR_PERSISTENCE, "Queue Focus is stopping.");
             };
-            match Call::read(method, &params) {
-                Ok(call) => app.dispatch(call, inv),
-                Err(why) => inv.return_dbus_error(ERR_INVALID_ARGS, why),
-            }
+            app.dispatch(Call::read(method, &params), inv);
         })
         .build()
 }
+
+/// A call as it was read, or what is wrong with its arguments, to be answered
+/// once there is a queue to answer from.
+pub type ReadCall = Result<Call, &'static str>;
 
 /// A call of one of the interface's methods, its arguments read.
 #[derive(Debug, PartialEq)]
@@ -137,7 +138,7 @@ pub enum Call {
 impl Call {
     /// Read a call of `method`, or say what is wrong with it. GDBus has held
     /// the method and the types of `params` to the interface above already.
-    fn read(method: &str, params: &glib::Variant) -> Result<Call, &'static str> {
+    fn read(method: &str, params: &glib::Variant) -> ReadCall {
         fn args<T: glib::variant::FromVariant>(params: &glib::Variant) -> Result<T, &'static str> {
             params.get().ok_or("wrong arguments")
         }
@@ -281,7 +282,7 @@ impl Bus {
         self.emit("Stopping", None);
         // The process exits right after this; make sure the signal leaves the socket.
         if let Err(e) = self.conn.flush_sync(gio::Cancellable::NONE) {
-            eprintln!("queue-focus: flush before exit failed: {e}");
+            crate::complain(format!("flush before exit failed: {e}"));
         }
     }
 
@@ -308,7 +309,7 @@ impl Bus {
             return;
         }
         if let Err(e) = self.conn.emit_signal(None, PATH, IFACE, signal, args) {
-            eprintln!("queue-focus: emit {signal} failed: {e}");
+            crate::complain(format!("emit {signal} failed: {e}"));
         }
     }
 
@@ -318,9 +319,13 @@ impl Bus {
         &self,
         service: &SharedService,
         ui: &Rc<Ui>,
-        call: Call,
+        call: ReadCall,
         inv: gio::DBusMethodInvocation,
     ) {
+        let call = match call {
+            Ok(call) => call,
+            Err(why) => return inv.return_dbus_error(ERR_INVALID_ARGS, why),
+        };
         let return_json = |inv: gio::DBusMethodInvocation, json: String| {
             inv.return_value(Some(&(json,).to_variant()))
         };

@@ -346,6 +346,16 @@ expect_state 'any(t and t["title"] == "lost" for t in [s["current"], *s["side"],
 rmdir "$DATA/tasks.json"
 mv "$TEST_ROOT/tasks.json.saved" "$DATA/tasks.json"
 
+# ---- words that look like options ------------------------------------------------
+
+# A task's words arrive as they were given, whatever they look like.
+for words in 'a -- b' '-- --' '-- --help' '-- --wait=5 c' '--wait -- d -- e'; do
+  # shellcheck disable=SC2086 # each a word
+  expect_cli 0 'added #*' '' add $words
+done
+expect_state '[t["title"] for t in s["side"]][-5:]' "['a -- b', '--', '--help', '--wait=5 c', 'd -- e']"
+expect_cli 1 '' 'queue-focus: empty title' add --wait '#w'
+
 # ---- the reminder -----------------------------------------------------------------
 
 wait_for 75 "a flash is broadcast" signal_seen Flash
@@ -383,7 +393,7 @@ grep "$IFACE.DurabilityWarning " "$SIGNALS" | grep -q "the settings could not be
 python3 - "$DATA/tasks.json" <<'PY' || fail "the task file does not hold the queue"
 import json, sys
 stored = json.load(open(sys.argv[1]))
-titles = sorted(t["title"] for t in stored["tasks"])
+titles = sorted(t["title"] for t in stored["tasks"] if "--" not in t["title"])
 assert titles == ["beside it", "fix login", "from the cli", "not yet crash-safe", "ship it"], titles
 PY
 
@@ -493,6 +503,10 @@ start_service
 call GetState >/dev/null
 kill -s STOP "$service_pid"
 expect_cli 1 '' 'queue-focus: the running service did not stop' quit
+# Nor for whoever reads what it says, who may not be reading.
+status=0
+timeout 30 "$BIN" quit 2>/dev/full || status=$?
+[ "$status" -eq 1 ] || fail "quit that could not say why ended with $status, not 1"
 kill -s CONT "$service_pid"
 expect_cli 0 '' '' quit
 expect_stopped "a quit it could answer"
@@ -502,7 +516,7 @@ expect_stopped "a quit it could answer"
 # With a service file, as installed. The bus is told of it only here: above,
 # a call to a service that has stopped must not start one.
 mkdir "$TEST_ROOT/services"
-printf '[D-BUS Service]\nName=%s\nExec=%s service\n' "$NAME" "$BIN" \
+printf '[D-BUS Service]\nName=%s\nExec="%s" service\n' "$NAME" "$BIN" \
   >"$TEST_ROOT/services/$NAME.service"
 gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
   --method org.freedesktop.DBus.ReloadConfig >/dev/null
@@ -527,6 +541,9 @@ wait_for 5 "a service that could not start stops when asked to" quit_failed_star
 # It owns its name before it opens the queue, so whoever started it reaches it
 # before it knows that it cannot, and is told why rather than cut off.
 expect_error GetState org.queuefocus.Error.Persistence "could not read $DATA/tasks.json"
+wait_for 10 "the service that could not start has gone" service_gone
+# That comes before anything that is wrong with the call.
+expect_error Move org.queuefocus.Error.Persistence "could not read $DATA/tasks.json" 'uint64 1' 'bogus' 'int32 0'
 wait_for 10 "the service that could not start has gone" service_gone
 mv "$TEST_ROOT/tasks.json.saved" "$DATA/tasks.json"
 expect_cli 0 '' '' restart

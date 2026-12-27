@@ -653,7 +653,7 @@ The `Changed(json)` signal is emitted after a saved task change. The `SettingsCh
 
 The `Flash(json)` signal asks the shell extension to draw one flash. Its JSON carries `style`, `intensity`, `palette`, `title`, and `timer`. The service resolves all five, so a shell that has only just connected still draws the right thing. `style` is one of `wash`, `wash2`, `edges`, `edgesSoft`, `topbar`, and `topbarBeam`; `palette` is `blue` or `orange`.
 
-Invalid arguments use `org.queuefocus.Error.InvalidArgs`. Save failures use `org.queuefocus.Error.Persistence`. So does every call to a service that could not open the queue, which stays for a second to say why, or that is stopping: nothing was done.
+Invalid arguments use `org.queuefocus.Error.InvalidArgs`. Save failures use `org.queuefocus.Error.Persistence`. So does every call to a service that could not open the queue, which stays for a second to say why, or that is stopping: nothing was done. One that reaches it only as the process ends is answered by D-Bus itself, with `NoReply`.
 
 With sync on, `GetState` and `Changed` carry a `sync` object. Its `summary` is the line to show for sync, and `focus_available` says whether Now and its timer can change; controls that would change them should be disabled while it is false. A method that changes Now does not change it at once: it answers `org.queuefocus.Error.Pending` with `Sent, waiting for confirmation (<id>)`. That is not a failure, and the call must not be repeated. The `CommandSettled(json)` signal, and `sync.last_focus_settlement`, report the server's answer for that id; `SyncStatusChanged(json)` carries the `sync` object whenever it changes.
 

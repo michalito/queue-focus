@@ -23,12 +23,18 @@ fn main() -> glib::ExitCode {
         Ok(Command::Help) => print(cli::USAGE),
         Ok(Command::Version) => print(cli::VERSION),
         Ok(Command::Service) => app::serve(),
-        Ok(command) => client::run(&command, &words),
+        Ok(command) => client::run(&command),
         Err(error) => {
-            eprintln!("{error}");
+            complain(error);
             Status::Usage.into()
         }
     }
+}
+
+/// Say on stderr what went wrong, if anyone is there to hear it. A terminal
+/// that has closed is no reason to end, as `eprintln!` would by a panic.
+fn complain(what: impl std::fmt::Display) {
+    let _ = writeln!(std::io::stderr(), "queue-focus: {what}");
 }
 
 /// Whoever reads this may have read enough, and closed the pipe.

@@ -62,6 +62,11 @@ pub enum Status {
     /// the service gone mid-wait ends a command with that, which says nothing
     /// of what the server decided.
     Refused = 4,
+    /// Between the service and a command that waits, which ends with `Failed`
+    /// for it: the change was refused here, and nothing was sent. GApplication
+    /// has `Failed` for an answer that was lost with the service, which leaves
+    /// open what became of the change.
+    Unsent = 5,
 }
 
 impl From<Status> for glib::ExitCode {
@@ -96,6 +101,32 @@ pub enum Command {
 }
 
 impl Command {
+    /// The words that ask for this command, as `parse` reads them. A task is
+    /// one word, and marked as no option: GApplication takes a `--` between
+    /// two words for one that ends its own options, and drops it.
+    pub fn words(&self) -> Vec<String> {
+        let (name, wait, text) = match self {
+            Command::Toggle => ("toggle", None, None),
+            Command::Show(page) => (page.name(), None, None),
+            Command::Hide => ("hide", None, None),
+            Command::QuickAdd => ("add", None, None),
+            Command::Add { text, wait } => ("add", *wait, Some(text)),
+            Command::Done { wait } => ("done", *wait, None),
+            Command::Status => ("status", None, None),
+            Command::Service => ("service", None, None),
+            Command::Restart => ("restart", None, None),
+            Command::Quit => ("quit", None, None),
+            Command::Version => ("version", None, None),
+            Command::Help => ("help", None, None),
+        };
+        let mut words = vec![name.to_string()];
+        words.extend(wait.map(|secs| format!("--wait={secs}")));
+        if let Some(text) = text {
+            words.extend(["--".to_string(), text.clone()]);
+        }
+        words
+    }
+
     /// Whether the command stays for the sync server's answer.
     pub fn waits(&self) -> bool {
         matches!(
@@ -111,11 +142,7 @@ pub struct UsageError(String);
 
 impl fmt::Display for UsageError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "queue-focus: {}\nRun `queue-focus help` for the commands.",
-            self.0
-        )
+        write!(f, "{}\nRun `queue-focus help` for the commands.", self.0)
     }
 }
 
@@ -214,6 +241,19 @@ mod tests {
         }
     }
 
+    /// The words a command is sent on with ask for that command, also where
+    /// GApplication has dropped their `--`, which it does before a word that
+    /// looks like no option.
+    fn assert_said_again(command: &Command) {
+        let words = command.words();
+        let words: Vec<&str> = words.iter().map(String::as_str).collect();
+        assert_eq!(read(&words).as_ref(), Ok(command), "{words:?}");
+        if words.last().is_some_and(|last| !last.starts_with('-')) {
+            let kept: Vec<&str> = words.into_iter().filter(|word| *word != "--").collect();
+            assert_eq!(read(&kept).as_ref(), Ok(command), "{kept:?}");
+        }
+    }
+
     #[test]
     fn every_command_has_its_words() {
         assert_eq!(read(&[]), Ok(Command::Toggle));
@@ -237,6 +277,7 @@ mod tests {
             ("--help", Command::Help),
         ] {
             assert_eq!(read(&[word]), Ok(command.clone()), "{word}");
+            assert_said_again(&command);
             assert_eq!(read(&[word, "--help"]), Ok(Command::Help), "{word} --help");
             assert_eq!(read(&[word, "-h"]), Ok(Command::Help), "{word} -h");
             if !word.starts_with('-') {
@@ -291,6 +332,19 @@ mod tests {
         assert_eq!(read(&["add", "a", "--wait"]), Ok(add("a --wait", None)));
         assert_eq!(read(&["add", "a", "--", "b"]), Ok(add("a -- b", None)));
         assert_eq!(read(&["add", "--waiting"]), Ok(add("--waiting", None)));
+        for text in [
+            "a",
+            "a -- b",
+            "--",
+            "--wait",
+            "--wait=5 a",
+            "-h",
+            "--help",
+            " a ",
+        ] {
+            assert_said_again(&add(text, None));
+            assert_said_again(&add(text, Some(5)));
+        }
         for nothing in [&["add", ""][..], &["add", " ", " "], &["add", "--"]] {
             assert_eq!(read(nothing), Ok(Command::QuickAdd), "{nothing:?}");
         }
@@ -322,6 +376,7 @@ mod tests {
             );
         }
         assert_eq!(refused(&["add", "--wait"]), "nothing to add, to wait for");
+        assert_said_again(&Command::Done { wait: Some(5) });
         assert!(read(&["done", "--wait"]).unwrap().waits());
         assert!(read(&["add", "--wait", "a"]).unwrap().waits());
         assert!(!read(&["done"]).unwrap().waits());
