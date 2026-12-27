@@ -152,7 +152,11 @@ expect_cli 0 '' '' hide
 expect_cli 0 '' '' quit
 expect_cli 2 '' 'queue-focus: unknown command: bogus*' bogus
 expect_cli 2 '' 'queue-focus: `done` does not take: 3*' done 3
-expect_cli 2 '' 'queue-focus: not UTF-8: *' add $'caf\xe9'
+# Not through `timeout`: the one Ubuntu 26.04 has takes no such word itself.
+status=0
+"$BIN" add $'caf\xe9' 2>"$TEST_ROOT/err" || status=$?
+[ "$status" -eq 2 ] && grep -q '^queue-focus: not UTF-8: ' "$TEST_ROOT/err" ||
+  fail "a word that is not UTF-8: status $status, $(cat "$TEST_ROOT/err")"
 service_running && fail "a command that needs no service started one"
 [ ! -e "$DATA" ] || fail "a command that needs no service made the data directory"
 # Without a session bus there is no service to reach, and a command does not
