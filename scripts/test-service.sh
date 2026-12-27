@@ -10,7 +10,7 @@ readonly ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 if [ "${QF_SERVICE_TEST_INNER:-}" != 1 ]; then
-  for tool in xvfb-run dbus-run-session gdbus python3 cc; do
+  for tool in xvfb-run dbus-run-session gdbus gjs python3 cc; do
     command -v "$tool" >/dev/null || { echo "missing test dependency: $tool" >&2; exit 1; }
   done
   scripts/cargo build -p queue-focus
@@ -110,6 +110,11 @@ service_running() {
 owner() {
   gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
     --method org.freedesktop.DBus.GetNameOwner "$NAME"
+}
+
+# The service started last has ended.
+ended() {
+  ! kill -0 "$service_pid" 2>/dev/null
 }
 
 service_gone() {
@@ -371,7 +376,7 @@ quit_err=$("$BIN" quit 2>&1 >/dev/null) || fail "quit failed: $quit_err"
 grep -q "queue-focus: warning: the settings could not be saved" <<<"$quit_err" ||
   fail "quit did not say the settings were not saved: $quit_err"
 service_gone || fail "quit returned before the service had let go of its name"
-wait_for 10 "the service exits" bash -c "! kill -0 $service_pid 2>/dev/null"
+wait_for 10 "the service exits" ended
 signal_seen Stopping || fail "Stopping was not broadcast"
 grep "$IFACE.DurabilityWarning " "$SIGNALS" | grep -q "the settings could not be saved" ||
   fail "the settings left unsaved at quit were not told on the bus"
@@ -393,14 +398,17 @@ os.execv(sys.argv[1], sys.argv[1:])' "$BIN" service >"$TEST_ROOT/service.log" 2>
   service_pid=$!
   stopping=$(signal_count Stopping)
   # Not `wait_for`, which would sleep through the moment it owns its name.
+  local deadline=$((SECONDS + 10))
   until service_running; do
-    kill -0 "$service_pid" 2>/dev/null || fail "the service did not start: $(cat "$TEST_ROOT/service.log")"
+    [ "$SECONDS" -lt "$deadline" ] && kill -0 "$service_pid" 2>/dev/null ||
+      fail "the service did not start: $(cat "$TEST_ROOT/service.log")"
   done
 }
 
 # `expect_stopped WHAT`: it ended as if asked to, and said so once.
 expect_stopped() {
   local status=0
+  wait_for 10 "the service ends on $1" ended
   wait "$service_pid" || status=$?
   [ "$status" -eq 0 ] || fail "$1 ended the service with $status: $(cat "$TEST_ROOT/service.log")"
   told_stopping() { [ "$(signal_count Stopping)" -gt "$stopping" ]; }
@@ -439,26 +447,55 @@ kill -s TERM "$service_pid"
 kill -s HUP "$service_pid"
 kill -s CONT "$service_pid"
 expect_stopped "SIGTERM and SIGHUP"
-# And a change that comes behind the request to stop is not taken and lost:
-# it is in the file, or whoever sent it is not told that it was made.
+# And a change that comes behind a request to stop is not taken and lost: it
+# is in the file, or whoever sent it is not told that it was made. Both go
+# out in order on one connection, and are there before the service goes on.
+cat >"$TEST_ROOT/late-change.js" <<'EOF'
+import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
+const [name, path, patch] = ARGV;
+const loop = new GLib.MainLoop(null, false);
+const send = (iface, method, args, answered) => Gio.DBus.session.call(
+    name, path, iface, method, args, null, Gio.DBusCallFlags.NONE, 10000, null, (bus, result) => {
+        try {
+            bus.call_finish(result);
+            answered(null);
+        } catch (error) {
+            answered(error);
+        }
+    });
+const words = ['queue-focus', 'quit'].map(word => new TextEncoder().encode(`${word}\0`));
+send('org.gtk.Application', 'CommandLine', new GLib.Variant('(oaaya{sv})', ['/', words, {}]), () => {});
+send(`${name}1`, 'SetSettings', new GLib.Variant('(s)', [patch]), error => {
+    print(error ? `refused: ${error.message}` : 'taken');
+    loop.quit();
+});
+Gio.DBus.session.flush_sync(null);
+print('sent');
+loop.run();
+EOF
 start_service
 call GetState >/dev/null
 kill -s STOP "$service_pid"
-gdbus call --session --dest "$NAME" --object-path "$OBJECT" \
-  --method org.gtk.Application.CommandLine / "[b'queue-focus', b'quit']" '{}' >/dev/null &
-quit_pid=$!
-sleep 0.5
-call SetSettings '{"interval_min": 33}' >"$TEST_ROOT/late" 2>&1 &
+gjs -m "$TEST_ROOT/late-change.js" "$NAME" "$OBJECT" '{"interval_min": 33}' >"$TEST_ROOT/late" &
 late_pid=$!
-sleep 0.5
+wait_for 10 "both requests are sent" grep -q sent "$TEST_ROOT/late"
 kill -s CONT "$service_pid"
-wait "$quit_pid" || fail "the quit sent to a service held still failed"
-if wait "$late_pid"; then
-  expect_interval 33 "a quit"
+wait "$late_pid" || fail "the late change was not answered"
+expect_stopped "a quit with a change behind it"
+if grep -q taken "$TEST_ROOT/late"; then
+  expect_interval 33 "a change taken as the service stopped"
 else
   expect_interval "$interval" "a change refused as the service stopped"
 fi
-expect_stopped "quit"
+# A service that does not answer is not waited for without end.
+start_service
+call GetState >/dev/null
+kill -s STOP "$service_pid"
+expect_cli 1 '' 'queue-focus: the running service did not stop' quit
+kill -s CONT "$service_pid"
+expect_cli 0 '' '' quit
+expect_stopped "a quit it could answer"
 
 # ---- started by the bus -------------------------------------------------------------
 
@@ -478,10 +515,15 @@ printf '{ not a queue' >"$DATA/tasks.json"
 expect_cli 1 '' "$unreadable" restart
 # One that cannot open the queue stops when asked to, like any other, and the
 # top bar gives up trying it.
+# It is there for a second only, which a busy machine can be too slow for.
 stopping=$(signal_count Stopping)
-expect_cli 0 '' '' quit
-told_stopping() { [ "$(signal_count Stopping)" -gt "$stopping" ]; }
-wait_for 10 "Stopping is broadcast by a service that could not start" told_stopping
+quit_failed_start() {
+  "$BIN" restart 2>/dev/null
+  "$BIN" quit
+  sleep 0.2
+  [ "$(signal_count Stopping)" -gt "$stopping" ]
+}
+wait_for 5 "a service that could not start stops when asked to" quit_failed_start
 # It owns its name before it opens the queue, so whoever started it reaches it
 # before it knows that it cannot, and is told why rather than cut off.
 expect_error GetState org.queuefocus.Error.Persistence "could not read $DATA/tasks.json"

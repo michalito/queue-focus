@@ -11,12 +11,16 @@ use crate::{dbus, APP_ID};
 use gtk::prelude::*;
 use gtk::{gio, glib};
 use std::ffi::OsString;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 /// How long a service may take to start, and then to open its queue.
 const START_WAIT: Duration = Duration::from_secs(25);
-/// How long one that was told to quit may take to let go of its name.
-const STOP_WAIT: Duration = Duration::from_secs(5);
+/// How long one may take to quit, from when it is told to until it has let go
+/// of its name.
+const STOP_WAIT: Duration = Duration::from_secs(10);
+/// How often the bus is asked who has the name, while that is waited for.
+const POLL: Duration = Duration::from_millis(50);
 
 /// The service threw its output away, started from here or by the bus.
 const SEE_WHY: &str = "run `queue-focus service` to see why";
@@ -41,57 +45,70 @@ impl Session {
     }
 
     fn run(&self, command: &Command, words: &[OsString]) -> Result<glib::ExitCode, String> {
-        let running = self.owner()?;
-        match (command, running) {
+        match (command, self.owner()?) {
             // Nothing to hide or to stop, and nothing to start for it.
-            (Command::Hide | Command::Quit, None) => {}
-            (Command::Quit, Some(owner)) => self.stop(&owner)?,
+            (Command::Hide | Command::Quit, None) => Ok(Status::Done.into()),
+            (Command::Quit, Some(owner)) => self.stop(&owner),
             (Command::Restart, running) => {
+                // However it went, it is gone, which is what was wanted.
                 if let Some(owner) = running {
                     self.stop(&owner)?;
                 }
-                self.ready_service()?;
+                self.await_service()?;
+                Ok(Status::Done.into())
             }
-            _ => return self.send(command, words),
+            _ => {
+                self.await_service()?;
+                let (code, lost) = self.forward(words)?;
+                if lost && command.waits() {
+                    eprintln!(
+                        "queue-focus: the service stopped before the server answered; the change it sent may still be applied"
+                    );
+                    return Ok(Status::Pending.into());
+                }
+                Ok(code)
+            }
         }
-        Ok(Status::Done.into())
     }
 
-    fn send(&self, command: &Command, words: &[OsString]) -> Result<glib::ExitCode, String> {
-        let owner = self.ready_service()?;
-        let code = forward(words);
-        // Every answer the service gives a command that waits is a status of
-        // its own. `Failed` is a change refused before it was sent, by a
-        // service still there, or an answer lost with the service: the change
-        // it sent may still be applied, and that is what `Pending` says.
-        if command.waits()
-            && code == Status::Failed.into()
-            && self.owner()?.as_ref() != Some(&owner)
-        {
-            eprintln!(
-                "queue-focus: the service stopped before the server answered; the change it sent may still be applied"
-            );
-            return Ok(Status::Pending.into());
+    /// Have the service run `words` as its command line: what its exit status
+    /// is, and whether that is only an answer lost with the service. An error
+    /// is a command that was not sent.
+    fn forward(&self, words: &[OsString]) -> Result<(glib::ExitCode, bool), String> {
+        // A launcher does not become the service where there is none: it fails.
+        let app = gtk::Application::new(
+            Some(APP_ID),
+            gio::ApplicationFlags::HANDLES_COMMAND_LINE | gio::ApplicationFlags::IS_LAUNCHER,
+        );
+        app.register(gio::Cancellable::NONE)
+            .map_err(|error| format!("the service cannot be reached: {}", error.message()))?;
+        let taker = self.owner()?;
+        // Read as a command before, so they are text.
+        let words = words.iter().map(|word| word.to_string_lossy());
+        let line: Vec<_> = std::iter::once("queue-focus".into()).chain(words).collect();
+        let code = app.run_with_args(&line);
+        // `Failed` is the service's own answer while it is still there. From
+        // one that has gone it is GApplication's, for want of any.
+        let lost = code == Status::Failed.into() && self.owner()? != taker;
+        Ok((code, lost))
+    }
+
+    /// Stop the service that is `owner`, and wait until it has let go of its
+    /// name. It says that it was asked to, so the top-bar extension leaves
+    /// starting it again to whoever wants it.
+    fn stop(&self, owner: &str) -> Result<glib::ExitCode, String> {
+        let _limit = give_up_after(STOP_WAIT, "the running service did not stop");
+        let (code, _) = self.forward(&["quit".into()])?;
+        while self.owner()?.as_deref() == Some(owner) {
+            std::thread::sleep(POLL);
         }
         Ok(code)
     }
 
-    /// Stop the service that is `owner`. It says that it was asked to, so the
-    /// top-bar extension leaves starting it again to whoever wants it.
-    fn stop(&self, owner: &str) -> Result<(), String> {
-        forward(&["quit".into()]);
-        let gone = || Ok(self.owner()?.as_deref() != Some(owner));
-        match within(STOP_WAIT, gone)? {
-            true => Ok(()),
-            false => Err("the running service did not stop".into()),
-        }
-    }
-
-    /// The process that serves the queue, once it has opened it, started now
-    /// if there is none. A service owns its bus name before it opens the
-    /// queue: asked for the queue, it answers once it has, or says why it
-    /// cannot.
-    fn ready_service(&self) -> Result<String, String> {
+    /// Wait for a service that has opened the queue, started now if there is
+    /// none. A service owns its bus name before it opens the queue: asked for
+    /// the queue, it answers once it has, or says why it cannot.
+    fn await_service(&self) -> Result<(), String> {
         if self.owner()?.is_none() {
             self.start()
                 .map_err(|error| format!("the service could not be started: {error}"))?;
@@ -122,7 +139,7 @@ impl Session {
                     error.message().to_string()
                 })
             })?;
-        Ok(owner)
+        Ok(())
     }
 
     /// Start a service, and wait until it owns its name. The bus starts the
@@ -137,17 +154,20 @@ impl Session {
             return Err(format!("{}; {SEE_WHY}", error.message()));
         }
         let mut service = spawn_service().map_err(|error| error.to_string())?;
-        // One that ends without the name has failed; or another came first,
-        // and has it.
-        let settled = || {
+        let deadline = Instant::now() + START_WAIT;
+        while Instant::now() < deadline {
+            // One that ends without the name has failed; or another came
+            // first, and has it.
             let ended = service.try_wait().map_err(|error| error.to_string())?;
-            Ok(self.owner()?.is_some() || ended.is_some())
-        };
-        within(START_WAIT, settled)?;
-        match self.owner()? {
-            Some(_) => Ok(()),
-            None => Err(format!("it stopped as it started; {SEE_WHY}")),
+            if self.owner()?.is_some() {
+                return Ok(());
+            }
+            if ended.is_some() {
+                break;
+            }
+            std::thread::sleep(POLL);
         }
+        Err(format!("it stopped as it started; {SEE_WHY}"))
     }
 
     /// Who owns the service's bus name: another process each time it starts.
@@ -174,31 +194,31 @@ impl Session {
     }
 }
 
-/// Have the service run `words` as its command line. A launcher does not
-/// become the service where there is none: it fails.
-fn forward(words: &[OsString]) -> glib::ExitCode {
-    let app = gtk::Application::new(
-        Some(APP_ID),
-        gio::ApplicationFlags::HANDLES_COMMAND_LINE | gio::ApplicationFlags::IS_LAUNCHER,
-    );
-    // Read once as a command, so they are text.
-    let words = words.iter().map(|word| word.to_string_lossy());
-    let line: Vec<_> = std::iter::once("queue-focus".into()).chain(words).collect();
-    app.run_with_args(&line)
-}
-
-/// This program as the service, in a process group of its own, so that
-/// Ctrl+C in the terminal it was started from is not for it.
+/// This program as the service, on its own: in a process group that Ctrl+C in
+/// the terminal does not reach, and without the files this one was handed. A
+/// lock held on one would be held for as long as the service runs.
 fn spawn_service() -> std::io::Result<std::process::Child> {
     use std::os::unix::process::CommandExt;
-    use std::process::Stdio;
-    std::process::Command::new(std::env::current_exe()?)
+    use std::process::{Command, Stdio};
+    let mut service = Command::new(std::env::current_exe()?);
+    service
         .arg("service")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()
+        .process_group(0);
+    // SAFETY: between fork and exec, a system call and nothing else. It marks
+    // the files to be closed by exec rather than closing them, as one is how
+    // the standard library hears that exec failed.
+    // Where the kernel does not know it, they are left as they were.
+    unsafe {
+        service.pre_exec(|| {
+            let how = libc::CLOSE_RANGE_CLOEXEC as libc::c_int;
+            libc::close_range(3, libc::c_uint::MAX, how);
+            Ok(())
+        });
+    }
+    service.spawn()
 }
 
 fn timed_out(error: &glib::Error) -> bool {
@@ -207,16 +227,16 @@ fn timed_out(error: &glib::Error) -> bool {
         || error.matches(gio::DBusError::TimedOut)
 }
 
-/// Whether `done` came true within `limit`, asked every 50 ms.
-fn within(limit: Duration, mut done: impl FnMut() -> Result<bool, String>) -> Result<bool, String> {
-    let deadline = Instant::now() + limit;
-    loop {
-        if done()? {
-            return Ok(true);
+/// End this process with `error`, unless what is returned is dropped within
+/// `limit`. GApplication waits for an answer as long as it takes, on a loop of
+/// its own that nothing else can end.
+fn give_up_after(limit: Duration, error: &'static str) -> mpsc::Sender<()> {
+    let (guard, dropped) = mpsc::channel();
+    std::thread::spawn(move || {
+        if dropped.recv_timeout(limit) == Err(mpsc::RecvTimeoutError::Timeout) {
+            eprintln!("queue-focus: {error}");
+            std::process::exit(Status::Failed as i32);
         }
-        if Instant::now() >= deadline {
-            return Ok(false);
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    });
+    guard
 }

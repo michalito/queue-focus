@@ -133,15 +133,14 @@ pub fn parse(words: &[OsString]) -> Result<Command, UsageError> {
     let Some((&name, rest)) = words.split_first() else {
         return Ok(Command::Toggle);
     };
-    if let Some(&"-h" | &"--help") = rest.first() {
-        return Ok(Command::Help);
-    }
+    let help = matches!(rest.first(), Some(&"-h" | &"--help"));
     let (command, rest) = match name {
-        "add" => return add(rest),
+        "add" if !help => return add(rest),
         "done" => {
-            let (wait, rest) = options(rest)?;
+            let (wait, rest) = wait_option(rest)?;
             (Command::Done { wait }, rest)
         }
+        "add" => (Command::Help, rest),
         "toggle" => (Command::Toggle, rest),
         "queue" | "show" => (Command::Show(Page::Queue), rest),
         "board" => (Command::Show(Page::Board), rest),
@@ -157,13 +156,17 @@ pub fn parse(words: &[OsString]) -> Result<Command, UsageError> {
     };
     match rest.first() {
         None => Ok(command),
+        // Whatever the command, and whatever else is asked of it.
+        Some(_) if help => Ok(Command::Help),
         Some(word) => Err(UsageError(format!("`{name}` does not take: {word}"))),
     }
 }
 
-/// `add`: the task's words may come as one argument or as several.
+/// `add`: the task's words may come as one argument or as several, and past a
+/// `--` they are the task's whatever they look like.
 fn add(words: &[&str]) -> Result<Command, UsageError> {
-    let (wait, words) = options(words)?;
+    let (wait, words) = wait_option(words)?;
+    let words = words.strip_prefix(&["--"]).unwrap_or(words);
     let text = words.join(" ");
     match (text.trim().is_empty(), wait) {
         (false, wait) => Ok(Command::Add { text, wait }),
@@ -173,23 +176,19 @@ fn add(words: &[&str]) -> Result<Command, UsageError> {
 }
 
 /// `--wait` or `--wait=SECS` at the head of `words`: how long to wait for the
-/// server's answer, if at all, and the words after it, past a `--` that ends
-/// the options.
-fn options<'a>(words: &'a [&'a str]) -> Result<(Option<u32>, &'a [&'a str]), UsageError> {
-    let wait = match words.first() {
-        Some(&"--wait") => Some(WAIT_SECS),
-        Some(flag) => match flag.strip_prefix("--wait=").map(str::parse::<u32>) {
-            Some(Ok(secs)) if secs > 0 => Some(secs),
-            Some(_) => return Err(UsageError(format!("not a number of seconds: {flag}"))),
-            None => None,
-        },
-        None => None,
+/// server's answer, if at all, and the words after it.
+fn wait_option<'a>(words: &'a [&'a str]) -> Result<(Option<u32>, &'a [&'a str]), UsageError> {
+    let Some((&first, rest)) = words.split_first() else {
+        return Ok((None, words));
     };
-    let rest = &words[usize::from(wait.is_some())..];
-    Ok(match rest.split_first() {
-        Some((&"--", rest)) => (wait, rest),
-        _ => (wait, rest),
-    })
+    if first == "--wait" {
+        return Ok((Some(WAIT_SECS), rest));
+    }
+    match first.strip_prefix("--wait=").map(str::parse) {
+        None => Ok((None, words)),
+        Some(Ok(secs)) if secs > 0 => Ok((Some(secs), rest)),
+        Some(_) => Err(UsageError(format!("not a number of seconds: {first}"))),
+    }
 }
 
 #[cfg(test)]
@@ -250,7 +249,9 @@ mod tests {
                 );
             }
         }
+        assert_eq!(read(&["done", "--help", "3"]), Ok(Command::Help));
         assert_eq!(refused(&["bogus"]), "unknown command: bogus");
+        assert_eq!(refused(&["bogus", "--help"]), "unknown command: bogus");
         assert_eq!(refused(&[""]), "unknown command: ");
     }
 
@@ -261,6 +262,9 @@ mod tests {
         assert_eq!(refused(&["done", "3"]), "`done` does not take: 3");
         assert_eq!(refused(&["done", "--wiat"]), "`done` does not take: --wiat");
         assert_eq!(refused(&["done", "--wait", "3"]), "`done` does not take: 3");
+        // Only a task can look like an option.
+        assert_eq!(refused(&["done", "--"]), "`done` does not take: --");
+        assert_eq!(refused(&["done", "3", "--help"]), "`done` does not take: 3");
         for word in [
             "toggle", "show", "board", "settings", "hide", "status", "service", "restart", "quit",
             "version", "help",
