@@ -176,16 +176,6 @@ for command in status restart 'add lost' 'done --wait'; do
   expect_cli 1 '' "$unreadable" $command
   wait_for 10 "the service that command started has gone" service_gone
 done
-# It owns its name before it opens the queue, so a client can reach it before
-# it knows that it cannot: whoever asks meanwhile is told why, not cut off.
-"$BIN" service 2>/dev/null &
-service_pid=$!
-wait_for 10 "the service that cannot start owns its name" service_running
-expect_error GetState org.queuefocus.Error.Persistence "could not read $DATA/tasks.json"
-status=0
-wait "$service_pid" || status=$?
-[ "$status" -eq 1 ] || fail "a service that could not start exited $status, not 1"
-wait_for 10 "it lets go of its name" service_gone
 rm "$DATA/tasks.json"
 
 # ---- start it, with a settings file it cannot read ---------------------------
@@ -394,6 +384,35 @@ PY
 
 # ---- stopped by a signal ----------------------------------------------------------
 
+# Start the service as something a signal can stop: a script's background jobs
+# ignore SIGINT.
+start_service() {
+  python3 -c 'import os, signal, sys
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+os.execv(sys.argv[1], sys.argv[1:])' "$BIN" service >"$TEST_ROOT/service.log" 2>&1 &
+  service_pid=$!
+  stopping=$(signal_count Stopping)
+  # Not `wait_for`, which would sleep through the moment it owns its name.
+  until service_running; do
+    kill -0 "$service_pid" 2>/dev/null || fail "the service did not start: $(cat "$TEST_ROOT/service.log")"
+  done
+}
+
+# `expect_stopped WHAT`: it ended as if asked to, and said so once.
+expect_stopped() {
+  local status=0
+  wait "$service_pid" || status=$?
+  [ "$status" -eq 0 ] || fail "$1 ended the service with $status: $(cat "$TEST_ROOT/service.log")"
+  told_stopping() { [ "$(signal_count Stopping)" -gt "$stopping" ]; }
+  wait_for 10 "Stopping is broadcast on $1" told_stopping
+  [ "$(signal_count Stopping)" -eq $((stopping + 1)) ] || fail "$1 stopped the service twice"
+}
+
+expect_interval() {
+  python3 -c 'import json, sys; sys.exit(json.load(open(sys.argv[1]))["interval_min"] != int(sys.argv[2]))' \
+    "$DATA/settings.json" "$1" || fail "$2: the interval is not $1: $(cat "$DATA/settings.json")"
+}
+
 # A signal to end is a request to stop, as `quit` is: what the settings
 # writer had not written yet is written, and the top bar is told not to take
 # it for a crash.
@@ -401,24 +420,45 @@ rmdir "$DATA/settings.json"
 interval=20
 for signal in TERM INT HUP; do
   interval=$((interval + 1))
-  # Made to take SIGINT, which a script's background jobs ignore.
-  python3 -c 'import os, signal, sys
-signal.signal(signal.SIGINT, signal.SIG_DFL)
-os.execv(sys.argv[1], sys.argv[1:])' "$BIN" service >"$TEST_ROOT/service.log" 2>&1 &
-  service_pid=$!
-  wait_for 10 "the service owns its name again" service_running
-  call GetState >/dev/null
-  stopping=$(signal_count Stopping)
+  start_service
   call SetSettings "{\"interval_min\": $interval}" >/dev/null
   kill -s "$signal" "$service_pid"
-  status=0
-  wait "$service_pid" || status=$?
-  [ "$status" -eq 0 ] || fail "SIG$signal ended the service with $status: $(cat "$TEST_ROOT/service.log")"
-  python3 -c 'import json, sys; sys.exit(json.load(open(sys.argv[1]))["interval_min"] != int(sys.argv[2]))' \
-    "$DATA/settings.json" "$interval" || fail "SIG$signal lost a settings change"
-  stopped() { [ "$(signal_count Stopping)" -gt "$stopping" ]; }
-  wait_for 10 "Stopping is broadcast on SIG$signal" stopped
+  expect_stopped "SIG$signal"
+  expect_interval "$interval" "SIG$signal"
 done
+# From the moment it owns its name, open queue or not.
+start_service
+kill -s TERM "$service_pid"
+expect_stopped "SIGTERM at the start"
+# Held still, so that all of it is there at once when it goes on: two signals
+# stop it once.
+start_service
+call GetState >/dev/null
+kill -s STOP "$service_pid"
+kill -s TERM "$service_pid"
+kill -s HUP "$service_pid"
+kill -s CONT "$service_pid"
+expect_stopped "SIGTERM and SIGHUP"
+# And a change that comes behind the request to stop is not taken and lost:
+# it is in the file, or whoever sent it is not told that it was made.
+start_service
+call GetState >/dev/null
+kill -s STOP "$service_pid"
+gdbus call --session --dest "$NAME" --object-path "$OBJECT" \
+  --method org.gtk.Application.CommandLine / "[b'queue-focus', b'quit']" '{}' >/dev/null &
+quit_pid=$!
+sleep 0.5
+call SetSettings '{"interval_min": 33}' >"$TEST_ROOT/late" 2>&1 &
+late_pid=$!
+sleep 0.5
+kill -s CONT "$service_pid"
+wait "$quit_pid" || fail "the quit sent to a service held still failed"
+if wait "$late_pid"; then
+  expect_interval 33 "a quit"
+else
+  expect_interval "$interval" "a change refused as the service stopped"
+fi
+expect_stopped "quit"
 
 # ---- started by the bus -------------------------------------------------------------
 
@@ -436,6 +476,15 @@ expect_cli 0 '' '' restart
 mv "$DATA/tasks.json" "$TEST_ROOT/tasks.json.saved"
 printf '{ not a queue' >"$DATA/tasks.json"
 expect_cli 1 '' "$unreadable" restart
+# One that cannot open the queue stops when asked to, like any other, and the
+# top bar gives up trying it.
+stopping=$(signal_count Stopping)
+expect_cli 0 '' '' quit
+told_stopping() { [ "$(signal_count Stopping)" -gt "$stopping" ]; }
+wait_for 10 "Stopping is broadcast by a service that could not start" told_stopping
+# It owns its name before it opens the queue, so whoever started it reaches it
+# before it knows that it cannot, and is told why rather than cut off.
+expect_error GetState org.queuefocus.Error.Persistence "could not read $DATA/tasks.json"
 wait_for 10 "the service that could not start has gone" service_gone
 mv "$TEST_ROOT/tasks.json.saved" "$DATA/tasks.json"
 expect_cli 0 '' '' restart

@@ -11,7 +11,7 @@ use qf_core::{EngineError, Submitted};
 
 /// Run the command on `line`. One that waits for the sync server keeps its
 /// line open: the status returned stands until the answer replaces it.
-pub fn run(app: &QfApplication, open: &Open, line: &gio::ApplicationCommandLine) -> Status {
+pub fn run(app: &QfApplication, line: &gio::ApplicationCommandLine) -> Status {
     let words = line.arguments();
     let command = match cli::parse(words.get(1..).unwrap_or_default()) {
         Ok(command) => command,
@@ -20,44 +20,46 @@ pub fn run(app: &QfApplication, open: &Open, line: &gio::ApplicationCommandLine)
             return Status::Usage;
         }
     };
-    let Open { service, ui, .. } = open;
-    match command {
-        Command::Toggle => ui.toggle(),
-        Command::Show(page) => ui.show(page),
-        Command::Hide => ui.hide(),
-        Command::QuickAdd => ui.quick_add_dialog(),
-        Command::Add { text, wait } => {
-            let result = service.request(|engine| engine.add(&text, None));
-            let added = |id| format!("added #{id}\n");
-            return answer(open, line, wait, result, added, "added to Now\n".into());
+    match (command, app.opened()) {
+        // Whoever sends `restart` starts the service again.
+        (Command::Quit | Command::Restart, _) => {
+            if let Some(problem) = app.stop() {
+                line.printerr_literal(&format!("queue-focus: warning: {problem}\n"));
+            }
         }
-        Command::Done { wait } => {
+        // The service's own, which has said itself what became of it.
+        (Command::Service, _) if !line.is_remote() => {}
+        (_, Err(why)) => {
+            line.printerr_literal(&format!("queue-focus: {why}\n"));
+            return Status::Failed;
+        }
+        (Command::Service, Ok(_)) => line.print_literal("the service is already running\n"),
+        (Command::Toggle, Ok(open)) => open.ui.toggle(),
+        (Command::Show(page), Ok(open)) => open.ui.show(page),
+        (Command::Hide, Ok(open)) => open.ui.hide(),
+        (Command::QuickAdd, Ok(open)) => open.ui.quick_add_dialog(),
+        (Command::Add { text, wait }, Ok(open)) => {
+            let result = open.service.request(|engine| engine.add(&text, None));
+            let added = |id| format!("added #{id}\n");
+            return answer(&open, line, wait, result, added, "added to Now\n".into());
+        }
+        (Command::Done { wait }, Ok(open)) => {
             // The task, as it was when sent: by the server's answer it is gone.
-            let title = service.store().current().map(|t| t.title.clone());
-            let result = service.complete_current();
+            let title = open.service.store().current().map(|t| t.title.clone());
+            let result = open.service.complete_current();
             let done = |title: &str| format!("done: {title}\n");
             let completed = |task: Option<qf_core::Task>| match task {
                 Some(task) => done(&task.title),
                 None => "nothing in Now\n".into(),
             };
             let confirmed = done(&title.unwrap_or_default());
-            return answer(open, line, wait, result, completed, confirmed);
+            return answer(&open, line, wait, result, completed, confirmed);
         }
-        Command::Status => line.print_literal(&format!("{}\n", service.engine().state_json())),
-        // The service's own, or one more, which finds it here.
-        Command::Service => {
-            if line.is_remote() {
-                line.print_literal("the service is already running\n");
-            }
+        (Command::Status, Ok(open)) => {
+            line.print_literal(&format!("{}\n", open.service.engine().state_json()));
         }
-        // Whoever sends `restart` starts the service again.
-        Command::Quit | Command::Restart => {
-            if let Some(problem) = app.stop() {
-                line.printerr_literal(&format!("queue-focus: warning: {problem}\n"));
-            }
-        }
-        Command::Version => line.print_literal(cli::VERSION),
-        Command::Help => line.print_literal(cli::USAGE),
+        (Command::Version, Ok(_)) => line.print_literal(cli::VERSION),
+        (Command::Help, Ok(_)) => line.print_literal(cli::USAGE),
     }
     Status::Done
 }
