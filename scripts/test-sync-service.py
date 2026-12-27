@@ -379,7 +379,7 @@ with tempfile.TemporaryDirectory(prefix="qf-sync-native-") as temporary:
         assert added.returncode == 0, (added.returncode, added.stdout, added.stderr)
         assert any(t["title"] == "--waiting" for t in state(b)["next"]), "a title that looks like an option"
         nothing = cli(b, "add", "--wait")
-        assert (nothing.returncode, nothing.stderr) == (1, "nothing to add\n"), (nothing.returncode, nothing.stderr)
+        assert nothing.returncode == 2 and "nothing to add" in nothing.stderr, (nothing.returncode, nothing.stderr)
         print("native sync integration passed: two primary services, forwarded CLI, shared Now/pause/undo, offline restart and convergence, durability outages told once, commands that wait for the server's answer")
         succeeded = True
     finally:

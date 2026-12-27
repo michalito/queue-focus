@@ -17,10 +17,11 @@ if [ "${QF_SERVICE_TEST_INNER:-}" != 1 ]; then
   TEST_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/qf-service-test.XXXXXX")
   trap 'rm -rf -- "$TEST_ROOT"' EXIT
   mkdir -p "$TEST_ROOT/runtime" && chmod 0700 "$TEST_ROOT/runtime"
-  # No activation directories: this bus cannot start an installed service.
+  # Its own directory of services, empty until the test puts one in: this
+  # bus cannot start an installed service.
   cat >"$TEST_ROOT/bus.conf" <<EOF
 <busconfig><type>session</type><listen>unix:tmpdir=$TEST_ROOT/runtime</listen>
-<auth>EXTERNAL</auth><policy context="default">
+<auth>EXTERNAL</auth><servicedir>$TEST_ROOT/services</servicedir><policy context="default">
 <allow own="*"/><allow send_destination="*"/><allow receive_sender="*"/>
 </policy></busconfig>
 EOF
@@ -106,6 +107,11 @@ service_running() {
     --method org.freedesktop.DBus.NameHasOwner "$NAME" 2>/dev/null | grep -q true
 }
 
+owner() {
+  gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
+    --method org.freedesktop.DBus.GetNameOwner "$NAME"
+}
+
 service_gone() {
   ! service_running
 }
@@ -117,6 +123,37 @@ signal_count() {
 signal_seen() {
   [ "$(signal_count "$1")" -gt 0 ]
 }
+
+# `expect_cli STATUS STDOUT STDERR ARGS...`: the command ends with this status
+# and says this. A `*` in what it says stands for anything.
+expect_cli() {
+  local want=$1 out=$2 err=$3 got=0
+  shift 3
+  timeout 30 "$BIN" "$@" >"$TEST_ROOT/out" 2>"$TEST_ROOT/err" || got=$?
+  [ "$got" -eq "$want" ] ||
+    fail "queue-focus $*: status $got, not $want: $(cat "$TEST_ROOT/out" "$TEST_ROOT/err")"
+  # shellcheck disable=SC2053 # both are patterns
+  [[ $(cat "$TEST_ROOT/out") == $out ]] || fail "queue-focus $* printed $(cat "$TEST_ROOT/out")"
+  # shellcheck disable=SC2053
+  [[ $(cat "$TEST_ROOT/err") == $err ]] || fail "queue-focus $* said $(cat "$TEST_ROOT/err")"
+}
+
+# ---- commands that need no service start none -----------------------------------
+
+expect_cli 0 'usage: queue-focus*' '' --help
+expect_cli 0 'usage: queue-focus*' '' done --help
+expect_cli 0 'queue-focus [0-9]*' '' version
+expect_cli 0 '' '' hide
+expect_cli 0 '' '' quit
+expect_cli 2 '' 'queue-focus: unknown command: bogus*' bogus
+expect_cli 2 '' 'queue-focus: `done` does not take: 3*' done 3
+expect_cli 2 '' 'queue-focus: not UTF-8: *' add $'caf\xe9'
+service_running && fail "a command that needs no service started one"
+[ ! -e "$DATA" ] || fail "a command that needs no service made the data directory"
+# Without a session bus there is no service to reach, and a command does not
+# take its place, which would hold on to the terminal.
+DBUS_SESSION_BUS_ADDRESS="unix:path=$TEST_ROOT/none" \
+  expect_cli 1 '' 'queue-focus: no session bus: *' add 'nowhere to go'
 
 # ---- the service refuses a task file it cannot read --------------------------
 
@@ -130,15 +167,17 @@ case $output in
   *) fail "unexpected refusal: $output" ;;
 esac
 [ "$(cat "$DATA/tasks.json")" = '{ not a queue' ] || fail "the malformed task file was changed"
-# A command that would wait for the server's answer fails as plainly: with no
+# A command says why too, though the service it started had nobody to print it
+# to. One that would wait for the server's answer fails as plainly: with no
 # service to take it, nothing was sent that could still be applied.
-waited=0
-waited_err=$("$BIN" done --wait 2>&1 >/dev/null) || waited=$?
-[ "$waited" -eq 1 ] || fail "done --wait with no service exited $waited, not 1"
-grep -q "the service is not ready" <<<"$waited_err" || fail "done --wait did not say why: $waited_err"
+unreadable="queue-focus: the service is not ready: could not read $DATA/tasks.json: *"
+for command in status restart 'add lost' 'done --wait'; do
+  # shellcheck disable=SC2086 # a command and its words
+  expect_cli 1 '' "$unreadable" $command
+  wait_for 10 "the service that command started has gone" service_gone
+done
 # It owns its name before it opens the queue, so a client can reach it before
 # it knows that it cannot: whoever asks meanwhile is told why, not cut off.
-wait_for 10 "the service that command started has gone" service_gone
 "$BIN" service 2>/dev/null &
 service_pid=$!
 wait_for 10 "the service that cannot start owns its name" service_running
@@ -268,8 +307,16 @@ expect_state '[t["id"] for t in s["side"]]' '[5]'
 
 # ---- the command line -----------------------------------------------------------
 
-[ "$("$BIN" add 'from the cli @next')" = 'added #6' ] || fail "queue-focus add"
-[ "$("$BIN" done)" = 'done: call mum' ] || fail "queue-focus done"
+expect_cli 0 'added #6' '' add 'from the cli @next'
+expect_cli 1 '' 'queue-focus: empty title' add '#w'
+expect_cli 0 'done: call mum' '' done
+expect_state 's["current"]["id"]' 2
+expect_cli 0 'the service is already running' '' service
+# The service reads the words it is sent for itself: a command of an older
+# version sends whatever it was given, and must not be taken for `done`.
+forwarded=$(gdbus call --session --dest "$NAME" --object-path "$OBJECT" \
+  --method org.gtk.Application.CommandLine / "[b'queue-focus', b'done', b'3']" '{}')
+[ "$forwarded" = '(2,)' ] || fail "a forwarded \`done 3\` ended with $forwarded"
 expect_state 's["current"]["id"]' 2
 status=$("$BIN" status)
 python3 -c 'import json, sys; assert json.loads(sys.argv[1])["current"]["id"] == 2' "$status" ||
@@ -333,6 +380,7 @@ wait_for 10 "the settings write fails" grep -q "could not save .*settings.json" 
 quit_err=$("$BIN" quit 2>&1 >/dev/null) || fail "quit failed: $quit_err"
 grep -q "queue-focus: warning: the settings could not be saved" <<<"$quit_err" ||
   fail "quit did not say the settings were not saved: $quit_err"
+service_gone || fail "quit returned before the service had let go of its name"
 wait_for 10 "the service exits" bash -c "! kill -0 $service_pid 2>/dev/null"
 signal_seen Stopping || fail "Stopping was not broadcast"
 grep "$IFACE.DurabilityWarning " "$SIGNALS" | grep -q "the settings could not be saved" ||
@@ -371,6 +419,27 @@ os.execv(sys.argv[1], sys.argv[1:])' "$BIN" service >"$TEST_ROOT/service.log" 2>
   stopped() { [ "$(signal_count Stopping)" -gt "$stopping" ]; }
   wait_for 10 "Stopping is broadcast on SIG$signal" stopped
 done
+
+# ---- started by the bus -------------------------------------------------------------
+
+# With a service file, as installed. The bus is told of it only here: above,
+# a call to a service that has stopped must not start one.
+mkdir "$TEST_ROOT/services"
+printf '[D-BUS Service]\nName=%s\nExec=%s service\n' "$NAME" "$BIN" \
+  >"$TEST_ROOT/services/$NAME.service"
+gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
+  --method org.freedesktop.DBus.ReloadConfig >/dev/null
+expect_cli 0 '{"current":*' '' status
+first=$(owner)
+expect_cli 0 '' '' restart
+[ "$(owner)" != "$first" ] || fail "restart left the same service running"
+mv "$DATA/tasks.json" "$TEST_ROOT/tasks.json.saved"
+printf '{ not a queue' >"$DATA/tasks.json"
+expect_cli 1 '' "$unreadable" restart
+wait_for 10 "the service that could not start has gone" service_gone
+mv "$TEST_ROOT/tasks.json.saved" "$DATA/tasks.json"
+expect_cli 0 '' '' restart
+expect_cli 0 '' '' quit
 
 echo "service integration passed: every D-Bus method, its errors and signals, the windows," \
   "a flash, the command line, a durability warning, a failed save, a failed start," \

@@ -9,6 +9,8 @@
 //! `dbus_register`, before the name is owned, so not even the call that
 //! activated the service is lost.
 
+use crate::cli::Status;
+use crate::commands;
 use crate::dbus::{self, Bus};
 use crate::service::{Service, SharedService};
 use crate::ui::{self, Page, Ui};
@@ -125,7 +127,7 @@ mod imp {
 
         fn command_line(&self, line: &gio::ApplicationCommandLine) -> glib::ExitCode {
             if let Some(open) = self.obj().opened() {
-                return glib::ExitCode::from(crate::run_command(&self.obj(), line, &open) as u8);
+                return commands::run(&self.obj(), &open, line).into();
             }
             // The service's own command line had this on stderr already.
             if let Stage::Failed(error) = &*self.stage.borrow() {
@@ -133,7 +135,7 @@ mod imp {
                     line.printerr_literal(&format!("queue-focus: {error}\n"));
                 }
             }
-            glib::ExitCode::FAILURE
+            Status::Failed.into()
         }
 
         fn shutdown(&self) {
@@ -152,6 +154,24 @@ glib::wrapper! {
     pub struct QfApplication(ObjectSubclass<imp::QfApplication>)
         @extends adw::Application, gtk::Application, gio::Application,
         @implements gio::ActionGroup, gio::ActionMap;
+}
+
+/// Be the service, until it is told to stop. Where one runs already, there
+/// is nothing left to do.
+pub fn serve() -> glib::ExitCode {
+    let app: QfApplication = glib::Object::builder()
+        .property("application-id", crate::APP_ID)
+        .property("flags", gio::ApplicationFlags::HANDLES_COMMAND_LINE)
+        .build();
+    let code = app.run_with_args(&["queue-focus", "service"]);
+    // GApplication forgets what its own command line came to once it has run
+    // for a while, as one that could not open the queue has.
+    let failed = matches!(&*app.imp().stage.borrow(), Stage::Failed(_));
+    if failed {
+        Status::Failed.into()
+    } else {
+        code
+    }
 }
 
 /// How what the service has to say reaches the user. The service usually
@@ -175,19 +195,6 @@ pub(crate) fn listen_for_problems(service: &SharedService, ui: &Rc<Ui>, bus: Opt
 }
 
 impl QfApplication {
-    pub fn new(app_id: &str) -> Self {
-        glib::Object::builder()
-            .property("application-id", app_id)
-            .property("flags", gio::ApplicationFlags::HANDLES_COMMAND_LINE)
-            .build()
-    }
-
-    /// Whether the queue could not be opened. GApplication forgets what its
-    /// own command line came to once it has run for a while.
-    pub fn failed(&self) -> bool {
-        matches!(&*self.imp().stage.borrow(), Stage::Failed(_))
-    }
-
     /// The open queue and what goes with it, once there is one.
     fn opened(&self) -> Option<Rc<Open>> {
         match &*self.imp().stage.borrow() {

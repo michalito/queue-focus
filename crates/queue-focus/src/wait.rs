@@ -5,16 +5,13 @@
 //! the receipt comes, and ends on what the server decided: done, refused and
 //! why, or still waiting once it has waited as long as it was told to.
 
+use crate::cli::Status;
 use crate::service::SharedService;
-use gtk::glib;
 use gtk::prelude::*;
+use gtk::{gio, glib};
 use qf_core::sync::{Id, ReceiptOutcome, Settlement};
 use std::cell::RefCell;
 use std::rc::Rc;
-
-/// How long `--wait` waits when not told: long enough for a server that can
-/// be reached to answer, after an attempt that timed out and one more.
-pub const WAIT_SECS: u32 = 30;
 
 /// A command line waiting for the receipt for `command`, and what it says if
 /// the change is applied.
@@ -101,13 +98,13 @@ impl Waiters {
         match &settlement.outcome {
             ReceiptOutcome::Applied { .. } => {
                 waiter.line.print_literal(&waiter.applied);
-                finish(&waiter.line, 0);
+                finish(&waiter.line, Status::Done);
             }
             ReceiptOutcome::Rejected { reason } => {
                 waiter
                     .line
                     .printerr_literal(&format!("queue-focus: the server refused it: {reason}\n"));
-                finish(&waiter.line, crate::REFUSED_STATUS);
+                finish(&waiter.line, Status::Refused);
             }
         }
         waiter.deadline.remove();
@@ -120,12 +117,18 @@ impl Waiters {
     }
 }
 
+/// Say on `line` that `command` waits for the server's answer.
+pub fn pending(line: &gio::ApplicationCommandLine, command: Id) -> Status {
+    line.print_literal(&format!("{}\n", qf_core::pending_message(command)));
+    Status::Pending
+}
+
 fn still_waiting(waiter: &Waiter) {
-    let status = crate::pending(&waiter.line, waiter.command);
+    let status = pending(&waiter.line, waiter.command);
     finish(&waiter.line, status);
 }
 
-fn finish(line: &gio::ApplicationCommandLine, status: i32) {
-    line.set_exit_code(glib::ExitCode::from(status as u8));
+fn finish(line: &gio::ApplicationCommandLine, status: Status) {
+    line.set_exit_code(status.into());
     line.done();
 }

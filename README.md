@@ -523,7 +523,9 @@ Closing an app window hides it. The service continues running so the top bar and
 
 ## Command line use
 
-Most commands start the D Bus service when it is not running.
+Most commands start the D Bus service when it is not running. `hide`, `quit`, `version` and `help` do not: with no service there is nothing to hide or stop.
+
+A command exits with status 0 when it did what it says, 1 when it could not, and 2 when it was not understood. Words a command does not take are refused rather than ignored, so `queue-focus done 3` completes nothing. If the service cannot open the queue, the command says why.
 
 ```sh
 queue-focus
@@ -553,11 +555,11 @@ queue-focus --help
 
 `queue-focus add` opens the quick add window. When text follows `add`, the task is added without opening a window. The same marker syntax is accepted.
 
-`queue-focus done` completes the current task. It prints the deleted title, or `nothing in Now`. With [sync](#sync-between-macos-and-ubuntu) on, a change to Now waits for the server: `done`, and `add` with `!`, print `Sent, waiting for confirmation (<id>)` and exit with status 3 instead of 0. Given `--wait` straight after the command, as in `queue-focus done --wait` or `queue-focus add --wait=10 '!Call back'`, they print the id to standard error and wait for the server's answer instead: 30 seconds unless told how many. They exit with status 0 and print what was done when it was applied, with status 4 and the server's reason when it was refused, and with status 3 and the id when they have waited as long as they were told or the service stopped before the answer came; the change may still be applied then. `qf-sync status DIR`, where `DIR` is the Queue Focus data directory (`~/.local/share/queue-focus`), shows a command still pending, or refused and kept for review, later. `--` ends the options of `add`, for a task that starts with `--wait`.
+`queue-focus done` completes the current task. It prints the deleted title, or `nothing in Now`. With [sync](#sync-between-macos-and-ubuntu) on, a change to Now waits for the server: `done`, and `add` with `!`, print `Sent, waiting for confirmation (<id>)` and exit with status 3 instead of 0. Given `--wait` straight after the command, as in `queue-focus done --wait` or `queue-focus add --wait=10 '!Call back'`, they print the id to standard error and wait for the server's answer instead: 30 seconds unless told how many. They exit with status 0 and print what was done when it was applied, with status 4 and the server's reason when it was refused, and with status 3 and the id when they have waited as long as they were told or the service stopped before the answer came; the change may still be applied then. `qf-sync status DIR`, where `DIR` is the Queue Focus data directory (`~/.local/share/queue-focus`), shows a command still pending, or refused and kept for review, later. `--` ends the options of `add`, for a task that starts with `--wait` or is `--help`.
 
 `queue-focus status` prints a compact JSON snapshot with `current`, `now`, `side`, `next`, and `later` fields. `now` lists the Now bucket like the other three, so it holds the current task and nothing else, or is empty. Each task in the snapshot carries its id, title, tag, start time, and pause time. This is a view of the current state, not the storage file format.
 
-`queue-focus hide` hides every app window. `queue-focus quit` stops the service and keeps it stopped until the next app or extension request. `queue-focus restart` stops the service and starts it again, for example after replacing the binary. A `SIGTERM`, `SIGINT` or `SIGHUP`, as from `kill`, `Ctrl+C` or a session logging out, stops the service as `quit` does: settings not written yet are written, and the extension does not take it for a crash.
+`queue-focus hide` hides every app window. `queue-focus quit` stops the service, and returns once it has let go of its name on the bus; the next app or extension request starts it again. `queue-focus restart` stops the service and starts it again, for example after replacing the binary, and returns once the new one has opened the queue. A `SIGTERM`, `SIGINT` or `SIGHUP`, as from `kill`, `Ctrl+C` or a session logging out, stops the service as `quit` does: settings not written yet are written, and the extension does not take it for a crash.
 
 `queue-focus service` starts the service without opening a window. It is mainly used by D Bus activation and `make run`.
 
