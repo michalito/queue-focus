@@ -121,6 +121,9 @@ class AppUITestCase: XCTestCase {
         self.app = app
         self.dataHome = dataHome
         XCTAssertTrue(statusItem.waitForExistence(timeout: 10), "the status item appears")
+        // A test that finds a file missing says something only of this folder.
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dataDir.appendingPathComponent(".queue-focus.lock").path),
+                      "the app opened the queue in the test's own folder")
         waitForTheMenuBarToSettle()
         XCTAssertEqual(openWindows.count, 0, "a menu bar app opens no window at launch: \(app.windows.debugDescription)")
     }

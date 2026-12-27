@@ -24,7 +24,7 @@ import Testing
         let links = try #require(Bundle.main.object(forInfoDictionaryKey: "CFBundleURLTypes") as? [[String: Any]])
         let schemes = links.flatMap { $0["CFBundleURLSchemes"] as? [String] ?? [] }
         #expect(schemes == ["queuefocus-debug"])
-        #expect(AppURL.schemes.isSuperset(of: schemes), "and the app follows its links")
+        #expect(AppURL.scheme == "queuefocus-debug", "and the app follows its links")
         #expect(URL(filePath: Launch.dataDir).lastPathComponent == "queue-focus-debug")
     }
 }

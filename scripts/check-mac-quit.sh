@@ -259,8 +259,9 @@ stop "$pid"
 # so that a Debug copy open in Xcode does not stop the check.
 first=
 if start first -allowSecondInstance YES && first=$pid && logs_within "$first" "SIGUSR1 changes a setting" 30; then
-    start second
-    if ! exits_within "$pid" 15; then
+    if ! start second; then
+        fail "a second copy: it could not be started"
+    elif ! exits_within "$pid" 15; then
         fail "a second copy: still running 15 s later"
     elif [ "$status" -ne 0 ]; then
         fail "a second copy: it exited with status $status"
@@ -268,10 +269,12 @@ if start first -allowSecondInstance YES && first=$pid && logs_within "$first" "S
         fail "a second copy: it exited without saying why"
     elif [ -e "$work/second/queue-focus-debug" ]; then
         fail "a second copy: it opened a queue before it quit"
+    elif ! running "$first"; then
+        fail "a second copy: the first did not stay for it to find"
     else
         pass "a second copy is refused"
     fi
-    stop "$pid"
+    [ "$pid" = "$first" ] || stop "$pid"
 else
     fail "a second copy: the first did not start"
 fi
