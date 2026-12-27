@@ -538,7 +538,8 @@ fi
 expect_cli 0 '' '' quit
 # A stand-in for a service that goes at a moment of its choosing: once the
 # command has `reached` it and before it is told what to do, or once it is
-# `told`, without an answer. The command is held still while it goes.
+# `told`, without an answer. The command is held still while it goes. One that
+# is `closing` is off the bus when it is told, and lets go of its name after.
 cat >"$TEST_ROOT/leaving-service.js" <<'EOF'
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
@@ -559,16 +560,28 @@ const leave = (invocation, answer) => {
     signal('CONT');
     loop.quit();
 };
-const offer = (iface, methods) =>
-    Gio.DBusExportedObject.wrapJSObject(`<node><interface name="${iface.name}">${iface.xml}</interface></node>`, methods)
-        .export(bus, path);
+const offered = [];
+const offer = (iface, methods) => {
+    const object = Gio.DBusExportedObject.wrapJSObject(
+        `<node><interface name="${iface.name}">${iface.xml}</interface></node>`, methods);
+    object.export(bus, path);
+    offered.push(object);
+};
+const close = () => {
+    for (const object of offered) object.unexport();
+    GLib.timeout_add(GLib.PRIORITY_DEFAULT, 500, () => loop.quit());
+};
 offer({name: `${name}1`, xml: '<method name="GetState"><arg type="s" direction="out"/></method>'},
     {GetState: () => '{}'});
 offer({name: 'org.gtk.Actions', xml: '<method name="DescribeAll"><arg type="a{s(bgav)}" direction="out"/></method>'}, {
     DescribeAllAsync(_args, invocation) {
         const answer = () => invocation.return_value(new GLib.Variant('(a{s(bgav)})', [{}]));
-        if (moment === 'reached') leave(invocation, answer);
-        else answer();
+        if (moment === 'reached') {
+            leave(invocation, answer);
+            return;
+        }
+        if (moment === 'closing') close();
+        answer();
     },
 });
 offer({name: 'org.gtk.Application', xml: `<method name="CommandLine"><arg type="o" direction="in"/>
@@ -584,8 +597,9 @@ expect_left() {
   local leaving_pid=$!
   wait_for 10 "the service that will leave owns its name" service_running
   expect_cli "$2" '' '*' "${@:3}"
-  service_running && fail "queue-focus ${*:3} started a service, as the one it found went once $1"
   wait "$leaving_pid" || fail "the service that was to leave did not"
+  service_running && fail "queue-focus ${*:3} started a service, as the one it found went once $1"
+  return 0
 }
 # Gone before it was told, it left nothing to hide or to stop, and nothing was
 # sent. Gone without an answer, what it did is not known.
@@ -593,6 +607,10 @@ expect_left reached 0 hide
 expect_left reached 0 quit
 expect_left reached 1 done --wait
 grep -q "may still be applied" "$TEST_ROOT/err" && fail "a command that was not sent may still be applied"
+expect_left closing 0 hide
+expect_left closing 0 quit
+expect_left closing 1 done --wait
+grep -q "may still be applied" "$TEST_ROOT/err" && fail "a command nobody took may still be applied"
 expect_left told 0 hide
 expect_left told 1 quit
 expect_left told 3 done --wait

@@ -58,15 +58,9 @@ pub enum Status {
     /// The change was sent, and the sync server has not answered yet, or the
     /// answer was lost.
     Pending = 3,
-    /// The command waited, and the server refused the change. Not `Failed`:
-    /// the service gone mid-wait ends a command with that, which says nothing
-    /// of what the server decided.
+    /// The command waited, and the server refused the change. Not `Failed`,
+    /// which is a change that was not sent.
     Refused = 4,
-    /// Between the service and a command that waits, which ends with `Failed`
-    /// for it: the change was refused here, and nothing was sent. GApplication
-    /// has `Failed` for an answer that was lost with the service, which leaves
-    /// open what became of the change.
-    Unsent = 5,
 }
 
 impl From<Status> for glib::ExitCode {

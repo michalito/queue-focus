@@ -319,7 +319,10 @@ impl QfApplication {
         if let Some(bus) = &bus {
             bus.announce_stopping();
         }
-        self.quit();
+        // Whatever reached it already is told that it is stopping, rather than
+        // cut off: an idle source runs once there is nothing left to answer.
+        let app = self.clone();
+        glib::idle_add_local_once(move || app.quit());
         problem
     }
 

@@ -10,8 +10,8 @@ use crate::cli::{Command, Status};
 use crate::{dbus, APP_ID};
 use gtk::prelude::*;
 use gtk::{gio, glib};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 /// How long a service may take to start, and then to open its queue.
@@ -22,8 +22,9 @@ const STOP_WAIT: Duration = Duration::from_secs(10);
 /// How often the bus is asked who has the name, while that is waited for.
 const POLL: Duration = Duration::from_millis(50);
 
-/// What the bus answers for a process that is not there.
-const SERVICE_UNKNOWN: &str = "org.freedesktop.DBus.Error.ServiceUnknown";
+/// What the bus answers for a process that went with a call unanswered. Any
+/// other error is the answer to a call that nobody took.
+const NO_REPLY: &str = "org.freedesktop.DBus.Error.NoReply";
 
 /// The service threw its output away, started from here or by the bus.
 const SEE_WHY: &str = "run `queue-focus service` to see why";
@@ -35,6 +36,16 @@ pub fn run(command: &Command) -> glib::ExitCode {
         crate::complain(error);
         Status::Failed.into()
     })
+}
+
+/// What came back for a command that was sent to the service.
+enum Reply {
+    /// The service's own answer, whatever it was.
+    Answer(glib::ExitCode),
+    /// None: the service was told, and went. What it did is not known.
+    Lost,
+    /// The command did not get there, and this is why.
+    Untold(String),
 }
 
 /// The session bus, where the service is.
@@ -52,11 +63,17 @@ impl Session {
             // Nothing to hide or to stop, and nothing to start for it.
             (Command::Hide | Command::Quit, None) => Ok(Status::Done.into()),
             (Command::Quit, Some(owner)) => self.stop(&owner),
-            (Command::Hide, Some(owner)) => match self.forward(command, &owner) {
-                // Its windows went with it.
-                _ if self.gone(&owner)? => Ok(Status::Done.into()),
-                hidden => hidden.map(|(code, _)| code),
-            },
+            (Command::Hide, Some(owner)) => {
+                let _limit = give_up_after(STOP_WAIT, "the running service does not answer");
+                match self.forward(command, &owner) {
+                    Reply::Answer(code) => Ok(code),
+                    // Its windows go with it.
+                    Reply::Lost | Reply::Untold(_) => {
+                        self.await_gone(&owner)?;
+                        Ok(Status::Done.into())
+                    }
+                }
+            }
             (Command::Restart, running) => {
                 // However it went, it is gone, which is what was wanted.
                 if let Some(owner) = running {
@@ -67,34 +84,39 @@ impl Session {
             }
             _ => {
                 let owner = self.await_service()?;
-                let (code, lost) = self.forward(command, &owner)?;
-                if lost && command.waits() {
-                    crate::complain("the service stopped before the server answered; the change it sent may still be applied");
-                    return Ok(Status::Pending.into());
+                match self.forward(command, &owner) {
+                    Reply::Answer(code) => Ok(code),
+                    Reply::Lost if command.waits() => {
+                        crate::complain("the service stopped before the server answered; the change it sent may still be applied");
+                        Ok(Status::Pending.into())
+                    }
+                    Reply::Lost => Ok(Status::Failed.into()),
+                    Reply::Untold(why) => Err(why),
                 }
-                Ok(code)
             }
         }
     }
 
-    /// Have the service that is `owner` run `command`: what the exit status
-    /// is, and whether that may be only an answer lost with the service. An
-    /// error is a command that was not sent.
+    /// Have the service that is `owner` run `command`.
     ///
     /// GApplication would send it to whoever has the service's name by then,
     /// and have the bus start a service if nobody has. What it sends is
-    /// addressed to `owner` instead, which nobody else ever is. Where that one
-    /// has gone, the bus says so, which GApplication does not tell from a
-    /// service that went without an answer.
-    fn forward(&self, command: &Command, owner: &str) -> Result<(glib::ExitCode, bool), String> {
+    /// addressed to `owner` instead, which nobody else ever is. And it makes
+    /// one status of whatever went wrong, so what came back is looked at here.
+    fn forward(&self, command: &Command, owner: &str) -> Reply {
         let to = owner.to_string();
-        let undelivered = Arc::new(AtomicBool::new(false));
-        let returned = undelivered.clone();
+        let sent = AtomicU32::new(0);
+        let (heard, reply) = mpsc::channel();
         let filter = self.0.add_filter(move |_, message, incoming| {
-            if incoming && message.error_name().as_deref() == Some(SERVICE_UNKNOWN) {
-                returned.store(true, Ordering::SeqCst);
-            }
-            if !incoming && message.destination().as_deref() == Some(APP_ID) {
+            if incoming {
+                let sent = sent.load(Ordering::SeqCst);
+                if sent != 0 && message.reply_serial() == sent {
+                    let _ = heard.send(message.error_name());
+                }
+            } else if message.destination().as_deref() == Some(APP_ID) {
+                if message.member().as_deref() == Some("CommandLine") {
+                    sent.store(message.serial(), Ordering::SeqCst);
+                }
                 if let Ok(addressed) = message.copy() {
                     addressed.set_destination(Some(&to));
                     return Some(addressed);
@@ -102,34 +124,16 @@ impl Session {
             }
             Some(message.clone())
         });
-        let ended = self.launch(command);
+        let launched = launch(command);
         self.0.remove_filter(filter);
-        let code = ended?;
-        if undelivered.load(Ordering::SeqCst) {
-            return Err("the service stopped before the command reached it".into());
+        match (launched, reply.try_recv()) {
+            (Err(why), _) => Reply::Untold(why),
+            (Ok(code), Ok(None)) => Reply::Answer(code),
+            (Ok(_), Ok(Some(error))) if error != NO_REPLY => {
+                Reply::Untold("the service stopped before the command reached it".into())
+            }
+            (Ok(_), _) => Reply::Lost,
         }
-        if code == Status::Unsent.into() {
-            return Ok((Status::Failed.into(), false));
-        }
-        // GApplication's own, for want of an answer from a service that has
-        // gone. One up to 0.7.4 has it for a refusal too, and is still there.
-        let lost = code == Status::Failed.into() && self.gone(owner)?;
-        Ok((code, lost))
-    }
-
-    /// Run `command` as a GApplication on the session bus, which this
-    /// connection is, too. A launcher does not become the service: where it
-    /// finds none, it fails.
-    fn launch(&self, command: &Command) -> Result<glib::ExitCode, String> {
-        let app = gtk::Application::new(
-            Some(APP_ID),
-            gio::ApplicationFlags::HANDLES_COMMAND_LINE | gio::ApplicationFlags::IS_LAUNCHER,
-        );
-        app.register(gio::Cancellable::NONE)
-            .map_err(|error| format!("the service cannot be reached: {}", error.message()))?;
-        let mut line = command.words();
-        line.insert(0, "queue-focus".into());
-        Ok(app.run_with_args(&line))
     }
 
     /// Stop the service that is `owner`, and wait until it has let go of its
@@ -137,21 +141,23 @@ impl Session {
     /// starting it again to whoever wants it.
     fn stop(&self, owner: &str) -> Result<glib::ExitCode, String> {
         let _limit = give_up_after(STOP_WAIT, "the running service did not stop");
-        let code = match self.forward(&Command::Quit, owner) {
-            Ok((code, _)) => code,
-            // Before it could be told, which leaves nothing to stop.
-            Err(_) if self.gone(owner)? => return Ok(Status::Done.into()),
-            Err(error) => return Err(error),
-        };
-        while !self.gone(owner)? {
-            std::thread::sleep(POLL);
-        }
-        Ok(code)
+        let reply = self.forward(&Command::Quit, owner);
+        self.await_gone(owner)?;
+        Ok(match reply {
+            Reply::Answer(code) => code,
+            // It was on its way already, which leaves nothing to stop.
+            Reply::Untold(_) => Status::Done.into(),
+            // It may not have written what it should have.
+            Reply::Lost => Status::Failed.into(),
+        })
     }
 
-    /// Whether the service that was `owner` is one no longer.
-    fn gone(&self, owner: &str) -> Result<bool, String> {
-        Ok(self.owner()?.as_deref() != Some(owner))
+    /// Wait until the service that is `owner` has let go of its name.
+    fn await_gone(&self, owner: &str) -> Result<(), String> {
+        while self.owner()?.as_deref() == Some(owner) {
+            std::thread::sleep(POLL);
+        }
+        Ok(())
     }
 
     /// The service that has opened the queue, started now if there is none. A service owns its bus name before it opens the queue: asked for
@@ -240,6 +246,21 @@ impl Session {
             gio::Cancellable::NONE,
         )
     }
+}
+
+/// Run `command` as a GApplication, which is on the session bus by the same
+/// connection as `Session`. A launcher does not become the service: where it
+/// finds none, it fails.
+fn launch(command: &Command) -> Result<glib::ExitCode, String> {
+    let app = gtk::Application::new(
+        Some(APP_ID),
+        gio::ApplicationFlags::HANDLES_COMMAND_LINE | gio::ApplicationFlags::IS_LAUNCHER,
+    );
+    app.register(gio::Cancellable::NONE)
+        .map_err(|error| format!("the service cannot be reached: {}", error.message()))?;
+    let mut line = command.words();
+    line.insert(0, "queue-focus".into());
+    Ok(app.run_with_args(&line))
 }
 
 /// This program as the service, on its own: in a process group that Ctrl+C in
