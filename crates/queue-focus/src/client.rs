@@ -10,7 +10,8 @@ use crate::cli::{Command, Status};
 use crate::{dbus, APP_ID};
 use gtk::prelude::*;
 use gtk::{gio, glib};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 /// How long a service may take to start, and then to open its queue.
@@ -20,6 +21,9 @@ const START_WAIT: Duration = Duration::from_secs(25);
 const STOP_WAIT: Duration = Duration::from_secs(10);
 /// How often the bus is asked who has the name, while that is waited for.
 const POLL: Duration = Duration::from_millis(50);
+
+/// What the bus answers for a process that is not there.
+const SERVICE_UNKNOWN: &str = "org.freedesktop.DBus.Error.ServiceUnknown";
 
 /// The service threw its output away, started from here or by the bus.
 const SEE_WHY: &str = "run `queue-focus service` to see why";
@@ -79,21 +83,31 @@ impl Session {
     ///
     /// GApplication would send it to whoever has the service's name by then,
     /// and have the bus start a service if nobody has. What it sends is
-    /// addressed to `owner` instead, which nobody else ever is.
+    /// addressed to `owner` instead, which nobody else ever is. Where that one
+    /// has gone, the bus says so, which GApplication does not tell from a
+    /// service that went without an answer.
     fn forward(&self, command: &Command, owner: &str) -> Result<(glib::ExitCode, bool), String> {
         let to = owner.to_string();
-        let addressed = self.0.add_filter(move |_, message, incoming| {
-            if incoming || message.destination().as_deref() != Some(APP_ID) {
-                return Some(message.clone());
+        let undelivered = Arc::new(AtomicBool::new(false));
+        let returned = undelivered.clone();
+        let filter = self.0.add_filter(move |_, message, incoming| {
+            if incoming && message.error_name().as_deref() == Some(SERVICE_UNKNOWN) {
+                returned.store(true, Ordering::SeqCst);
             }
-            // One that cannot be addressed is not sent.
-            let message = message.copy().ok()?;
-            message.set_destination(Some(&to));
-            Some(message)
+            if !incoming && message.destination().as_deref() == Some(APP_ID) {
+                if let Ok(addressed) = message.copy() {
+                    addressed.set_destination(Some(&to));
+                    return Some(addressed);
+                }
+            }
+            Some(message.clone())
         });
         let ended = self.launch(command);
-        self.0.remove_filter(addressed);
+        self.0.remove_filter(filter);
         let code = ended?;
+        if undelivered.load(Ordering::SeqCst) {
+            return Err("the service stopped before the command reached it".into());
+        }
         if code == Status::Unsent.into() {
             return Ok((Status::Failed.into(), false));
         }

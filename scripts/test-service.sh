@@ -117,11 +117,6 @@ ended() {
   ! kill -0 "$service_pid" 2>/dev/null
 }
 
-bus_pid() {
-  gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
-    --method org.freedesktop.DBus.GetConnectionUnixProcessID "$NAME" | tr -dc '0-9 ' | awk '{print $NF}'
-}
-
 service_gone() {
   ! service_running
 }
@@ -540,18 +535,68 @@ kill "$calls_pid"
 if grep "destination=$NAME" "$TEST_ROOT/calls.log" >&2; then
   fail "a command was sent to whoever has the service's name"
 fi
-for command in hide quit; do
-  # Killed while it is asked, it leaves nothing to hide or to stop.
-  service_pid=$(bus_pid)
-  kill -s STOP "$service_pid"
-  "$BIN" "$command" 2>"$TEST_ROOT/err" &
-  command_pid=$!
-  sleep 0.5
-  kill -s KILL "$service_pid"
-  wait "$command_pid" || fail "$command from a service that was killed: $(cat "$TEST_ROOT/err")"
-  service_running && fail "$command started a service"
-  expect_cli 0 '{"current":*' '' status
-done
+expect_cli 0 '' '' quit
+# A stand-in for a service that goes at a moment of its choosing: once the
+# command has `reached` it and before it is told what to do, or once it is
+# `told`, without an answer. The command is held still while it goes.
+cat >"$TEST_ROOT/leaving-service.js" <<'EOF'
+import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
+const [name, path, moment] = ARGV;
+const loop = new GLib.MainLoop(null, false);
+const bus = Gio.DBus.session;
+bus.exit_on_close = false;
+const daemon = (method, args) => bus.call_sync('org.freedesktop.DBus', '/org/freedesktop/DBus',
+    'org.freedesktop.DBus', method, args, null, Gio.DBusCallFlags.NONE, -1, null).deepUnpack();
+const leave = (invocation, answer) => {
+    const [pid] = daemon('GetConnectionUnixProcessID', new GLib.Variant('(s)', [invocation.get_sender()]));
+    const signal = which => GLib.spawn_command_line_sync(`sh -c "kill -s ${which} ${pid}"`);
+    signal('STOP');
+    answer();
+    bus.flush_sync(null);
+    bus.close_sync(null);
+    GLib.usleep(300000);
+    signal('CONT');
+    loop.quit();
+};
+const offer = (iface, methods) =>
+    Gio.DBusExportedObject.wrapJSObject(`<node><interface name="${iface.name}">${iface.xml}</interface></node>`, methods)
+        .export(bus, path);
+offer({name: `${name}1`, xml: '<method name="GetState"><arg type="s" direction="out"/></method>'},
+    {GetState: () => '{}'});
+offer({name: 'org.gtk.Actions', xml: '<method name="DescribeAll"><arg type="a{s(bgav)}" direction="out"/></method>'}, {
+    DescribeAllAsync(_args, invocation) {
+        const answer = () => invocation.return_value(new GLib.Variant('(a{s(bgav)})', [{}]));
+        if (moment === 'reached') leave(invocation, answer);
+        else answer();
+    },
+});
+offer({name: 'org.gtk.Application', xml: `<method name="CommandLine"><arg type="o" direction="in"/>
+    <arg type="aay" direction="in"/><arg type="a{sv}" direction="in"/><arg type="i" direction="out"/></method>`},
+    {CommandLineAsync: (_args, invocation) => leave(invocation, () => {})});
+daemon('RequestName', new GLib.Variant('(su)', [name, 4]));
+loop.run();
+EOF
+# `expect_left MOMENT STATUS ARGS...`: what the command comes to with that
+# service. None is started for it that nobody asked for.
+expect_left() {
+  gjs -m "$TEST_ROOT/leaving-service.js" "$NAME" "$OBJECT" "$1" &
+  local leaving_pid=$!
+  wait_for 10 "the service that will leave owns its name" service_running
+  expect_cli "$2" '' '*' "${@:3}"
+  service_running && fail "queue-focus ${*:3} started a service, as the one it found went once $1"
+  wait "$leaving_pid" || fail "the service that was to leave did not"
+}
+# Gone before it was told, it left nothing to hide or to stop, and nothing was
+# sent. Gone without an answer, what it did is not known.
+expect_left reached 0 hide
+expect_left reached 0 quit
+expect_left reached 1 done --wait
+grep -q "may still be applied" "$TEST_ROOT/err" && fail "a command that was not sent may still be applied"
+expect_left told 0 hide
+expect_left told 1 quit
+expect_left told 3 done --wait
+expect_cli 0 '{"current":*' '' status
 first=$(owner)
 expect_cli 0 '' '' restart
 [ "$(owner)" != "$first" ] || fail "restart left the same service running"
