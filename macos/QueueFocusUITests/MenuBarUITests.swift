@@ -69,7 +69,7 @@ final class MenuBarUITests: AppUITestCase {
         let gone = NSPredicate { _, _ in MainActor.assumeIsolated { !field.exists } }
         XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: gone, object: nil)], timeout: 5), .completed,
                        "Escape closes the popover")
-        XCTAssertFalse(FileManager.default.fileExists(atPath: dataHome.appendingPathComponent("queue-focus/tasks.json").path),
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dataDir.appendingPathComponent("tasks.json").path),
                        "nothing was added, so nothing was saved")
     }
 
@@ -191,7 +191,7 @@ final class MenuBarUITests: AppUITestCase {
         let settings = app.windows["Settings"]
         XCTAssertTrue(settings.waitForExistence(timeout: 5))
         settings.descendants(matching: .any)["setting-show-timer"].firstMatch.click()
-        let file = dataHome.appendingPathComponent("queue-focus/settings.json")
+        let file = dataDir.appendingPathComponent("settings.json")
         let written = NSPredicate { _, _ in
             guard let data = try? Data(contentsOf: file),
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]

@@ -1,6 +1,6 @@
 import XCTest
 
-/// The global shortcuts and the `queuefocus:` links, on the real app. The
+/// The global shortcuts and the links, on the real app. The
 /// shortcuts are the test ones `AppUITestCase` moves them to, and
 /// notifications are off, so a completion is offered in the popover.
 @MainActor
@@ -61,13 +61,13 @@ final class HotkeyUITests: AppUITestCase {
     func testALinkThatStartsTheAppIsFollowedOnceItIsOpen() throws {
         try launch(with: seed)
         app.terminate()
-        app.open(try XCTUnwrap(URL(string: "queuefocus://add?text=from%20a%20link&now=1")))
+        app.open(try XCTUnwrap(URL(string: "queuefocus-debug://add?text=from%20a%20link&now=1")))
         XCTAssertTrue(statusItem.waitForExistence(timeout: 10), "the link started the app")
         waitForStore("the link added the task as current") {
             try self.stored("now") == ["from a link"]
         }
         app.terminate()
-        app.open(try XCTUnwrap(URL(string: "queuefocus://show?view=board")))
+        app.open(try XCTUnwrap(URL(string: "queuefocus-debug://show?view=board")))
         XCTAssertTrue(app.windows["Board"].waitForExistence(timeout: 10), "a link opens a view")
     }
 

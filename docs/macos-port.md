@@ -229,9 +229,13 @@ Deliberate differences from GNOME, so far:
 - In Debug builds, `-showAtLaunch queue,board,settings,add,popover` opens
   those a second after launch (`-showAtLaunchHeight` makes the windows
   taller), to compare them with GNOME's by eye. With `XDG_DATA_HOME` on a
-  folder of its own and `-allowSecondInstance YES`, it shows a made-up
-  queue beside the installed app. Capture a window by its id
+  folder of its own, which holds a `queue-focus-debug`, it shows a made-up
+  queue rather than the one Debug builds keep. Capture a window by its id
   (`screencapture -l`), never the screen.
+- A Debug build is an app of its own: identifier, name, defaults, login item,
+  link scheme and data folder. Up to 0.7.4 it had the installed app's
+  identifier, and after a Homebrew upgrade macOS opened one from
+  `target/xcode` in the new version's place.
 
 Known gaps, to close later:
 - ⌃⌥D is also Rectangle's default for "First Third", and two apps can hold

@@ -6,15 +6,16 @@
 	     writes the settings and keeps the reminder's schedule. -->
 	<key>NSAppSleepDisabled</key>
 	<true/>
-	<!-- queuefocus: links, to add a task or open a view (see AppURL). -->
+	<!-- Links, to add a task or open a view (see AppURL): queuefocus: for the
+	     app, queuefocus-debug: for a Debug build. -->
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>
 			<key>CFBundleURLName</key>
-			<string>org.queuefocus.QueueFocus</string>
+			<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
 			<key>CFBundleURLSchemes</key>
 			<array>
-				<string>queuefocus</string>
+				<string>$(QF_LINK_SCHEME)</string>
 			</array>
 		</dict>
 	</array>

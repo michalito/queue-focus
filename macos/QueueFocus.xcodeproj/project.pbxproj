@@ -423,7 +423,7 @@
 				ENABLE_HARDENED_RUNTIME = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = QueueFocus/Info.plist;
-				INFOPLIST_KEY_CFBundleDisplayName = "Queue Focus";
+				INFOPLIST_KEY_CFBundleDisplayName = "Queue Focus Debug";
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.productivity";
 				INFOPLIST_KEY_LSUIElement = YES;
 				INFOPLIST_KEY_NSHumanReadableCopyright = "© Michael Sinoplis. MIT licensed.";
@@ -434,9 +434,10 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				PRODUCT_BUNDLE_IDENTIFIER = org.queuefocus.QueueFocus;
+				PRODUCT_BUNDLE_IDENTIFIER = org.queuefocus.QueueFocus.Debug;
 				PRODUCT_MODULE_NAME = QueueFocus;
 				PRODUCT_NAME = "Queue Focus";
+				QF_LINK_SCHEME = "queuefocus-debug";
 			};
 			name = Debug;
 		};
@@ -462,6 +463,7 @@
 				PRODUCT_BUNDLE_IDENTIFIER = org.queuefocus.QueueFocus;
 				PRODUCT_MODULE_NAME = QueueFocus;
 				PRODUCT_NAME = "Queue Focus";
+				QF_LINK_SCHEME = queuefocus;
 			};
 			name = Release;
 		};

@@ -14,7 +14,7 @@ final class SettingsUITests: AppUITestCase {
     }
 
     private func settingsFile() throws -> [String: Any] {
-        let data = try Data(contentsOf: dataHome.appendingPathComponent("queue-focus/settings.json"))
+        let data = try Data(contentsOf: dataDir.appendingPathComponent("settings.json"))
         return try JSONSerialization.jsonObject(with: data) as? [String: Any] ?? [:]
     }
 
@@ -56,7 +56,7 @@ final class SettingsUITests: AppUITestCase {
         try launch()
         // A folder where the file goes: no write can replace it, and the app
         // cannot put it right as it can a folder's permissions.
-        let blocked = dataHome.appendingPathComponent("queue-focus/settings.json/in-the-way")
+        let blocked = dataDir.appendingPathComponent("settings.json/in-the-way")
         try FileManager.default.createDirectory(at: blocked, withIntermediateDirectories: true)
         let settings = openSettings()
         settings.descendants(matching: .any)["setting-quiet-hours"].firstMatch.click()

@@ -47,9 +47,9 @@ final class LoginItem {
     }
 
     /// The login items a copy of the app may touch: none for the hosted unit
-    /// tests, or for a copy run beside the user's own (`-allowSecondInstance
-    /// YES`, as the UI tests and development builds run). Either would take
-    /// the user's item for itself by so much as reading it.
+    /// tests, or for a copy run beside another (`-allowSecondInstance YES`, as
+    /// the UI tests run). Either would take the item of the copy it runs
+    /// beside for itself by so much as reading it.
     static func service(unitTests: Bool, besideAnotherCopy: Bool) -> LoginItemService {
         unitTests || besideAnotherCopy ? NoLoginItems() : SystemLoginItems()
     }
