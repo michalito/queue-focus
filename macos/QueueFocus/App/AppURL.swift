@@ -18,7 +18,14 @@ enum AppURL: Equatable {
         case quickAdd
     }
 
+    /// The scheme this build answers to, as its Info.plist declares it
+    /// (QF_LINK_SCHEME in the project). A Debug build has one of its own, so
+    /// that a link never opens it in the installed app's place.
+    #if DEBUG
+    static let scheme = "queuefocus-debug"
+    #else
     static let scheme = "queuefocus"
+    #endif
 
     init?(_ url: URL) {
         guard url.scheme?.lowercased() == Self.scheme,

@@ -53,6 +53,12 @@ class AppUITestCase: XCTestCase {
 
     var app: XCUIApplication!
     var dataHome: URL!
+    /// The app's folder in it: the UI tests drive the Debug build.
+    var dataDir: URL { Self.dataDir(in: dataHome) }
+
+    private static func dataDir(in dataHome: URL) -> URL {
+        dataHome.appendingPathComponent("queue-focus-debug", isDirectory: true)
+    }
 
     /// Launch the app on a fresh data directory, removed after the test,
     /// holding `tasks` if given: `(title, bucket)` pairs, and `settings`.
@@ -62,7 +68,7 @@ class AppUITestCase: XCTestCase {
         let dataHome = FileManager.default.temporaryDirectory
             .appendingPathComponent("qf-ui-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dataHome, withIntermediateDirectories: true)
-        let dir = dataHome.appendingPathComponent("queue-focus")
+        let dir = Self.dataDir(in: dataHome)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         if !settings.isEmpty {
             try JSONSerialization.data(withJSONObject: settings).write(to: dir.appendingPathComponent("settings.json"))
@@ -86,8 +92,8 @@ class AppUITestCase: XCTestCase {
         let app = XCUIApplication()
         app.launchEnvironment["XDG_DATA_HOME"] = dataHome.path
         app.launchArguments += ["-allowSecondInstance", "YES"] + arguments
-        // The Mac's own settings are the user's, in the defaults the app
-        // under test shares: a test says what it needs of them.
+        // The settings only a Mac has are in the defaults that every Debug
+        // build here shares: a test says what it needs of them.
         for (key, value) in [("-menuBarTitleCentred", "NO"), ("-menuBarTitleWidth", "200")] where !arguments.contains(key) {
             app.launchArguments += [key, value]
         }
@@ -115,6 +121,9 @@ class AppUITestCase: XCTestCase {
         self.app = app
         self.dataHome = dataHome
         XCTAssertTrue(statusItem.waitForExistence(timeout: 10), "the status item appears")
+        // A test that finds a file missing says something only of this folder.
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dataDir.appendingPathComponent(".queue-focus.lock").path),
+                      "the app opened the queue in the test's own folder")
         waitForTheMenuBarToSettle()
         XCTAssertEqual(openWindows.count, 0, "a menu bar app opens no window at launch: \(app.windows.debugDescription)")
     }
@@ -141,7 +150,7 @@ class AppUITestCase: XCTestCase {
 
     /// The saved queue, as the engine wrote it.
     func storedTitles() throws -> [String] {
-        let data = try Data(contentsOf: dataHome.appendingPathComponent("queue-focus/tasks.json"))
+        let data = try Data(contentsOf: dataDir.appendingPathComponent("tasks.json"))
         let file = try JSONSerialization.jsonObject(with: data) as? [String: Any]
         let tasks = file?["tasks"] as? [[String: Any]] ?? []
         return tasks.compactMap { $0["title"] as? String }
@@ -171,7 +180,7 @@ class AppUITestCase: XCTestCase {
 
     /// The saved tasks as (id, title, bucket), in the file's order.
     func storedTasks() throws -> [(id: UInt64, title: String, bucket: String)] {
-        let data = try Data(contentsOf: dataHome.appendingPathComponent("queue-focus/tasks.json"))
+        let data = try Data(contentsOf: dataDir.appendingPathComponent("tasks.json"))
         let file = try JSONSerialization.jsonObject(with: data) as? [String: Any]
         let tasks = file?["tasks"] as? [[String: Any]] ?? []
         return tasks.compactMap { task in

@@ -79,7 +79,7 @@ private final class FakeService: LoginItemService {
         #expect(item.isEnabled)
     }
 
-    /// The hosted unit tests and a copy run beside the user's own touch no
+    /// The hosted unit tests and a copy told it may run beside another touch no
     /// login items; only the copy that runs on its own uses the system's.
     @Test func onlyTheCopyThatRunsOnItsOwnUsesTheSystems() {
         #expect(LoginItem.service(unitTests: false, besideAnotherCopy: false) is SystemLoginItems)

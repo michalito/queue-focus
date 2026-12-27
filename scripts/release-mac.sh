@@ -153,6 +153,10 @@ codesign --verify --strict "$sync_executable"
 "$sync_executable" --help >/dev/null
 plist() { /usr/libexec/PlistBuddy -c "Print :$1" "$app/Contents/Info.plist"; }
 [ "$(plist CFBundleShortVersionString)" = "$app_version" ] || fail "the app's version is not $app_version"
+# A Debug build's differ. Under another identifier the app would lose the
+# user's defaults and login item, and Homebrew could not quit it.
+[ "$(plist CFBundleIdentifier)" = org.queuefocus.QueueFocus ] || fail "the app's identifier is $(plist CFBundleIdentifier)"
+[ "$(plist CFBundleURLTypes:0:CFBundleURLSchemes:0)" = queuefocus ] || fail "the app does not open queuefocus: links"
 [ "$(plist LSMinimumSystemVersion)" = "14.0" ] || fail "the app's minimum macOS is not 14.0"
 # The icon is in Assets.car, its layers and its flat sizes; AppIcon.icns holds a few sizes
 # for tools that cannot read Assets.car.

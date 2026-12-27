@@ -9,15 +9,7 @@
 #      ahead, writing first. Sending it needs this terminal to be allowed to
 #      control other apps (System Settings › Privacy & Security › Automation),
 #      which macOS asks for the first time.
-#   4. While the installed Queue Focus runs, a second copy it refuses leaves the
-#      user's login item alone. sfltool reads the login items only for an
-#      administrator, so sudo asks once, for your password or Touch ID; run
-#      with no terminal, or refused, the check is skipped. Should the
-#      installed copy quit between the script finding it running, just before
-#      the second copy starts, and that copy deciding whether to run, the
-#      second copy is not refused: it takes the login item, and the script
-#      says so and how to take it back. A spare account keeps that away from
-#      the user's own login item.
+#   4. A second copy, started while another runs, is refused and exits.
 # Each copy it starts is a background job of this script, signalled only while
 # bash still lists it as running; nothing is looked up by name or path. Bash
 # could reap a copy between listing it and signalling it, and macOS hand its
@@ -30,8 +22,6 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 2
 
 app="$PWD/target/xcode/Build/Products/Debug/Queue Focus.app"
 exe="$app/Contents/MacOS/Queue Focus"
-installed="/Applications/Queue Focus.app"
-installed_url="file:///Applications/Queue%20Focus.app/"
 [ -x "$exe" ] || { echo "check-mac-quit: build it first: make mac-app" >&2; exit 2; }
 work=$(mktemp -d) || exit 2
 pid=
@@ -110,38 +100,29 @@ show_timer() {
     plutil -extract show_timer raw -o - "$1/settings.json" 2>/dev/null || echo "missing"
 }
 
-cat >"$work/apps.js" <<'JS'
-// What runs of Queue Focus from argv[0], a bundle path; argv[1] "count", or
-// "activate", which brings it forward without starting it, or a quit event
-// to one process: argv[0] its PID, argv[1] "quit" and argv[2] a quit reason
-// such as "rlgo" (log out), or "" for none, as a menu or the Dock sends.
+cat >"$work/quit.js" <<'JS'
+// A quit event to one process: argv[0] its PID, argv[1] a quit reason such as
+// "rlgo" (log out), or "" for none, as a menu or the Dock sends.
 ObjC.import('AppKit');
 function code(text) {
     return text.split('').reduce((sum, c) => sum * 256 + c.charCodeAt(0), 0);
 }
 function run(argv) {
-    if (argv[1] === 'quit') {
-        const pid = Number(argv[0]);
-        if (!argv[2]) {
-            const app = $.NSRunningApplication.runningApplicationWithProcessIdentifier(pid);
-            return !app.isNil() && app.terminate ? 'sent' : 'refused';
-        }
-        const target = $.NSAppleEventDescriptor.descriptorWithProcessIdentifier(pid);
-        const event = $.NSAppleEventDescriptor.appleEventWithEventClassEventIDTargetDescriptorReturnIDTransactionID(
-            code('aevt'), code('quit'), target, -1, 0);
-        event.setAttributeDescriptorForKeyword($.NSAppleEventDescriptor.descriptorWithEnumCode(code(argv[2])), code('why?'));
-        // No reply asked for (kAENoReply); a nil descriptor means it was not sent.
-        const reply = event.sendEventWithOptionsTimeoutError(1, 10, null);
-        return reply.isNil() ? 'failed' : 'sent';
+    const pid = Number(argv[0]);
+    if (!argv[1]) {
+        const app = $.NSRunningApplication.runningApplicationWithProcessIdentifier(pid);
+        return !app.isNil() && app.terminate ? 'sent' : 'refused';
     }
-    const want = $.NSURL.fileURLWithPath(argv[0]).URLByStandardizingPath.path.js;
-    const apps = ObjC.unwrap($.NSRunningApplication.runningApplicationsWithBundleIdentifier('org.queuefocus.QueueFocus'));
-    const theirs = apps.filter(a => !a.bundleURL.isNil() && a.bundleURL.URLByStandardizingPath.path.js === want);
-    if (argv[1] === 'activate') theirs.forEach(a => a.activateWithOptions(0));
-    return String(theirs.length);
+    const target = $.NSAppleEventDescriptor.descriptorWithProcessIdentifier(pid);
+    const event = $.NSAppleEventDescriptor.appleEventWithEventClassEventIDTargetDescriptorReturnIDTransactionID(
+        code('aevt'), code('quit'), target, -1, 0);
+    event.setAttributeDescriptorForKeyword($.NSAppleEventDescriptor.descriptorWithEnumCode(code(argv[1])), code('why?'));
+    // No reply asked for (kAENoReply); a nil descriptor means it was not sent.
+    const reply = event.sendEventWithOptionsTimeoutError(1, 10, null);
+    return reply.isNil() ? 'failed' : 'sent';
 }
 JS
-apps() { osascript -l JavaScript "$work/apps.js" "$@" 2>&1; }
+send_quit() { osascript -l JavaScript "$work/quit.js" "$@" 2>&1; }
 
 # A Debug copy with a settings change it cannot write: once its engine has
 # read the settings, a folder takes the file's place, then the change is
@@ -151,7 +132,7 @@ apps() { osascript -l JavaScript "$work/apps.js" "$@" 2>&1; }
 # the failure.
 unwritten_change() {
     start "$1" -allowSecondInstance YES || return 1
-    data="$work/$1/queue-focus"
+    data="$work/$1/queue-focus-debug"
     if ! logs_within "$pid" "SIGUSR1 changes a setting" 30; then
         echo "  the copy did not start"
         return 1
@@ -195,7 +176,7 @@ quit_in_time() {
 user_quits() {
     local sent
     running "$1" || return 1
-    sent=$(apps "$1" quit "")
+    sent=$(send_quit "$1" "")
     if [ "$sent" != sent ]; then
         echo "  the quit event was not sent: $sent"
         return 1
@@ -252,7 +233,7 @@ stop "$pid"
 if [ "${CHECK_LOGOUT:-}" != 1 ]; then
     skip "a logout during the alert (CHECK_LOGOUT=1 runs it)"
 elif unwritten_change logout && user_quits "$pid" && writable_for_the_quit && running "$pid"; then
-    sent=$(apps "$pid" quit rlgo)
+    sent=$(send_quit "$pid" rlgo)
     if [ "$sent" != sent ]; then
         fail "a logout during the alert: the quit event was not sent: $sent"
     elif ! exits_within "$pid" 10; then
@@ -273,74 +254,30 @@ else
 fi
 stop "$pid"
 
-# 4. The login item is read only by the copy that runs. Only while the
-# installed copy runs, so the copy started here is refused. The whole of
-# each record sfltool lists for Queue Focus, generation and all, before and
-# after, whatever came of the copy: a record moved and moved back differs in
-# its generation. As root sfltool lists every account's, each under a
-# heading with its user id: only this account's are kept. Records stay apart,
-# a blank line between them. Fails when sfltool cannot read them: sudo's
-# password not given, or no longer held.
-login_item() {
-    sudo -n sfltool dumpbtm 2>/dev/null | awk -v heading="Records for UID $(id -u) " '
-        BEGIN { RS = ""; ORS = "\n\n" }
-        /Records for UID/ { mine = index($0, heading) > 0; next }
-        mine && /[Qq]ueue ?[Ff]ocus|queuefocus/'
-}
-# Whether the records on standard input hold one for the installed copy, by
-# the URL sfltool gives it, whose disposition is enabled.
-enabled_at_installed() {
-    awk -v url="$installed_url" 'BEGIN { RS = "" }
-        index($0, url) && /Disposition: *\[enabled/ { found = 1 }
-        END { exit !found }'
-}
-# Unless the installed copy is known to run, the copy started here would not
-# be refused: it would run, and take the login item for itself. Asked first,
-# so as not to ask for a password in vain, and again last, just before the
-# copy starts, so that nothing waits in between. Sets `count`, what was found.
-installed_runs() {
-    count=$(apps "$installed" count)
-    [[ "$count" =~ ^[1-9][0-9]*$ ]]
-}
-if ! [ -t 0 ]; then
-    skip "a refused copy and the login item: no terminal for sudo to ask in"
-elif ! installed_runs; then
-    skip "a refused copy and the login item: the installed Queue Focus is not known to be running ($count)"
-elif ! sudo -v -p "check 4 reads the login items with sfltool, as an administrator. Password: " ||
-    ! before=$(login_item); then
-    skip "a refused copy and the login item: sfltool could not read the login items"
-elif ! enabled_at_installed <<<"$before"; then
-    skip "a refused copy and the login item: sfltool shows no enabled login item at $installed_url"
-elif ! installed_runs; then
-    skip "a refused copy and the login item: the installed Queue Focus is not known to be running ($count)"
-else
-    start second
-    refused=no
-    if exits_within "$pid" 15 && [ "$status" -eq 0 ] &&
-        logs_within "$pid" "another Queue Focus is already running" 5; then
-        refused=yes
-    fi
-    stop "$pid"
-    if ! after=$(login_item); then
-        fail "a refused copy and the login item: sfltool could not read the login items again"
-        echo "  if the second copy ran, open Queue Focus's Queue window once to take the login item back"
-    elif [ "$after" != "$before" ]; then
-        fail "a second copy moved the login item"
-        # The installed copy reads it again as it comes forward, which points
-        # it back, under a new generation; brought forward as it runs, never
-        # started.
-        apps "$installed" activate >/dev/null
-        sleep 3
-        if login_item | enabled_at_installed; then
-            echo "  restored: the installed copy took it back"
-        else
-            echo "  NOT restored: open Queue Focus's Queue window once to take it back"
-        fi
-    elif [ "$refused" != yes ]; then
-        fail "a second copy was not refused"
+# 4. Two copies must not run by accident: the second finds the first, and
+# quits before it opens a queue. The first is told it may run beside another,
+# so that a Debug copy open in Xcode does not stop the check.
+first=
+if start first -allowSecondInstance YES && first=$pid && logs_within "$first" "SIGUSR1 changes a setting" 30; then
+    if ! start second; then
+        fail "a second copy: it could not be started"
+    elif ! exits_within "$pid" 15; then
+        fail "a second copy: still running 15 s later"
+    elif [ "$status" -ne 0 ]; then
+        fail "a second copy: it exited with status $status"
+    elif ! logs_within "$pid" "another Queue Focus is already running" 5; then
+        fail "a second copy: it exited without saying why"
+    elif [ -e "$work/second/queue-focus-debug" ]; then
+        fail "a second copy: it opened a queue before it quit"
+    elif ! running "$first"; then
+        fail "a second copy: the first did not stay for it to find"
     else
-        pass "a refused copy leaves the login item alone"
+        pass "a second copy is refused"
     fi
+    [ "$pid" = "$first" ] || stop "$pid"
+else
+    fail "a second copy: the first did not start"
 fi
+stop "$first"
 
 [ "$failures" -eq 0 ]

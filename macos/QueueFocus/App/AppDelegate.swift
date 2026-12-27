@@ -47,7 +47,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
-        let dir = defaultDataDir()
+        let dir = Launch.dataDir
         let engine: QueueEngine
         do {
             engine = try QueueEngine(dir: dir)
@@ -311,15 +311,27 @@ enum Launch {
         ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
     }
 
-    /// Run beside the user's own copy, on data of its own, as the UI tests
-    /// and development builds run: `-allowSecondInstance YES`.
+    /// Where this copy keeps its data. A Debug build is an app of its own to
+    /// macOS, with its own identifier, defaults, login item and link scheme;
+    /// it keeps a queue of its own too. On the installed app's, whichever of
+    /// the two started second would find the data in use and quit.
+    static var dataDir: String {
+        #if DEBUG
+        defaultDataDir() + "-debug"
+        #else
+        defaultDataDir()
+        #endif
+    }
+
+    /// Run beside another copy, on data of its own, as the UI tests run:
+    /// `-allowSecondInstance YES`.
     static var allowsSecondInstance: Bool {
         UserDefaults.standard.bool(forKey: "allowSecondInstance")
     }
 
     /// Debug builds started with `-skipHotkeys YES`, as scripts/check-mac-quit.sh
-    /// starts them, leave the global shortcuts alone: setting them up writes
-    /// any missing default to the defaults the user's own copy shares.
+    /// starts them, leave the global shortcuts alone: the installed app may
+    /// run too, and a key that two apps hold acts in both.
     static var installsHotkeys: Bool {
         #if DEBUG
         !UserDefaults.standard.bool(forKey: "skipHotkeys")
@@ -338,10 +350,10 @@ enum Launch {
         return event.attributeDescriptor(forKeyword: AEKeyword(kAEQuitReason)) != nil
     }
 
-    /// Two copies would be two engines rewriting one task file. LaunchServices
-    /// stops a second launch of the same app bundle, but not of a second copy
-    /// of it, such as a development build beside the installed one. UI tests
-    /// use their own data and pass `-allowSecondInstance YES`.
+    /// Two copies would be two engines on one task file. LaunchServices stops
+    /// a second launch of the same app bundle, but not of a second copy of it,
+    /// such as one on the disk image beside the installed one. UI tests use
+    /// their own data and pass `-allowSecondInstance YES`.
     static var anotherInstanceIsRunning: Bool {
         guard !allowsSecondInstance,
               let id = Bundle.main.bundleIdentifier

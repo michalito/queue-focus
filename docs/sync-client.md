@@ -25,6 +25,9 @@ The default data directories are:
 - Linux: `~/.local/share/queue-focus`
 - Either platform with an absolute `XDG_DATA_HOME`: `$XDG_DATA_HOME/queue-focus`
 
+A Debug build of the Mac app adds `-debug` to the folder's name. To the server it
+is a device of its own, with its own enrollment.
+
 Quit Queue Focus, including its background/menu-bar service, before any
 operation that changes these files. The utility and new apps use an exclusive
 directory lock. Older app versions do not respect it and must be quit manually.

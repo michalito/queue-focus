@@ -139,7 +139,7 @@ final class WindowUITests: AppUITestCase {
         }
         app.typeKey("t", modifierFlags: [])
         waitForStore("t tags it") {
-            let data = try Data(contentsOf: self.dataHome.appendingPathComponent("queue-focus/tasks.json"))
+            let data = try Data(contentsOf: self.dataDir.appendingPathComponent("tasks.json"))
             return String(decoding: data, as: UTF8.self).contains("\"work\"")
         }
         app.typeKey("1", modifierFlags: [])

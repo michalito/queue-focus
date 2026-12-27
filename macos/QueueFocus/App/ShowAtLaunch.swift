@@ -4,9 +4,8 @@ import AppKit
 /// Views opened at launch, to look at them by eye without driving the app:
 /// `-showAtLaunch queue,board,settings,add,popover`, one or more, and
 /// `-showAtLaunchHeight` to make the windows taller. Debug
-/// builds only. With `XDG_DATA_HOME` on a folder of its own and
-/// `-allowSecondInstance YES`, a development build shows a made-up queue
-/// beside the installed app.
+/// builds only. With `XDG_DATA_HOME` on a folder of its own, the build shows
+/// a made-up queue rather than the one Debug builds keep.
 @MainActor
 enum ShowAtLaunch {
     static func schedule(_ defaults: UserDefaults, windows: AppWindows, quickAdd: QuickAddController?,
