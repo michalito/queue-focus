@@ -4,10 +4,9 @@ mod service;
 mod ui;
 mod wait;
 
-use adw::prelude::*;
+use gtk::prelude::*;
 use gtk::{gio, glib};
 use qf_core::{EngineError, Outcome, Submitted};
-use std::rc::Rc;
 use ui::Page;
 
 pub const APP_ID: &str = "org.queuefocus.QueueFocus";
@@ -63,44 +62,6 @@ fn main() -> glib::ExitCode {
     }
     let app = app::QfApplication::new(APP_ID);
 
-    app.connect_startup(|app| {
-        if let Err(error) = app.initialize() {
-            eprintln!("queue-focus: {error}; refusing to start to protect the task file");
-            app.quit();
-            return;
-        }
-        ui::load_css();
-        ui::apply_theme(app.service().settings().theme);
-        wait::listen(&app.service());
-        // Writes changed settings and keeps the reminder's schedule.
-        app.service().run_on_main_loop();
-        gtk::Window::set_default_icon_name(APP_ID);
-        // Keep running with no windows so the top-bar extension always has a service.
-        std::mem::forget(app.hold());
-    });
-
-    // Settings changes are written a moment after they are made; the moment
-    // the process ends is the one time that wait cannot be afforded.
-    app.connect_shutdown(|app| {
-        if app.ready() {
-            wait::abandon();
-            app.service().flush();
-        }
-    });
-
-    app.connect_activate(|app| {
-        if app.ready() {
-            app.ui().show(Page::Queue);
-        }
-    });
-
-    app.connect_command_line(|app, cmd| {
-        if !app.ready() {
-            return glib::ExitCode::from(1);
-        }
-        glib::ExitCode::from(run_command(app, cmd, &app.ui(), &app.service()) as u8)
-    });
-
     if !restart {
         // A command waiting for the server's answer holds the service's
         // command line open. A service lost meanwhile ends it with an error,
@@ -119,6 +80,9 @@ fn main() -> glib::ExitCode {
             None
         };
         let code = app.run();
+        if app.failed() {
+            return glib::ExitCode::FAILURE;
+        }
         // Every answer the service gives a waiting command is its own status;
         // 1 is what a lost one comes to, or a change refused before it was
         // sent, by a service still there. Only a service known to have taken
@@ -306,9 +270,13 @@ fn poll(done: impl Fn() -> bool) -> bool {
 fn run_command(
     app: &app::QfApplication,
     cmd: &gio::ApplicationCommandLine,
-    ui: &Rc<ui::Ui>,
-    service: &service::SharedService,
+    open: &app::Open,
 ) -> i32 {
+    let app::Open {
+        service,
+        ui,
+        waiters,
+    } = open;
     let args: Vec<String> = cmd
         .arguments()
         .iter()
@@ -324,22 +292,9 @@ fn run_command(
         Some("service") => {}
         // The remote that sends `restart` starts the service again itself.
         Some("quit") | Some("restart") => {
-            // Settings not written yet are written now, while there is still
-            // someone to tell what went wrong: whoever asked the service to
-            // stop, and the top bar. A window would close before it was read.
-            let problem = service.write_settings();
-            let conn = app.dbus_connection();
-            if let Some(problem) = &problem {
-                eprintln!("queue-focus: {problem}");
+            if let Some(problem) = app.stop() {
                 cmd.printerr_literal(&format!("queue-focus: warning: {problem}\n"));
-                if let Some(conn) = &conn {
-                    dbus::warn(conn, problem);
-                }
             }
-            if let Some(conn) = &conn {
-                dbus::announce_stopping(conn);
-            }
-            app.quit();
         }
         Some("version") | Some("--version") => {
             cmd.print_literal(concat!("queue-focus ", env!("CARGO_PKG_VERSION"), "\n"));
@@ -357,7 +312,7 @@ fn run_command(
                 },
                 Ok(Submitted::Pending(command)) => {
                     let done = format!("done: {}\n", title.unwrap_or_default());
-                    return sent(service, cmd, command, wait, done);
+                    return sent(waiters, service, cmd, command, wait, done);
                 }
                 Err(e) => {
                     cmd.printerr_literal(&format!("queue-focus: {e}\n"));
@@ -387,7 +342,14 @@ fn run_command(
                         cmd.print_literal(&format!("added #{id}\n"));
                     }
                     Ok(Submitted::Pending(command)) => {
-                        return sent(service, cmd, command, wait, "added to Now\n".into());
+                        return sent(
+                            waiters,
+                            service,
+                            cmd,
+                            command,
+                            wait,
+                            "added to Now\n".into(),
+                        );
                     }
                     Err(EngineError::InvalidArgument(message)) if message == "empty title" => {
                         cmd.printerr_literal("nothing to add\n");
@@ -430,6 +392,7 @@ fn pending(cmd: &gio::ApplicationCommandLine, command: qf_core::sync::Id) -> i32
 /// waits for the server's answer, saying `applied` if it is done; else it is
 /// pending. Waiting, the status returned stands until the answer replaces it.
 fn sent(
+    waiters: &std::rc::Rc<wait::Waiters>,
     service: &service::SharedService,
     cmd: &gio::ApplicationCommandLine,
     command: qf_core::sync::Id,
@@ -438,7 +401,7 @@ fn sent(
 ) -> i32 {
     match wait {
         Some(secs) => {
-            wait::wait(service, cmd, command, secs, applied);
+            waiters.wait(service, cmd, command, secs, applied);
             PENDING_STATUS
         }
         None => pending(cmd, command),

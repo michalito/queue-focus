@@ -357,6 +357,23 @@ with tempfile.TemporaryDirectory(prefix="qf-sync-native-") as temporary:
         relaunch(b)
         wait_for(lambda: state(b)["sync"]["pending"] == 0 and state(b)["current"]["title"] != before,
                  "the completion applied once the service is back", timeout=40)
+        # A service told to stop while a command waits ends it as waiting.
+        ready(b)
+        before = state(b)["current"]["title"]
+        server.send_signal(signal.SIGSTOP)
+        try:
+            left = subprocess.Popen([str(BIN / "queue-focus"), "done", "--wait=60"], env=b["env"],
+                                    text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            wait_for(lambda: state(b)["sync"]["focus_command"] is not None, "the completion sent")
+            run([BIN / "queue-focus", "quit"], b["env"])
+            out, err = left.communicate(timeout=30)
+        finally:
+            server.send_signal(signal.SIGCONT)
+        assert left.returncode == 3 and PENDING.search(out), (left.returncode, out, err)
+        b["app"].wait(timeout=5)
+        relaunch(b)
+        wait_for(lambda: state(b)["sync"]["pending"] == 0 and (state(b)["current"] or {}).get("title") != before,
+                 "that completion applied once the service is back", timeout=40)
         # Only `--wait` and `--wait=SECS` are options, and `--` ends them.
         added = cli(b, "add", "--", "--waiting")
         assert added.returncode == 0, (added.returncode, added.stdout, added.stderr)

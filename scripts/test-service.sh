@@ -106,6 +106,10 @@ service_running() {
     --method org.freedesktop.DBus.NameHasOwner "$NAME" 2>/dev/null | grep -q true
 }
 
+service_gone() {
+  ! service_running
+}
+
 signal_count() {
   grep -c "$IFACE.$1 " "$SIGNALS" || true
 }
@@ -132,6 +136,17 @@ waited=0
 waited_err=$("$BIN" done --wait 2>&1 >/dev/null) || waited=$?
 [ "$waited" -eq 1 ] || fail "done --wait with no service exited $waited, not 1"
 grep -q "the service is not ready" <<<"$waited_err" || fail "done --wait did not say why: $waited_err"
+# It owns its name before it opens the queue, so a client can reach it before
+# it knows that it cannot: whoever asks meanwhile is told why, not cut off.
+wait_for 10 "the service that command started has gone" service_gone
+"$BIN" service 2>/dev/null &
+service_pid=$!
+wait_for 10 "the service that cannot start owns its name" service_running
+expect_error GetState org.queuefocus.Error.Persistence "could not read $DATA/tasks.json"
+status=0
+wait "$service_pid" || status=$?
+[ "$status" -eq 1 ] || fail "a service that could not start exited $status, not 1"
+wait_for 10 "it lets go of its name" service_gone
 rm "$DATA/tasks.json"
 
 # ---- start it, with a settings file it cannot read ---------------------------
@@ -328,5 +343,35 @@ stored = json.load(open(sys.argv[1]))
 titles = sorted(t["title"] for t in stored["tasks"])
 assert titles == ["beside it", "fix login", "from the cli", "not yet crash-safe", "ship it"], titles
 PY
+
+# ---- stopped by a signal ----------------------------------------------------------
+
+# A signal to end is a request to stop, as `quit` is: what the settings
+# writer had not written yet is written, and the top bar is told not to take
+# it for a crash.
+rmdir "$DATA/settings.json"
+interval=20
+for signal in TERM INT HUP; do
+  interval=$((interval + 1))
+  # Made to take SIGINT, which a script's background jobs ignore.
+  python3 -c 'import os, signal, sys
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+os.execv(sys.argv[1], sys.argv[1:])' "$BIN" service >"$TEST_ROOT/service.log" 2>&1 &
+  service_pid=$!
+  wait_for 10 "the service owns its name again" service_running
+  call GetState >/dev/null
+  stopping=$(signal_count Stopping)
+  call SetSettings "{\"interval_min\": $interval}" >/dev/null
+  kill -s "$signal" "$service_pid"
+  status=0
+  wait "$service_pid" || status=$?
+  [ "$status" -eq 0 ] || fail "SIG$signal ended the service with $status: $(cat "$TEST_ROOT/service.log")"
+  python3 -c 'import json, sys; sys.exit(json.load(open(sys.argv[1]))["interval_min"] != int(sys.argv[2]))' \
+    "$DATA/settings.json" "$interval" || fail "SIG$signal lost a settings change"
+  stopped() { [ "$(signal_count Stopping)" -gt "$stopping" ]; }
+  wait_for 10 "Stopping is broadcast on SIG$signal" stopped
+done
+
 echo "service integration passed: every D-Bus method, its errors and signals, the windows," \
-  "a flash, the command line, a durability warning, a failed save, and shutdown"
+  "a flash, the command line, a durability warning, a failed save, a failed start," \
+  "and shutdown, asked for and by signal"

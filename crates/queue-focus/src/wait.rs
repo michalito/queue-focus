@@ -10,6 +10,7 @@ use gtk::glib;
 use gtk::prelude::*;
 use qf_core::sync::{Id, ReceiptOutcome, Settlement};
 use std::cell::RefCell;
+use std::rc::Rc;
 
 /// How long `--wait` waits when not told: long enough for a server that can
 /// be reached to answer, after an attempt that timed out and one more.
@@ -21,100 +22,105 @@ struct Waiter {
     command: Id,
     line: gio::ApplicationCommandLine,
     applied: String,
-    deadline: Option<glib::SourceId>,
+    deadline: glib::SourceId,
 }
 
-thread_local! {
-    static WAITING: RefCell<Vec<Waiter>> = const { RefCell::new(Vec::new()) };
+/// The command lines this service holds open.
+#[derive(Default)]
+pub struct Waiters {
+    waiting: RefCell<Vec<Waiter>>,
 }
 
-/// Hear the server's receipts, for as long as the service runs.
-pub fn listen(service: &SharedService) {
-    service.on_settled(settle);
-}
-
-/// Hold `line` open until the receipt for `command` comes, then say
-/// `applied`, or why the change was refused; or, after `secs`, that it is
-/// still waiting. The command's id is said at once, where it is no answer,
-/// so whoever waits can look for the change should the service go first.
-/// The receipt may have come already: the status keeps the last one.
-pub fn wait(
-    service: &SharedService,
-    line: &gio::ApplicationCommandLine,
-    command: Id,
-    secs: u32,
-    applied: String,
-) {
-    line.printerr_literal(&format!("{}\n", qf_core::pending_message(command)));
-    // Nothing more is read from the command line's input, which would hold
-    // whatever writes to it until the answer comes.
-    if let Some(input) = line.stdin() {
-        let _ = input.close(gio::Cancellable::NONE);
+impl Waiters {
+    /// None yet, to be settled by the receipts `service` hears of.
+    pub fn listen(service: &SharedService) -> Rc<Waiters> {
+        let waiters = Rc::new(Waiters::default());
+        let weak = Rc::downgrade(&waiters);
+        service.on_settled(move |settlement| {
+            if let Some(waiters) = weak.upgrade() {
+                waiters.settle(settlement);
+            }
+        });
+        waiters
     }
-    let deadline = glib::timeout_add_seconds_local_once(secs, move || {
-        if let Some(waiter) = take(command) {
-            still_waiting(waiter);
+
+    /// Hold `line` open until the receipt for `command` comes, then say
+    /// `applied`, or why the change was refused; or, after `secs`, that it is
+    /// still waiting. The command's id is said at once, where it is no answer,
+    /// so whoever waits can look for the change should the service go first.
+    /// The receipt may have come already: the status keeps the last one.
+    pub fn wait(
+        self: &Rc<Self>,
+        service: &SharedService,
+        line: &gio::ApplicationCommandLine,
+        command: Id,
+        secs: u32,
+        applied: String,
+    ) {
+        line.printerr_literal(&format!("{}\n", qf_core::pending_message(command)));
+        // Nothing more is read from the command line's input, which would hold
+        // whatever writes to it until the answer comes.
+        if let Some(input) = line.stdin() {
+            let _ = input.close(gio::Cancellable::NONE);
         }
-    });
-    WAITING.with(|waiting| {
-        waiting.borrow_mut().push(Waiter {
+        let weak = Rc::downgrade(self);
+        let deadline = glib::timeout_add_seconds_local_once(secs, move || {
+            // The timer has run, so there is none to take away.
+            if let Some(waiter) = weak.upgrade().and_then(|w| w.take(command)) {
+                still_waiting(&waiter);
+            }
+        });
+        self.waiting.borrow_mut().push(Waiter {
             command,
             line: line.clone(),
             applied,
-            deadline: Some(deadline),
-        })
-    });
-    let last = service
-        .engine()
-        .sync_status()
-        .and_then(|s| s.last_focus_settlement.clone());
-    if let Some(settlement) = last {
-        settle(&settlement);
-    }
-}
-
-/// The service is stopping: each command still waiting ends as still
-/// waiting, which it is.
-pub fn abandon() {
-    let waiting = WAITING.with(|waiting| std::mem::take(&mut *waiting.borrow_mut()));
-    for mut waiter in waiting {
-        if let Some(deadline) = waiter.deadline.take() {
-            deadline.remove();
-        }
-        still_waiting(waiter);
-    }
-}
-
-fn settle(settlement: &Settlement) {
-    let Some(mut waiter) = take(settlement.command) else {
-        return;
-    };
-    if let Some(deadline) = waiter.deadline.take() {
-        deadline.remove();
-    }
-    match &settlement.outcome {
-        ReceiptOutcome::Applied { .. } => {
-            waiter.line.print_literal(&waiter.applied);
-            finish(&waiter.line, 0);
-        }
-        ReceiptOutcome::Rejected { reason } => {
-            waiter
-                .line
-                .printerr_literal(&format!("queue-focus: the server refused it: {reason}\n"));
-            finish(&waiter.line, crate::REFUSED_STATUS);
+            deadline,
+        });
+        let last = service
+            .engine()
+            .sync_status()
+            .and_then(|status| status.last_focus_settlement.clone());
+        if let Some(settlement) = last {
+            self.settle(&settlement);
         }
     }
-}
 
-fn take(command: Id) -> Option<Waiter> {
-    WAITING.with(|waiting| {
-        let mut waiting = waiting.borrow_mut();
+    /// The service is stopping: each command still waiting ends as still
+    /// waiting, which it is.
+    pub fn abandon(&self) {
+        for waiter in self.waiting.take() {
+            still_waiting(&waiter);
+            waiter.deadline.remove();
+        }
+    }
+
+    fn settle(&self, settlement: &Settlement) {
+        let Some(waiter) = self.take(settlement.command) else {
+            return;
+        };
+        match &settlement.outcome {
+            ReceiptOutcome::Applied { .. } => {
+                waiter.line.print_literal(&waiter.applied);
+                finish(&waiter.line, 0);
+            }
+            ReceiptOutcome::Rejected { reason } => {
+                waiter
+                    .line
+                    .printerr_literal(&format!("queue-focus: the server refused it: {reason}\n"));
+                finish(&waiter.line, crate::REFUSED_STATUS);
+            }
+        }
+        waiter.deadline.remove();
+    }
+
+    fn take(&self, command: Id) -> Option<Waiter> {
+        let mut waiting = self.waiting.borrow_mut();
         let index = waiting.iter().position(|w| w.command == command)?;
         Some(waiting.remove(index))
-    })
+    }
 }
 
-fn still_waiting(waiter: Waiter) {
+fn still_waiting(waiter: &Waiter) {
     let status = crate::pending(&waiter.line, waiter.command);
     finish(&waiter.line, status);
 }
