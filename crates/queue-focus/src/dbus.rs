@@ -85,13 +85,104 @@ pub fn export(
     let app = app.downgrade();
     conn.register_object(PATH, &iface)
         .method_call(move |_conn, _sender, _path, _iface, method, params, inv| {
-            if let Some(app) = app.upgrade() {
-                app.dispatch(method, params, inv);
-            } else {
-                inv.return_dbus_error(ERR_PERSISTENCE, "Queue Focus is stopping.");
+            let Some(app) = app.upgrade() else {
+                return inv.return_dbus_error(ERR_PERSISTENCE, "Queue Focus is stopping.");
+            };
+            match Call::read(method, &params) {
+                Ok(call) => app.dispatch(call, inv),
+                Err(why) => inv.return_dbus_error(ERR_INVALID_ARGS, why),
             }
         })
         .build()
+}
+
+/// A call of one of the interface's methods, its arguments read.
+#[derive(Debug, PartialEq)]
+pub enum Call {
+    GetState,
+    Add {
+        text: String,
+        /// `None` is the engine's choice: Now while it is empty, else the
+        /// one the user chose in Settings.
+        bucket: Option<Bucket>,
+    },
+    CompleteCurrent,
+    Complete(u64),
+    UndoComplete(u64),
+    TogglePause,
+    Promote(u64),
+    Remove(u64),
+    Move {
+        id: u64,
+        bucket: Bucket,
+        /// `None` is the end of the bucket.
+        index: Option<usize>,
+    },
+    SetTag {
+        id: u64,
+        tag: Option<Tag>,
+    },
+    /// `Show`, by what it is asked to show.
+    ShowPage(Page),
+    ShowQuickAdd,
+    Toggle,
+    Hide,
+    GetSettings,
+    GetProblems,
+    /// The patch stays in the message it came in, so that one too long to be
+    /// taken is refused without a copy being made of it.
+    SetSettings(glib::Variant),
+}
+
+impl Call {
+    /// Read a call of `method`, or say what is wrong with it. GDBus has held
+    /// the method and the types of `params` to the interface above already.
+    fn read(method: &str, params: &glib::Variant) -> Result<Call, &'static str> {
+        fn args<T: glib::variant::FromVariant>(params: &glib::Variant) -> Result<T, &'static str> {
+            params.get().ok_or("wrong arguments")
+        }
+        let id = || args::<(u64,)>(params).map(|(id,)| id);
+        Ok(match method {
+            "GetState" => Call::GetState,
+            "Add" => {
+                let (text, bucket) = args::<(String, String)>(params)?;
+                let bucket = Bucket::parse(&bucket);
+                Call::Add { text, bucket }
+            }
+            "CompleteCurrent" => Call::CompleteCurrent,
+            "Complete" => Call::Complete(id()?),
+            "UndoComplete" => Call::UndoComplete(id()?),
+            "TogglePause" => Call::TogglePause,
+            "Promote" => Call::Promote(id()?),
+            "Remove" => Call::Remove(id()?),
+            "Move" => {
+                let (id, bucket, index) = args::<(u64, String, i32)>(params)?;
+                Call::Move {
+                    id,
+                    bucket: Bucket::parse(&bucket).ok_or("bad bucket")?,
+                    index: usize::try_from(index).ok(),
+                }
+            }
+            "SetTag" => {
+                let (id, tag) = args::<(u64, String)>(params)?;
+                let tag = match tag.as_str() {
+                    "" => None,
+                    tag => Some(Tag::parse(tag).ok_or("bad tag")?),
+                };
+                Call::SetTag { id, tag }
+            }
+            "Show" => match args::<(String,)>(params)?.0.as_str() {
+                "add" => Call::ShowQuickAdd,
+                "toggle" => Call::Toggle,
+                page => Call::ShowPage(Page::parse(page)),
+            },
+            "Hide" => Call::Hide,
+            "GetSettings" => Call::GetSettings,
+            "GetProblems" => Call::GetProblems,
+            "SetSettings" => Call::SetSettings(params.try_child_value(0).ok_or("wrong arguments")?),
+            _ => return Err("unknown method"),
+        })
+    }
 }
 
 /// The service's side of the session bus: the signals it sends, and the
@@ -221,131 +312,76 @@ impl Bus {
         }
     }
 
-    /// Each method is one engine request. Only the argument parsing and the
-    /// reply are D-Bus's.
-    pub fn handle(
+    /// Do what `call` asks, and answer it. Each method that changes the queue
+    /// or the settings is one engine request.
+    pub fn answer(
         &self,
         service: &SharedService,
         ui: &Rc<Ui>,
-        method: &str,
-        params: glib::Variant,
+        call: Call,
         inv: gio::DBusMethodInvocation,
     ) {
-        let bad = |inv: gio::DBusMethodInvocation, msg: &str| {
-            inv.return_dbus_error(ERR_INVALID_ARGS, msg);
+        let return_json = |inv: gio::DBusMethodInvocation, json: String| {
+            inv.return_value(Some(&(json,).to_variant()))
         };
-        match method {
-            "GetState" => {
-                let json = service.engine().state_json();
-                inv.return_value(Some(&(json,).to_variant()))
-            }
-            "Add" => {
-                let Some((text, bucket)) = params.get::<(String, String)>() else {
-                    return bad(inv, "expected (ss)");
-                };
-                // An unnamed bucket is the engine's choice: Now while it is empty,
-                // else the one the user chose in Settings.
-                let result = service.request(|e| e.add(&text, Bucket::parse(&bucket)));
+        let nothing = |()| None;
+        match call {
+            Call::GetState => return_json(inv, service.engine().state_json()),
+            Call::GetSettings => return_json(inv, service.engine().settings_json()),
+            Call::GetProblems => return_json(inv, self.told.borrow_mut().json(Instant::now())),
+            Call::Add { text, bucket } => {
+                let result = service.request(|e| e.add(&text, bucket));
                 self.reply(inv, result, |id| Some((id,).to_variant()));
             }
             // Replies with id 0 and an empty title when Now was empty.
-            "CompleteCurrent" => {
-                let result = service.request(|e| e.complete_current());
+            Call::CompleteCurrent => {
+                let result = service.complete_current();
                 self.reply(inv, result, |done| {
                     let (id, title) = done.map(|t| (t.id, t.title)).unwrap_or_default();
                     Some((id, title).to_variant())
                 });
             }
-            "Complete" | "Promote" | "Remove" => {
-                let Some((id,)) = params.get::<(u64,)>() else {
-                    return bad(inv, "expected (t)");
-                };
-                let result = service.request(|e| match method {
-                    "Complete" => e.complete(id),
-                    "Promote" => e.promote(id),
-                    _ => e.remove(id),
-                });
-                self.reply(inv, result, |()| None);
-            }
-            "UndoComplete" => {
-                let Some((id,)) = params.get::<(u64,)>() else {
-                    return bad(inv, "expected (t)");
-                };
+            Call::Complete(id) => self.reply(inv, service.request(|e| e.complete(id)), nothing),
+            Call::Promote(id) => self.reply(inv, service.request(|e| e.promote(id)), nothing),
+            Call::Remove(id) => self.reply(inv, service.request(|e| e.remove(id)), nothing),
+            Call::UndoComplete(id) => {
                 let result = service.request(|e| e.undo_complete(id));
                 self.reply(inv, result, |undone| Some((undone,).to_variant()));
             }
             // Replies false when there is no running or paused clock to toggle.
-            "TogglePause" => {
+            Call::TogglePause => {
                 let result = service.request(|e| e.toggle_pause());
                 self.reply(inv, result, |toggled| Some((toggled,).to_variant()));
             }
-            "Move" => {
-                let Some((id, bucket, index)) = params.get::<(u64, String, i32)>() else {
-                    return bad(inv, "expected (tsi)");
-                };
-                let Some(bucket) = Bucket::parse(&bucket) else {
-                    return bad(inv, "bad bucket");
-                };
-                // A negative index is the end of the bucket.
-                let index = usize::try_from(index).ok();
+            Call::Move { id, bucket, index } => {
                 let result = service.request(|e| e.move_to(id, bucket, index));
-                self.reply(inv, result, |()| None);
+                self.reply(inv, result, nothing);
             }
-            "SetTag" => {
-                let Some((id, tag)) = params.get::<(u64, String)>() else {
-                    return bad(inv, "expected (ts)");
-                };
-                let tag = if tag.is_empty() {
-                    None
-                } else {
-                    match Tag::parse(&tag) {
-                        Some(t) => Some(t),
-                        None => return bad(inv, "bad tag"),
-                    }
-                };
-                let result = service.request(|e| e.set_tag(id, tag));
-                self.reply(inv, result, |()| None);
+            Call::SetTag { id, tag } => {
+                self.reply(inv, service.request(|e| e.set_tag(id, tag)), nothing);
             }
-            "Show" => {
-                let Some((view,)) = params.get::<(String,)>() else {
-                    return bad(inv, "expected (s)");
-                };
-                match view.as_str() {
-                    "add" => ui.quick_add_dialog(),
-                    "toggle" => ui.toggle(),
-                    v => ui.show(Page::parse(v)),
-                }
-                inv.return_value(None);
-            }
-            "Hide" => {
-                ui.hide();
-                inv.return_value(None);
-            }
-            "GetSettings" => {
-                let json = service.engine().settings_json();
-                inv.return_value(Some(&(json,).to_variant()))
-            }
-            "GetProblems" => {
-                let json = self.told.borrow_mut().json(Instant::now());
-                inv.return_value(Some(&(json,).to_variant()))
-            }
-            "SetSettings" => {
-                // GDBus validates this against the introspection signature before
-                // dispatch. Borrow the string so an oversized call is rejected
-                // without first copying its entire body into a Rust String.
-                let Some(json_arg) = params.try_child_value(0) else {
-                    return bad(inv, "expected (s)");
-                };
-                let Some(json) = json_arg.str() else {
-                    return bad(inv, "expected (s)");
-                };
-                match service.request(|e| e.set_settings(json).map(|_| e.settings_json())) {
-                    Ok(settings) => inv.return_value(Some(&(settings,).to_variant())),
+            Call::SetSettings(patch) => {
+                let patch = patch.str().unwrap_or_default();
+                match service.request(|e| e.set_settings(patch).map(|_| e.settings_json())) {
+                    Ok(settings) => return_json(inv, settings),
                     Err(e) => reply_error(inv, e),
                 }
             }
-            _ => {
-                inv.return_dbus_error("org.freedesktop.DBus.Error.UnknownMethod", "unknown method")
+            Call::ShowPage(page) => {
+                ui.show(page);
+                inv.return_value(None);
+            }
+            Call::ShowQuickAdd => {
+                ui.quick_add_dialog();
+                inv.return_value(None);
+            }
+            Call::Toggle => {
+                ui.toggle();
+                inv.return_value(None);
+            }
+            Call::Hide => {
+                ui.hide();
+                inv.return_value(None);
             }
         }
     }
@@ -402,6 +438,118 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    /// The interface's methods, each with the types of what it is given. GIO
+    /// has them, but its bindings do not.
+    fn methods() -> impl Iterator<Item = (&'static str, String)> {
+        let until = |text: &'static str, end: &str| text.split(end).next().unwrap();
+        XML.split("<method name=\"").skip(1).map(move |method| {
+            let given = method
+                .split("<arg type=\"")
+                .skip(1)
+                .filter(|arg| until(arg, "/>").contains("direction=\"in\""));
+            (
+                until(method, "\""),
+                given.map(|arg| until(arg, "\"")).collect(),
+            )
+        })
+    }
+
+    /// Every method the interface has is read, from arguments of the types it
+    /// gives them, and nothing else is.
+    #[test]
+    fn every_method_of_the_interface_is_read() {
+        let one = (1u64,).to_variant();
+        let show = |view: &str| (view,).to_variant();
+        let calls = [
+            ("GetState", ().to_variant(), Call::GetState),
+            (
+                "Add",
+                ("a #w", "l").to_variant(),
+                Call::Add {
+                    text: "a #w".into(),
+                    bucket: Some(Bucket::Later),
+                },
+            ),
+            // Documented: a bucket there is none of is none named.
+            (
+                "Add",
+                ("a", "bogus").to_variant(),
+                Call::Add {
+                    text: "a".into(),
+                    bucket: None,
+                },
+            ),
+            ("CompleteCurrent", ().to_variant(), Call::CompleteCurrent),
+            ("Complete", one.clone(), Call::Complete(1)),
+            ("UndoComplete", one.clone(), Call::UndoComplete(1)),
+            ("TogglePause", ().to_variant(), Call::TogglePause),
+            ("Promote", one.clone(), Call::Promote(1)),
+            ("Remove", one, Call::Remove(1)),
+            (
+                "Move",
+                (1u64, "side", 2i32).to_variant(),
+                Call::Move {
+                    id: 1,
+                    bucket: Bucket::Side,
+                    index: Some(2),
+                },
+            ),
+            (
+                "Move",
+                (1u64, "side", -1i32).to_variant(),
+                Call::Move {
+                    id: 1,
+                    bucket: Bucket::Side,
+                    index: None,
+                },
+            ),
+            (
+                "SetTag",
+                (1u64, "p").to_variant(),
+                Call::SetTag {
+                    id: 1,
+                    tag: Some(Tag::Personal),
+                },
+            ),
+            (
+                "SetTag",
+                (1u64, "").to_variant(),
+                Call::SetTag { id: 1, tag: None },
+            ),
+            ("Show", show("board"), Call::ShowPage(Page::Board)),
+            ("Show", show("nonsense"), Call::ShowPage(Page::Queue)),
+            ("Show", show("add"), Call::ShowQuickAdd),
+            ("Show", show("toggle"), Call::Toggle),
+            ("Hide", ().to_variant(), Call::Hide),
+            ("GetSettings", ().to_variant(), Call::GetSettings),
+            ("GetProblems", ().to_variant(), Call::GetProblems),
+            (
+                "SetSettings",
+                ("{}",).to_variant(),
+                Call::SetSettings("{}".to_variant()),
+            ),
+        ];
+        for (method, types) in methods() {
+            let mut read = calls.iter().filter(|(name, ..)| *name == method).peekable();
+            assert!(read.peek().is_some(), "{method} is not read");
+            for (_, params, _) in read {
+                assert_eq!(params.type_().as_str(), format!("({types})"), "{method}");
+            }
+        }
+        for (method, params, call) in calls {
+            assert_eq!(Call::read(method, &params), Ok(call), "{method}");
+        }
+        for (method, params, why) in [
+            ("Move", (1u64, "bogus", 0i32).to_variant(), "bad bucket"),
+            ("Move", (1u64, "", 0i32).to_variant(), "bad bucket"),
+            ("SetTag", (1u64, "x").to_variant(), "bad tag"),
+            ("Nonsense", ().to_variant(), "unknown method"),
+        ] {
+            assert_eq!(Call::read(method, &params), Err(why), "{method}");
+        }
+        assert_eq!(methods().count(), 15);
     }
 
     /// Problems told on the bus are kept to be read, newest last, for a

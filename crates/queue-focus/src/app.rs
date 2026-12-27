@@ -11,7 +11,7 @@
 
 use crate::cli::Status;
 use crate::commands;
-use crate::dbus::{self, Bus};
+use crate::dbus::{self, Bus, Call};
 use crate::service::{Service, SharedService};
 use crate::ui::{self, Page, Ui};
 use crate::wait::Waiters;
@@ -34,8 +34,7 @@ const STOPPING: &str = "Queue Focus is stopping.";
 
 /// A D-Bus call that came before the queue was open.
 struct EarlyCall {
-    method: String,
-    params: glib::Variant,
+    call: Call,
     invocation: gio::DBusMethodInvocation,
 }
 
@@ -227,7 +226,7 @@ impl QfApplication {
             ui,
         });
         for call in self.enter(Stage::Open(open.clone())) {
-            self.answer(&open, &call.method, call.params, call.invocation);
+            self.answer(&open, call.call, call.invocation);
         }
         // Writes changed settings and keeps the reminder's schedule.
         open.service.run_on_main_loop();
@@ -265,39 +264,24 @@ impl QfApplication {
 
     /// A call on our object: answered, kept until the queue is open, or told
     /// why there is none.
-    pub fn dispatch(
-        &self,
-        method: &str,
-        params: glib::Variant,
-        invocation: gio::DBusMethodInvocation,
-    ) {
+    pub fn dispatch(&self, call: Call, invocation: gio::DBusMethodInvocation) {
         if let Stage::Starting(early) = &mut *self.imp().stage.borrow_mut() {
             if early.len() < MAX_EARLY_CALLS {
-                early.push(EarlyCall {
-                    method: method.into(),
-                    params,
-                    invocation,
-                });
+                early.push(EarlyCall { call, invocation });
             } else {
                 invocation.return_dbus_error(dbus::ERR_STARTING, STARTING);
             }
             return;
         }
         match self.opened() {
-            Ok(open) => self.answer(&open, method, params, invocation),
+            Ok(open) => self.answer(&open, call, invocation),
             Err(why) => invocation.return_dbus_error(dbus::ERR_PERSISTENCE, &why),
         }
     }
 
-    fn answer(
-        &self,
-        open: &Open,
-        method: &str,
-        params: glib::Variant,
-        invocation: gio::DBusMethodInvocation,
-    ) {
+    fn answer(&self, open: &Open, call: Call, invocation: gio::DBusMethodInvocation) {
         let bus = self.bus().expect("a call came over the bus");
-        bus.handle(&open.service, &open.ui, method, params, invocation);
+        bus.answer(&open.service, &open.ui, call, invocation);
     }
 
     /// Stop the service, because it was asked to: the one way it ends, but
