@@ -48,6 +48,11 @@ impl Session {
             // Nothing to hide or to stop, and nothing to start for it.
             (Command::Hide | Command::Quit, None) => Ok(Status::Done.into()),
             (Command::Quit, Some(owner)) => self.stop(&owner),
+            (Command::Hide, Some(owner)) => match self.forward(command, &owner) {
+                // Its windows went with it.
+                _ if self.gone(&owner)? => Ok(Status::Done.into()),
+                hidden => hidden.map(|(code, _)| code),
+            },
             (Command::Restart, running) => {
                 // However it went, it is gone, which is what was wanted.
                 if let Some(owner) = running {
@@ -57,8 +62,8 @@ impl Session {
                 Ok(Status::Done.into())
             }
             _ => {
-                self.await_service()?;
-                let (code, lost) = self.forward(command)?;
+                let owner = self.await_service()?;
+                let (code, lost) = self.forward(command, &owner)?;
                 if lost && command.waits() {
                     crate::complain("the service stopped before the server answered; the change it sent may still be applied");
                     return Ok(Status::Pending.into());
@@ -68,28 +73,49 @@ impl Session {
         }
     }
 
-    /// Have the service run `command`: what the exit status is, and whether
-    /// that may be only an answer lost with the service. An error is a command
-    /// that was not sent.
-    fn forward(&self, command: &Command) -> Result<(glib::ExitCode, bool), String> {
-        // A launcher does not become the service where there is none: it fails.
+    /// Have the service that is `owner` run `command`: what the exit status
+    /// is, and whether that may be only an answer lost with the service. An
+    /// error is a command that was not sent.
+    ///
+    /// GApplication would send it to whoever has the service's name by then,
+    /// and have the bus start a service if nobody has. What it sends is
+    /// addressed to `owner` instead, which nobody else ever is.
+    fn forward(&self, command: &Command, owner: &str) -> Result<(glib::ExitCode, bool), String> {
+        let to = owner.to_string();
+        let addressed = self.0.add_filter(move |_, message, incoming| {
+            if incoming || message.destination().as_deref() != Some(APP_ID) {
+                return Some(message.clone());
+            }
+            // One that cannot be addressed is not sent.
+            let message = message.copy().ok()?;
+            message.set_destination(Some(&to));
+            Some(message)
+        });
+        let ended = self.launch(command);
+        self.0.remove_filter(addressed);
+        let code = ended?;
+        if code == Status::Unsent.into() {
+            return Ok((Status::Failed.into(), false));
+        }
+        // GApplication's own, for want of an answer from a service that has
+        // gone. One up to 0.7.4 has it for a refusal too, and is still there.
+        let lost = code == Status::Failed.into() && self.gone(owner)?;
+        Ok((code, lost))
+    }
+
+    /// Run `command` as a GApplication on the session bus, which this
+    /// connection is, too. A launcher does not become the service: where it
+    /// finds none, it fails.
+    fn launch(&self, command: &Command) -> Result<glib::ExitCode, String> {
         let app = gtk::Application::new(
             Some(APP_ID),
             gio::ApplicationFlags::HANDLES_COMMAND_LINE | gio::ApplicationFlags::IS_LAUNCHER,
         );
         app.register(gio::Cancellable::NONE)
             .map_err(|error| format!("the service cannot be reached: {}", error.message()))?;
-        let taker = self.owner()?;
         let mut line = command.words();
         line.insert(0, "queue-focus".into());
-        let code = app.run_with_args(&line);
-        if code == Status::Unsent.into() {
-            return Ok((Status::Failed.into(), false));
-        }
-        // GApplication's own, for want of an answer from a service that has
-        // gone. One up to 0.7.4 has it for a refusal too, and is still there.
-        let lost = code == Status::Failed.into() && self.owner()? != taker;
-        Ok((code, lost))
+        Ok(app.run_with_args(&line))
     }
 
     /// Stop the service that is `owner`, and wait until it has let go of its
@@ -97,17 +123,26 @@ impl Session {
     /// starting it again to whoever wants it.
     fn stop(&self, owner: &str) -> Result<glib::ExitCode, String> {
         let _limit = give_up_after(STOP_WAIT, "the running service did not stop");
-        let (code, _) = self.forward(&Command::Quit)?;
-        while self.owner()?.as_deref() == Some(owner) {
+        let code = match self.forward(&Command::Quit, owner) {
+            Ok((code, _)) => code,
+            // Before it could be told, which leaves nothing to stop.
+            Err(_) if self.gone(owner)? => return Ok(Status::Done.into()),
+            Err(error) => return Err(error),
+        };
+        while !self.gone(owner)? {
             std::thread::sleep(POLL);
         }
         Ok(code)
     }
 
-    /// Wait for a service that has opened the queue, started now if there is
-    /// none. A service owns its bus name before it opens the queue: asked for
+    /// Whether the service that was `owner` is one no longer.
+    fn gone(&self, owner: &str) -> Result<bool, String> {
+        Ok(self.owner()?.as_deref() != Some(owner))
+    }
+
+    /// The service that has opened the queue, started now if there is none. A service owns its bus name before it opens the queue: asked for
     /// the queue, it answers once it has, or says why it cannot.
-    fn await_service(&self) -> Result<(), String> {
+    fn await_service(&self) -> Result<String, String> {
         if self.owner()?.is_none() {
             self.start()
                 .map_err(|error| format!("the service could not be started: {error}"))?;
@@ -138,7 +173,7 @@ impl Session {
                     error.message().to_string()
                 })
             })?;
-        Ok(())
+        Ok(owner)
     }
 
     /// Start a service, and wait until it owns its name. The bus starts the

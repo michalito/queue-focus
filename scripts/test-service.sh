@@ -10,7 +10,7 @@ readonly ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 if [ "${QF_SERVICE_TEST_INNER:-}" != 1 ]; then
-  for tool in xvfb-run dbus-run-session gdbus gjs python3 cc; do
+  for tool in xvfb-run dbus-run-session dbus-monitor gdbus gjs python3 cc; do
     command -v "$tool" >/dev/null || { echo "missing test dependency: $tool" >&2; exit 1; }
   done
   scripts/cargo build -p queue-focus
@@ -115,6 +115,11 @@ owner() {
 # The service started last has ended.
 ended() {
   ! kill -0 "$service_pid" 2>/dev/null
+}
+
+bus_pid() {
+  gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
+    --method org.freedesktop.DBus.GetConnectionUnixProcessID "$NAME" | tr -dc '0-9 ' | awk '{print $NF}'
 }
 
 service_gone() {
@@ -521,6 +526,32 @@ printf '[D-BUS Service]\nName=%s\nExec="%s" service\n' "$NAME" "$BIN" \
 gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
   --method org.freedesktop.DBus.ReloadConfig >/dev/null
 expect_cli 0 '{"current":*' '' status
+first=$(owner)
+# A command goes to the process it found, by the name nobody else ever has. To
+# the service's own name, the bus could start one for it that `hide` or `quit`
+# had no use for, as the one it found went.
+dbus-monitor --session type=method_call >"$TEST_ROOT/calls.log" 2>/dev/null &
+calls_pid=$!
+wait_for 10 "the bus is watched" grep -q NameLost "$TEST_ROOT/calls.log"
+expect_cli 0 '' '' hide
+command_sent() { grep -q 'member=CommandLine' "$TEST_ROOT/calls.log"; }
+wait_for 10 "the command is seen on the bus" command_sent
+kill "$calls_pid"
+if grep "destination=$NAME" "$TEST_ROOT/calls.log" >&2; then
+  fail "a command was sent to whoever has the service's name"
+fi
+for command in hide quit; do
+  # Killed while it is asked, it leaves nothing to hide or to stop.
+  service_pid=$(bus_pid)
+  kill -s STOP "$service_pid"
+  "$BIN" "$command" 2>"$TEST_ROOT/err" &
+  command_pid=$!
+  sleep 0.5
+  kill -s KILL "$service_pid"
+  wait "$command_pid" || fail "$command from a service that was killed: $(cat "$TEST_ROOT/err")"
+  service_running && fail "$command started a service"
+  expect_cli 0 '{"current":*' '' status
+done
 first=$(owner)
 expect_cli 0 '' '' restart
 [ "$(owner)" != "$first" ] || fail "restart left the same service running"
