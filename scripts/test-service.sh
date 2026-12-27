@@ -560,33 +560,26 @@ const leave = (invocation, answer) => {
     signal('CONT');
     loop.quit();
 };
-const offered = [];
-const offer = (iface, methods) => {
-    const object = Gio.DBusExportedObject.wrapJSObject(
-        `<node><interface name="${iface.name}">${iface.xml}</interface></node>`, methods);
-    object.export(bus, path);
-    offered.push(object);
+// What GDBus answers for an object that has gone, while its name has not.
+const close = invocation => {
+    invocation.return_dbus_error('org.freedesktop.DBus.Error.UnknownMethod', 'Object does not exist');
+    GLib.timeout_add(GLib.PRIORITY_DEFAULT, 300, () => loop.quit());
 };
-const close = () => {
-    for (const object of offered) object.unexport();
-    GLib.timeout_add(GLib.PRIORITY_DEFAULT, 500, () => loop.quit());
-};
+const offer = (iface, methods) =>
+    Gio.DBusExportedObject.wrapJSObject(`<node><interface name="${iface.name}">${iface.xml}</interface></node>`, methods)
+        .export(bus, path);
 offer({name: `${name}1`, xml: '<method name="GetState"><arg type="s" direction="out"/></method>'},
     {GetState: () => '{}'});
 offer({name: 'org.gtk.Actions', xml: '<method name="DescribeAll"><arg type="a{s(bgav)}" direction="out"/></method>'}, {
     DescribeAllAsync(_args, invocation) {
         const answer = () => invocation.return_value(new GLib.Variant('(a{s(bgav)})', [{}]));
-        if (moment === 'reached') {
-            leave(invocation, answer);
-            return;
-        }
-        if (moment === 'closing') close();
-        answer();
+        if (moment === 'reached') leave(invocation, answer);
+        else answer();
     },
 });
 offer({name: 'org.gtk.Application', xml: `<method name="CommandLine"><arg type="o" direction="in"/>
     <arg type="aay" direction="in"/><arg type="a{sv}" direction="in"/><arg type="i" direction="out"/></method>`},
-    {CommandLineAsync: (_args, invocation) => leave(invocation, () => {})});
+    {CommandLineAsync: (_args, invocation) => moment === 'closing' ? close(invocation) : leave(invocation, () => {})});
 daemon('RequestName', new GLib.Variant('(su)', [name, 4]));
 loop.run();
 EOF
@@ -608,8 +601,11 @@ expect_left reached 0 quit
 expect_left reached 1 done --wait
 grep -q "may still be applied" "$TEST_ROOT/err" && fail "a command that was not sent may still be applied"
 expect_left closing 0 hide
+grep -q UnknownMethod "$TEST_ROOT/err" || fail "hide was not told by a service that was closing"
 expect_left closing 0 quit
+grep -q UnknownMethod "$TEST_ROOT/err" || fail "quit was not told by a service that was closing"
 expect_left closing 1 done --wait
+grep -q UnknownMethod "$TEST_ROOT/err" || fail "done was not told by a service that was closing"
 grep -q "may still be applied" "$TEST_ROOT/err" && fail "a command nobody took may still be applied"
 expect_left told 0 hide
 expect_left told 1 quit
