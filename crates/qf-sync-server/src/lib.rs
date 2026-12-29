@@ -2,9 +2,11 @@
 //! fingerprints commit in the same FULL-synchronous SQLite transaction.
 mod clock;
 mod database;
+mod error;
 mod http;
 
-pub use database::{Caller, Database, Enrollment, Error};
+pub use database::{Caller, Database, Enrollment};
+pub use error::Error;
 pub use http::router;
 
 #[cfg(test)]
