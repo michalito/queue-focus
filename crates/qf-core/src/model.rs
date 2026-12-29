@@ -1,4 +1,5 @@
 use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Task titles are short, single-purpose labels, not documents. Keeping this
@@ -9,6 +10,11 @@ pub const MAX_TITLE_CHARS: usize = 256;
 /// it before splitting so an IPC caller cannot make parsing allocate an
 /// unbounded word vector just to produce a bounded title.
 pub const MAX_QUICK_ADD_BYTES: usize = 4096;
+
+/// The largest id taken from a file; one beyond was not given out by counting
+/// tasks. The top bar reads ids as JSON numbers, which JavaScript tells apart
+/// up to twice this, so new tasks are left as many ids again.
+const MAX_FILE_ID: u64 = 1 << 52;
 
 fn bounded_title(title: &str) -> String {
     title.trim().chars().take(MAX_TITLE_CHARS).collect()
@@ -205,8 +211,9 @@ pub struct Store {
     pub tasks: Vec<Task>,
 }
 
-/// The task file as it was written. Older versions queued tasks up in Now, so
-/// what is read goes through `normalize` like every other way into the model.
+/// The task file as it was written, by an older version or by hand. Older
+/// versions queued tasks up in Now, so what is read goes through `normalize`
+/// like every other way into the model, once each task has an id of its own.
 #[derive(Deserialize)]
 struct StoredTasks {
     #[serde(default = "one")]
@@ -221,6 +228,7 @@ impl From<StoredTasks> for Store {
             next_id: stored.next_id,
             tasks: stored.tasks,
         };
+        store.settle_ids();
         store.normalize();
         store
     }
@@ -484,6 +492,30 @@ impl Store {
         }
     }
 
+    /// Settle the ids of a file. A task is only ever asked for by its id, so
+    /// each must have one of its own, and so must the next to be added,
+    /// whatever was written there. The first with an id keeps it.
+    fn settle_ids(&mut self) {
+        let usable = |id: u64| (1..=MAX_FILE_ID).contains(&id);
+        let mut taken = HashSet::new();
+        let without: Vec<usize> = (0..self.tasks.len())
+            .filter(|&i| {
+                let id = self.tasks[i].id;
+                !(usable(id) && taken.insert(id))
+            })
+            .collect();
+        let after_taken = taken.into_iter().max().unwrap_or(0) + 1;
+        self.next_id = if usable(self.next_id) {
+            self.next_id.max(after_taken)
+        } else {
+            after_taken
+        };
+        for i in without {
+            self.tasks[i].id = self.next_id;
+            self.next_id += 1;
+        }
+    }
+
     /// Settle the store after a change. Now keeps its first task and the rest
     /// step back to the front of Next, in order; then only the current task
     /// carries a (possibly paused) timer.
@@ -647,6 +679,75 @@ mod tests {
         // What is written back is already settled, so it loads unchanged.
         let again: Store = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert_eq!(again, s);
+    }
+
+    /// The file may have been edited by hand, or put together from two. A task
+    /// is asked for by its id, so two with one id are removed, moved and
+    /// completed as one.
+    #[test]
+    fn every_task_read_from_a_file_has_an_id_of_its_own() {
+        let titles = |s: &Store, id: u64| {
+            let with_id = s.tasks.iter().filter(|t| t.id == id);
+            with_id.map(|t| t.title.clone()).collect::<Vec<_>>()
+        };
+        for (what, next_id, ids, settled, next) in [
+            ("as it is written", "4", ["1", "3", "2"], [1, 3, 2], 4),
+            ("a next id left behind", "2", ["1", "2", "3"], [1, 2, 3], 4),
+            ("a next id of none", "0", ["1", "2", "3"], [1, 2, 3], 4),
+            ("one id twice", "9", ["1", "5", "5"], [1, 5, 9], 10),
+            ("one id throughout", "2", ["1", "1", "1"], [1, 2, 3], 4),
+            ("no id", "3", ["0", "1", "2"], [3, 1, 2], 4),
+            (
+                "ids beyond counting",
+                "18446744073709551615",
+                ["1", "18446744073709551615", "4503599627370497"],
+                [1, 2, 3],
+                4,
+            ),
+            (
+                "the last id JavaScript has, throughout",
+                "9007199254740991",
+                ["9007199254740991"; 3],
+                [1, 2, 3],
+                4,
+            ),
+            (
+                "the largest id a file can have",
+                "4503599627370497",
+                ["1", "4503599627370496", "1"],
+                [1, 4503599627370496, 4503599627370497],
+                4503599627370498,
+            ),
+        ] {
+            let json = format!(
+                r#"{{"next_id":{next_id},"tasks":[
+                {{"id":{},"title":"a","bucket":"now","created_at":0}},
+                {{"id":{},"title":"b","bucket":"next","created_at":0}},
+                {{"id":{},"title":"c","bucket":"next","created_at":0}}]}}"#,
+                ids[0], ids[1], ids[2]
+            );
+            let mut s: Store = serde_json::from_str(&json).unwrap();
+            let read: Vec<(u64, &str)> = s.tasks.iter().map(|t| (t.id, t.title.as_str())).collect();
+            let expected: Vec<(u64, &str)> = settled.into_iter().zip(["a", "b", "c"]).collect();
+            assert_eq!(read, expected, "{what}");
+            assert_eq!(s.next_id, next, "{what}");
+            assert_eq!(s.current().unwrap().title, "a", "{what}");
+            assert!(s.current().unwrap().started_at.is_some(), "{what}");
+
+            let again: Store = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+            assert_eq!(again.tasks, s.tasks, "{what}: settled once and for all");
+            assert_eq!(again.next_id, s.next_id, "{what}: settled once and for all");
+
+            let added = s.add("new", Bucket::Later, None);
+            assert_eq!(titles(&s, added), ["new"], "{what}");
+            assert!(added < 1 << 53, "{what}: JavaScript can tell it apart");
+            assert!(s.remove(added));
+            assert_eq!(s.len(), 3, "{what}: removing one task removes one");
+        }
+        // Without a next id, it is worked out from the tasks.
+        let json = r#"{"tasks":[{"id":7,"title":"a","bucket":"next","created_at":0}]}"#;
+        assert_eq!(serde_json::from_str::<Store>(json).unwrap().next_id, 8);
+        assert_eq!(serde_json::from_str::<Store>("{}").unwrap(), Store::new());
     }
 
     #[test]

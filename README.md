@@ -577,7 +577,7 @@ The default path is:
 ~/.local/share/queue-focus/tasks.json
 ```
 
-The file is readable JSON. It contains the next task id and an ordered list of tasks. Each task has an id, title, bucket, creation time, optional tag, optional start time, and optional pause time. A file written by an older version loads as it is, with one exception: earlier versions let tasks queue up in Now behind the current one. On load the first task in Now stays current with its timer, and the rest move to the front of Next in the order they had. The file itself is rewritten at the next task change.
+The file is readable JSON. It contains the next task id and an ordered list of tasks. Each task has an id, title, bucket, creation time, optional tag, optional start time, and optional pause time. A file written by an older version loads as it is, with one exception: earlier versions let tasks queue up in Now behind the current one. On load the first task in Now stays current with its timer, and the rest move to the front of Next in the order they had. Each task needs an id of its own: where a file edited by hand gives two tasks the same one, the first keeps it and the other gets a new one, and a next task id that is already taken is moved on. The file itself is rewritten at the next task change.
 
 The app creates the data directory with mode `0700` and the file with mode `0600`. It sets those modes when it loads an older file. It rejects a task file that is a symbolic link.
 
