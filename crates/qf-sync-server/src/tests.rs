@@ -1,11 +1,8 @@
 use super::{database::Now, *};
-use axum::{
-    body::{to_bytes, Body},
-    http::{Request, StatusCode},
-};
 use qf_core::{sync::*, Bucket};
 use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
-use tower::ServiceExt;
+
+mod http;
 
 /// What the machine's clocks say `time` seconds after both began.
 fn at(time: u64) -> impl Now {
@@ -514,6 +511,7 @@ fn backup_is_standalone_and_restore_rotates_generation() {
         snapshot
     );
     restored.restore_generation().unwrap();
+    let mut restored = Database::open_at(&backup, at(101)).unwrap();
     assert!(matches!(
         restored.exchange(&caller(&f.device), &fetch(Some(&snapshot)), at(101)),
         Err(Error::Protocol(Rejection::WrongDataset))
@@ -561,62 +559,6 @@ fn startup_never_creates_or_overwrites_and_storage_is_private() {
         .query_row("SELECT token_hash FROM devices", [], |r| r.get(0))
         .unwrap();
     assert_ne!(token_hash, f.device.token);
-}
-
-#[tokio::test]
-async fn http_auth_limits_bootstrap_and_round_trip() {
-    let mut f = Fixture::new();
-    let snapshot = f.initialize();
-    let app = router(Database::open(&f.directory.join("queue.db")).unwrap());
-    let send = |token: Option<&str>, bytes: Vec<u8>| {
-        let mut request = Request::post("/v1/exchange")
-            .header("content-type", "application/json")
-            .header("x-queue-focus-device", f.device.device.to_string());
-        if let Some(token) = token {
-            request = request.header("authorization", format!("Bearer {token}"));
-        }
-        app.clone()
-            .oneshot(request.body(Body::from(bytes)).unwrap())
-    };
-    let bytes = serde_json::to_vec(&fetch(None)).unwrap();
-    assert_eq!(
-        send(None, bytes.clone()).await.unwrap().status(),
-        StatusCode::UNAUTHORIZED
-    );
-    assert_eq!(
-        send(Some("invalid"), bytes.clone()).await.unwrap().status(),
-        StatusCode::UNAUTHORIZED
-    );
-    let response = send(Some(&f.device.token), bytes).await.unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let data = to_bytes(response.into_body(), MAX_HTTP_BYTES)
-        .await
-        .unwrap();
-    let response: ExchangeResponse = serde_json::from_slice(&data).unwrap();
-    assert_eq!(response.snapshot, Some(snapshot.clone()));
-    let mut req = fetch(None);
-    req.command = Some(create(&snapshot, "no checkpoint"));
-    assert_eq!(
-        send(Some(&f.device.token), serde_json::to_vec(&req).unwrap())
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::BAD_REQUEST
-    );
-    assert_eq!(
-        send(Some(&f.device.token), vec![b' '; MAX_HTTP_BYTES + 1])
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::PAYLOAD_TOO_LARGE
-    );
-    assert_eq!(
-        app.oneshot(Request::get("/health").body(Body::empty()).unwrap())
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::OK
-    );
 }
 
 /// Every device asks what is new every few seconds, for as long as it is on.
@@ -743,79 +685,161 @@ fn the_clock_is_saved_now_and_then_and_as_the_server_stops() {
     assert_eq!(f.poll(&snapshot, at(191)), 191);
 }
 
-/// A server does not wait for the machine's clock to catch up with a time
-/// told before that was set back, and counts from its start on.
-#[tokio::test]
-async fn a_server_ahead_of_the_machine_s_clock_does_not_wait_for_it() {
-    let f = Fixture::new();
-    let ahead = qf_core::unix_now() + 3600;
-    f.aside()
-        .execute("UPDATE dataset SET last_time=?1", [ahead as i64])
-        .unwrap();
-    let app = router(Database::open(&f.directory.join("queue.db")).unwrap());
-    let time = || {
-        let poll = Request::post("/v1/exchange")
-            .header("content-type", "application/json")
-            .header("x-queue-focus-device", f.device.device.to_string())
-            .header("authorization", format!("Bearer {}", f.device.token))
-            .body(Body::from(serde_json::to_vec(&fetch(None)).unwrap()));
-        let answer = app.clone().oneshot(poll.unwrap());
-        async {
-            let body = answer.await.unwrap().into_body();
-            let data = to_bytes(body, MAX_HTTP_BYTES).await.unwrap();
-            serde_json::from_slice::<ExchangeResponse>(&data)
-                .unwrap()
-                .server_time
-        }
-    };
-    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
-    let first = time().await;
-    assert!(first > ahead);
-    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
-    let later = time().await;
-    assert!(later > first);
-}
-
-/// Devices and servers are not upgraded together, and version 0.7.2 refuses a
-/// body with a field it does not know. It is answered as it always was.
-#[tokio::test]
-async fn a_device_that_does_not_say_it_can_is_answered_as_before() {
+/// The file is held to the rules a request is. What it fails of them is not
+/// the device's doing: told so, it would stop until its user acts, or go into
+/// recovery for good, and what is wrong is only the server's to put right.
+/// Nor is the log to quote it.
+#[test]
+fn what_is_damaged_in_the_file_is_not_held_against_the_device() {
     let mut f = Fixture::new();
     let snapshot = f.initialize();
-    let app = router(Database::open(&f.directory.join("queue.db")).unwrap());
-    let ask = |accepts: Option<&'static str>, body: String| {
-        let mut request = Request::post("/v1/exchange")
-            .header("content-type", "application/json")
-            .header("authorization", format!("Bearer {}", f.device.token))
-            .header("x-queue-focus-device", f.device.device.to_string());
-        if let Some(accepts) = accepts {
-            request = request.header("x-queue-focus-accept", accepts);
+    let command = request(&snapshot, create(&snapshot, "secret"));
+    let caller = caller(&f.device);
+    f.database.exchange(&caller, &command, at(100)).unwrap();
+    let damaged = |result: Result<(), Error>, damage: &str| match result {
+        Err(Error::Storage(problem)) => {
+            assert!(problem.contains("damaged"), "{damage}: {problem}");
+            assert!(!problem.contains("secret"), "{damage}: {problem}");
         }
-        let sent = app.clone().oneshot(request.body(Body::from(body)).unwrap());
-        async {
-            let response = sent.await.unwrap();
-            let status = response.status();
-            let body = to_bytes(response.into_body(), MAX_HTTP_BYTES)
-                .await
-                .unwrap();
-            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            let mut fields: Vec<String> = body.as_object().unwrap().keys().cloned().collect();
-            fields.sort();
-            (status, fields)
-        }
+        other => panic!("{damage}: {other:?}"),
     };
-    let up_to_date = serde_json::to_string(&fetch(Some(&snapshot))).unwrap();
-    let full = ["device", "receipt", "server_time", "snapshot", "version"];
-    let (status, fields) = ask(None, up_to_date.clone()).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(fields, full);
-    let (_, fields) = ask(Some("something-newer"), up_to_date.clone()).await;
-    assert_eq!(fields, full);
-    let (_, fields) = ask(Some("something-newer, unchanged"), up_to_date).await;
-    assert_eq!(fields, ["device", "receipt", "server_time", "version"]);
+    let mut copies = 0;
+    // A server on a copy of the file, which is damaged under it.
+    let mut served = |damage: &str| {
+        copies += 1;
+        let path = f.directory.join(format!("{copies}.db"));
+        f.database.backup(&path).unwrap();
+        let database = Database::open_at(&path, at(100)).unwrap();
+        let aside = rusqlite::Connection::open(&path).unwrap();
+        aside.execute_batch(damage).unwrap();
+        (database, path)
+    };
+    for damage in [
+        "UPDATE dataset SET state='{'",
+        r#"UPDATE dataset SET state='{"snapshot":"secret"}'"#,
+        // The first fits the format, but not the rules: a task that is there
+        // was never made. Nor does the second: a queue before its first change
+        // is empty.
+        "UPDATE dataset SET state=json_set(state, '$.used_ids', json('[]'))",
+        "UPDATE dataset SET state=json_set(state, '$.snapshot.revision', 0)",
+        "UPDATE dataset SET last_time=-1",
+        "UPDATE history SET fingerprint='secret'",
+        // The device's queue is an earlier one that the history lacks.
+        "DELETE FROM history WHERE revision>0",
+    ] {
+        let (mut database, path) = served(damage);
+        let answer = database.exchange(&caller, &command, at(101));
+        damaged(answer.map(|_| ()), damage);
+        damaged(Database::open_at(&path, at(101)).map(|_| ()), damage);
+    }
+    // What only the command that is sent again finds. The device would refuse
+    // a receipt of a change the queue has not seen.
+    for damage in [
+        r#"UPDATE receipts SET outcome='{"status":"secret"}'"#,
+        r#"UPDATE receipts SET outcome='{"status":"applied","revision":900}'"#,
+        "UPDATE receipts SET fingerprint='secret'",
+    ] {
+        let answer = served(damage).0.exchange(&caller, &command, at(101));
+        damaged(answer.map(|_| ()), damage);
+    }
+    // The queue is one change behind its history.
+    let ahead =
+        "INSERT INTO history SELECT revision + 1, fingerprint FROM history WHERE revision=2";
+    let (_, path) = served(ahead);
+    damaged(Database::open_at(&path, at(101)).map(|_| ()), ahead);
 
-    // What the server refuses, it refuses in words of its own.
-    let (status, fields) = ask(None, "{}".into()).await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(fields, ["message", "reason"]);
+    let (mut database, _) = served(&format!("UPDATE dataset SET last_time={}", i64::MAX));
+    database.exchange(&caller, &command, at(101)).unwrap();
+    let beyond = database.exchange(&caller, &command, at(102));
+    assert!(matches!(beyond, Err(Error::Storage(_))));
+}
+
+/// The operator's commands run beside the server, a backup every day.
+#[test]
+fn a_queue_that_changes_meanwhile_is_not_taken_for_damaged() {
+    let mut f = Fixture::new();
+    let mut snapshot = f.initialize();
+    let path = f.directory.join("queue.db");
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let opening = scope.spawn(|| {
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                Database::open_at(&path, at(100)).unwrap();
+            }
+        });
+        for number in 0..300 {
+            let command = create(&snapshot, &format!("task {number}"));
+            snapshot = f.send(&snapshot, command, 100).snapshot;
+        }
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        opening.join().unwrap();
+    });
+}
+
+/// What SQLite says is not repeated, as it can be anything.
+#[test]
+fn what_sqlite_says_is_told_by_its_code() {
+    let mut f = Fixture::new();
+    f.initialize();
+    f.aside()
+        .execute_batch(
+            "CREATE TRIGGER telling BEFORE INSERT ON devices \
+             BEGIN SELECT RAISE(ABORT, 'secret'); END;",
+        )
+        .unwrap();
+    match f.database.enroll("Ubuntu").map(|_| ()) {
+        Err(Error::Storage(problem)) => {
+            assert!(!problem.contains("secret"), "{problem}");
+            assert!(problem.contains("1811"), "{problem}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// One that is lost took its UUID with it: it is found by its label.
+#[test]
+fn a_device_is_found_by_its_label_to_be_revoked() {
+    let mut f = Fixture::new();
+    f.database.enroll("Ubuntu").unwrap();
+    let list = |database: &Database| -> Vec<(String, bool)> {
+        let devices = database.devices().unwrap().into_iter();
+        devices.map(|d| (d.label, d.revoked)).collect()
+    };
+    let device = |label: &str, revoked| (label.to_owned(), revoked);
+    assert_eq!(
+        list(&f.database),
+        [device("test Mac", false), device("Ubuntu", false)]
+    );
+    let lost = f.database.devices().unwrap().remove(0).id;
+    assert_eq!(lost, f.device.device);
+    f.database.revoke(lost).unwrap();
+    assert_eq!(
+        list(&f.database),
+        [device("test Mac", true), device("Ubuntu", false)]
+    );
+    f.database.rotate(lost).unwrap();
+    assert_eq!(list(&f.database)[0], device("test Mac", false));
+    for label in ["", " ", "two\nlines", "\u{1b}[2J", &"x".repeat(129)] {
+        assert!(matches!(f.database.enroll(label), Err(Error::Invalid(_))));
+    }
+}
+
+/// Nor may a server start while a new generation is made.
+#[test]
+fn a_file_held_alone_is_free_of_others_and_kept_so() {
+    let mut f = Fixture::new();
+    let path = f.directory.join("queue.db");
+    let copy = f.directory.join("copy.db");
+    f.database.backup(&copy).unwrap();
+    let other = Database::open_at(&path, at(101)).unwrap();
+    assert!(matches!(other.hold_alone(), Err(Error::Invalid(_))));
+    drop(other);
+    f.discover();
+
+    let alone = Database::open_at(&copy, at(101)).unwrap();
+    alone.hold_alone().unwrap();
+    let late = Database::open_at(&copy, at(101)).map(|_| ());
+    assert!(matches!(late, Err(Error::Storage(_))), "{late:?}");
+    drop(alone);
+    Database::open_at(&copy, at(101)).unwrap();
 }

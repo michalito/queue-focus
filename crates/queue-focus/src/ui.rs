@@ -74,7 +74,7 @@ pub enum Page {
 impl Page {
     /// The word `Show(view)` and the command line take for a page, and the
     /// name the stack keeps it under.
-    fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Page::Queue => "queue",
             Page::Board => "board",
@@ -461,7 +461,7 @@ impl Ui {
 
     /// As `alert`, over the window it concerns while that window shows.
     fn alert_over(&self, window: Option<&gtk::Window>, heading: &str, body: &str) {
-        eprintln!("queue-focus: {heading}: {body}");
+        crate::complain(format!("{heading}: {body}"));
         match window.filter(|w| w.is_visible()) {
             Some(window) => self.present_alert(window, heading, body),
             None => {

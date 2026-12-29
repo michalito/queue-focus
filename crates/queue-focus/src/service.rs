@@ -235,17 +235,12 @@ impl Service {
         self.draw(flash)
     }
 
-    /// Write the settings if the file is behind. Called before the process
-    /// exits, which is the one time the writer's wait cannot be afforded.
-    pub fn flush(&self) {
-        let problem = self.engine.borrow_mut().flush();
-        self.report(problem);
-    }
-
-    /// As `flush`, but what went wrong is handed back rather than told: the
-    /// service is stopping, and its windows go with it. An outage told
-    /// before, maybe in one of those windows, is handed back again, since
-    /// what it could not write is lost with the process.
+    /// Write the settings if the file is behind. Called as the service
+    /// stops, which is the one time the writer's wait cannot be afforded.
+    /// What went wrong is handed back rather than told, as the windows go
+    /// with the service. An outage told before, maybe in one of those
+    /// windows, is handed back again, since what it could not write is lost
+    /// with the process.
     pub fn write_settings(&self) -> Option<String> {
         let mut engine = self.engine.borrow_mut();
         engine.flush().or_else(|| {
@@ -320,7 +315,7 @@ impl Service {
         let Some(message) = problem else {
             return;
         };
-        eprintln!("queue-focus: {message}");
+        crate::complain(&message);
         // Cloned out of the borrow, so a listener may register another.
         let problems: Vec<Problem> = self.problems.borrow().clone();
         for f in problems {
@@ -569,8 +564,11 @@ mod tests {
 
         service.update_settings(|s| s.vary = false);
         service.tick();
-        service.flush();
         service.tick();
+        assert!(
+            service.write_settings().is_some(),
+            "whoever stops the service hears what is lost"
+        );
         assert_eq!(problems.borrow().len(), 1, "one outage, one complaint");
         assert!(problems.borrow()[0].contains("could not save"));
 

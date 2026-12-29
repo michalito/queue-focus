@@ -166,3 +166,28 @@ Decided, and why:
 - A quarantine that could not be saved is not carried over a panic of the
   engine on macOS. The server says so again at the next exchange, which
   names the queue and so cannot do harm.
+
+## The sync server, December 2026
+
+A pass over the server itself: who it lets in, what it says when something
+goes wrong, and what its operator can do. Nothing changes on the wire or in the
+file, so 0.7.4 can take the server's place again at any time. Astra reviewed
+each checkpoint and Fable advised on the design.
+
+| | 0.7.4 | now |
+|---|---|---|
+| Eight strangers who send slowly | every device and `/health` get 503, for 30 s | nobody notices |
+| Something in the file is damaged | devices are refused and stop, the log is empty | devices wait, the log says what |
+| Told to stop, with half a request open | never; Docker kills it after 10 s | 3 s, and its clock is saved |
+| A device is lost | its UUID, which revokes it, is lost with it | `devices` lists them all |
+| `restore-generation` on the queue being served | done, and every device in recovery | refused |
+
+Decided, and why:
+
+- The IDs of deleted tasks stay in the state that every command writes again;
+  [sync-design.md](sync-design.md) has what that costs, and when to move them.
+- `restore-generation` asks SQLite for the file to itself rather than a lock
+  file of the server's own. That sees a server of any version, and leaves
+  nothing in the directory.
+- `/health` does not look into the queue. A proxy takes a server that is
+  not healthy out of service, and its 404 tells a device less than a 500.
