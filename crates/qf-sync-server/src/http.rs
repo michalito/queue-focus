@@ -85,7 +85,8 @@ impl App {
 
 /// Serve until `stop`, and then what is under way. A connection on which the
 /// rest of a request never comes would hold that up for ever, so it is not
-/// waited for longer than `GRACE`.
+/// waited for longer than `GRACE`. Such a one still has the database then: only
+/// the end of the runtime lets go of it, and saves its clock.
 pub async fn serve(
     database: Database,
     listener: TcpListener,

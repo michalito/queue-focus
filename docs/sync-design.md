@@ -214,7 +214,7 @@ a poll only once the two clocks are more than two seconds out of step.
 A device sends `X-Queue-Focus-Accept: unchanged` with every request. A server
 that knows it answers a poll from a device that is up to date without the
 `snapshot` field. Up to date means the checkpoint names this dataset and
-generation, and the newest revision and hash in the history. That takes three
+generation, and the newest revision and hash in the history. That takes a few
 short reads, and no write but the clock's once a minute. Everything else, a
 command's receipt included, is answered in full. The bodies refuse fields they do not know, so this header
 is where new abilities are agreed on: an older server passes over it and
@@ -307,8 +307,8 @@ Keep command receipts and tombstone IDs indefinitely initially. Receipts need
 command identity/hash and result, not permanent copies of deleted task titles.
 The tombstones are part of the state that every command reads and writes again,
 39 bytes for each task there ever was. A command that takes 1 ms at first takes
-3 to 5 ms after 10,000 tasks and 11 ms after 30,000, and polls do not read it, so
-they stay there. A table of their own needs a second schema, and an older server
+3 to 5 ms after 10,000 tasks and 11 ms after 30,000, and the poll of a device
+that is up to date does not read it, so they stay there. A table of their own needs a second schema, and an older server
 would refuse the file: going back would mean restoring a backup, and recovery on
 every device. Do it with the first change that needs a new schema anyway, and
 have one release read it before the next one writes it.

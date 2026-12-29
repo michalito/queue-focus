@@ -152,7 +152,7 @@ fn eventually(done: impl Fn() -> bool) {
     }
 }
 
-/// A device waits out a 500, and stops at any other refusal.
+/// A device waits out a 500, where a 400 stops it until its user acts.
 #[tokio::test]
 async fn a_damaged_queue_is_a_failure_of_the_server_s() {
     let mut f = Fixture::new();

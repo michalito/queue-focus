@@ -148,6 +148,9 @@ impl Drop for Database {
     }
 }
 
+/// The only way a running server may have the file open. If it opened the file
+/// once more by itself, closing that would drop the locks SQLite has on it, and
+/// `hold_alone` would take a queue that is being served.
 fn open_connection(path: &Path) -> Result<Connection, Error> {
     let conn = Connection::open_with_flags(
         sqlite_path(path)?,
