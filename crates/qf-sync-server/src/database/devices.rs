@@ -40,7 +40,7 @@ impl Database {
             params![
                 enrollment.device.to_string(),
                 label,
-                fingerprint(&enrollment.token)?
+                token_hash(&enrollment.token)?
             ],
         )?;
         Ok(enrollment)
@@ -54,7 +54,7 @@ impl Database {
         };
         let changed = self.connection.execute(
             "UPDATE devices SET token_hash=?1, revoked=0 WHERE id=?2",
-            params![fingerprint(&enrollment.token)?, device.to_string()],
+            params![token_hash(&enrollment.token)?, device.to_string()],
         )?;
         if changed != 1 {
             return Err(Error::Invalid("unknown device".into()));
@@ -72,6 +72,12 @@ impl Database {
         }
         Ok(())
     }
+
+    /// Whether a request may be taken in. It is not known by then what it
+    /// asks, so `exchange` looks again, together with what it does.
+    pub fn authenticate(&self, caller: &Caller) -> Result<(), Error> {
+        authenticate(&self.connection, caller)
+    }
 }
 
 pub(super) fn authenticate(conn: &Connection, caller: &Caller) -> Result<(), Error> {
@@ -81,7 +87,7 @@ pub(super) fn authenticate(conn: &Connection, caller: &Caller) -> Result<(), Err
     let device: Option<String> = conn
         .query_row(
             "SELECT id FROM devices WHERE token_hash=?1 AND revoked=0",
-            [fingerprint(&caller.token)?],
+            [token_hash(&caller.token)?],
             |row| row.get(0),
         )
         .optional()?;
@@ -89,6 +95,12 @@ pub(super) fn authenticate(conn: &Connection, caller: &Caller) -> Result<(), Err
         return Err(Error::Unauthorized);
     }
     Ok(())
+}
+
+/// The hash of the token as JSON, quotes and all: another would shut out
+/// every device there is.
+fn token_hash(token: &str) -> Result<String, Error> {
+    fingerprint(&token).map_err(|_| Error::Storage("cannot hash a token".into()))
 }
 
 fn new_token() -> String {

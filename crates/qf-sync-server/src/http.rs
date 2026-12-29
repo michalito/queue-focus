@@ -1,6 +1,9 @@
+//! The queue over HTTP. Anyone can get this far, so nothing is taken in of a
+//! request before it is known to be a device's.
+
 use crate::{clock, Caller, Database, Error};
 use axum::{
-    extract::{rejection::JsonRejection, DefaultBodyLimit, Extension, Request, State},
+    extract::{rejection::JsonRejection, DefaultBodyLimit, FromRequest, Request, State},
     http::{HeaderMap, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -8,11 +11,16 @@ use axum::{
     Json, Router,
 };
 use qf_core::sync::{
-    ExchangeRequest, Rejection, ACCEPT_HEADER, ACCEPT_UNCHANGED, DEVICE_HEADER, MAX_HTTP_BYTES,
+    ExchangeRequest, ExchangeResponse, Rejection, ACCEPT_HEADER, ACCEPT_UNCHANGED, DEVICE_HEADER,
+    MAX_HTTP_BYTES,
 };
 use serde::Serialize;
-use std::sync::{Arc, Mutex};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use std::{sync::Arc, time::Duration};
+use tokio::sync::{Mutex, Semaphore};
+
+/// How many requests are taken in at once. Each can be `MAX_HTTP_BYTES` long.
+pub(crate) const SLOTS: usize = 8;
+const DEADLINE: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
 struct App {
@@ -20,87 +28,80 @@ struct App {
     slots: Arc<Semaphore>,
 }
 
+impl App {
+    /// Do some work on the database, on a thread that may block. Those who
+    /// wait go in turn, and one who has left by then is passed over. Work that
+    /// has begun is finished, whoever leaves.
+    ///
+    /// A device is only told that storage failed. How is said here, for the
+    /// operator.
+    async fn with<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&mut Database) -> Result<T, Error> + Send + 'static,
+    ) -> Result<T, Error> {
+        let mut database = self.database.clone().lock_owned().await;
+        let result = tokio::task::spawn_blocking(move || work(&mut database))
+            .await
+            .unwrap_or_else(|error| Err(Error::Storage(error.to_string())));
+        if let Err(Error::Storage(problem)) = &result {
+            eprintln!("qf-sync-server: storage failed: {problem}");
+        }
+        result
+    }
+}
+
 pub fn router(database: Database) -> Router {
-    let app = App {
-        database: Arc::new(Mutex::new(database)),
-        slots: Arc::new(Semaphore::new(8)),
-    };
     Router::new()
         .route("/health", get(health))
         .route("/v1/exchange", post(exchange))
         .layer(DefaultBodyLimit::max(MAX_HTTP_BYTES))
-        .layer(middleware::from_fn_with_state(app.clone(), admission))
-        .with_state(app)
+        .layer(middleware::from_fn(deadline))
+        .with_state(App {
+            database: Arc::new(Mutex::new(database)),
+            slots: Arc::new(Semaphore::new(SLOTS)),
+        })
 }
 
-// Bound requests before buffering JSON. Keep a cloned permit in the blocking
-// worker: cancellation of an HTTP request does not cancel a SQLite transaction.
-async fn admission(State(app): State<App>, mut request: Request, next: Next) -> Response {
-    let permit = match app.slots.clone().try_acquire_owned() {
-        Ok(p) => Arc::new(p),
-        Err(_) => {
-            return failure(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Server is busy. Retry the same command.".into(),
-                None,
-            )
-        }
-    };
-    request.extensions_mut().insert(permit.clone());
-    match tokio::time::timeout(std::time::Duration::from_secs(30), next.run(request)).await {
+async fn deadline(request: Request, next: Next) -> Response {
+    match tokio::time::timeout(DEADLINE, next.run(request)).await {
         Ok(response) => response,
-        Err(_) => failure(
+        Err(_) => Refusal::new(
             StatusCode::REQUEST_TIMEOUT,
-            "Request timed out. Retry the same command.".into(),
-            None,
-        ),
+            "Request timed out. Retry the same command.",
+        )
+        .into_response(),
     }
 }
 
-async fn health(
-    State(app): State<App>,
-    Extension(permit): Extension<Arc<OwnedSemaphorePermit>>,
-) -> StatusCode {
-    let result = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        app.database.lock().map(|db| db.healthy()).unwrap_or(false)
-    })
-    .await
-    .unwrap_or(false);
-    if result {
-        StatusCode::OK
-    } else {
-        StatusCode::SERVICE_UNAVAILABLE
+/// Takes no slot: a server that is busy is not one to be replaced.
+async fn health(State(app): State<App>) -> StatusCode {
+    match app.with(|database| database.check()).await {
+        Ok(()) => StatusCode::OK,
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE,
     }
 }
 
+/// Who asks is settled first. A stranger costs one look-up in the database:
+/// it holds none of the slots the devices need, and its body is not read.
 async fn exchange(
     State(app): State<App>,
-    Extension(permit): Extension<Arc<OwnedSemaphorePermit>>,
-    headers: HeaderMap,
-    request: Result<Json<ExchangeRequest>, JsonRejection>,
-) -> Response {
-    let Some(caller) = caller(&headers) else {
-        return response_error(Error::Unauthorized);
-    };
-    let Json(request) = match request {
-        Ok(request) => request,
-        Err(rejection) => return failure(rejection.status(), rejection.body_text(), None),
-    };
-    let result = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        let mut database = app
-            .database
-            .lock()
-            .map_err(|_| Error::Storage("database worker failed".into()))?;
-        database.exchange(&caller, &request, clock::now)
-    })
-    .await;
-    match result {
-        Ok(Ok(response)) => Json(response).into_response(),
-        Ok(Err(error)) => response_error(error),
-        Err(_) => response_error(Error::Storage("database worker stopped".into())),
-    }
+    request: Request,
+) -> Result<Json<ExchangeResponse>, Refusal> {
+    let caller = caller(request.headers()).ok_or(Error::Unauthorized)?;
+    let caller = app
+        .with(move |database| database.authenticate(&caller).map(|()| caller))
+        .await?;
+    let _slot = app.slots.try_acquire().map_err(|_| {
+        Refusal::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Server is busy. Retry the same command.",
+        )
+    })?;
+    let Json(request) = Json::<ExchangeRequest>::from_request(request, &()).await?;
+    let response = app
+        .with(move |database| database.exchange(&caller, &request, clock::now))
+        .await?;
+    Ok(Json(response))
 }
 
 fn caller(headers: &HeaderMap) -> Option<Caller> {
@@ -116,35 +117,64 @@ fn caller(headers: &HeaderMap) -> Option<Caller> {
     })
 }
 
-/// How the server says no. Devices tell its word from a proxy's by both
-/// fields being there, so both always are.
+/// How the server says no. A device goes by the status: a 5xx, a 408 or a 429
+/// passes, and any other stops it until its user acts. It tells the server's
+/// word from a proxy's by both fields being there, so both always are.
 #[derive(Serialize)]
-struct Failure {
+struct Refusal {
+    #[serde(skip)]
+    status: StatusCode,
     message: String,
     reason: Option<Rejection>,
 }
 
-fn failure(status: StatusCode, message: String, reason: Option<Rejection>) -> Response {
-    (status, Json(Failure { message, reason })).into_response()
+impl Refusal {
+    fn new(status: StatusCode, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            message: message.into(),
+            reason: None,
+        }
+    }
 }
 
-fn response_error(error: Error) -> Response {
-    let message = error.to_string();
-    match error {
-        Error::Unauthorized => failure(StatusCode::UNAUTHORIZED, message, None),
-        Error::ReceiptMismatch => failure(StatusCode::CONFLICT, message, None),
-        Error::Protocol(reason) => {
-            let status = match reason {
-                Rejection::WrongDataset | Rejection::HistoryMismatch => StatusCode::CONFLICT,
-                _ => StatusCode::BAD_REQUEST,
-            };
-            failure(status, message, Some(reason))
+impl IntoResponse for Refusal {
+    fn into_response(self) -> Response {
+        (self.status, Json(self)).into_response()
+    }
+}
+
+impl From<JsonRejection> for Refusal {
+    fn from(rejection: JsonRejection) -> Self {
+        Self::new(rejection.status(), rejection.body_text())
+    }
+}
+
+impl From<Error> for Refusal {
+    fn from(error: Error) -> Self {
+        let status = match &error {
+            Error::Unauthorized => StatusCode::UNAUTHORIZED,
+            Error::ReceiptMismatch
+            | Error::Protocol(Rejection::WrongDataset | Rejection::HistoryMismatch) => {
+                StatusCode::CONFLICT
+            }
+            Error::Protocol(_) | Error::Invalid(_) => StatusCode::BAD_REQUEST,
+            Error::Storage(_) => {
+                return Self::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Sync storage is unavailable. Retry the same command.",
+                )
+            }
+        };
+        let message = error.to_string();
+        let reason = match error {
+            Error::Protocol(reason) => Some(reason),
+            _ => None,
+        };
+        Self {
+            status,
+            message,
+            reason,
         }
-        Error::Invalid(_) => failure(StatusCode::BAD_REQUEST, message, None),
-        Error::Storage(_) => failure(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Sync storage is unavailable. Retry the same command.".into(),
-            None,
-        ),
     }
 }

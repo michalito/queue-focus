@@ -1,7 +1,7 @@
 //! What devices ask of the queue: what is new, and to run a command.
 
 use super::devices::authenticate;
-use super::{integer, is_newest, read_dataset, read_time, save_time, verify_checkpoint};
+use super::{integer, is_newest, json, read_dataset, read_time, save_time, verify_checkpoint};
 use super::{Caller, Database, Now};
 use crate::Error;
 use qf_core::sync::*;
@@ -21,7 +21,7 @@ impl Database {
         request: &ExchangeRequest,
         now: impl Now,
     ) -> Result<ExchangeResponse, Error> {
-        request.validate()?;
+        request.validate().map_err(Error::Protocol)?;
         match &request.command {
             Some(command) => self.run(caller, request.checkpoint.as_ref(), command, now),
             None => self.fetch(caller, request.checkpoint.as_ref(), now),
@@ -47,7 +47,7 @@ impl Database {
         if let Some(checkpoint) = checkpoint {
             verify_checkpoint(&tx, &state, checkpoint)?;
         }
-        let hash = command.fingerprint()?;
+        let hash = command.fingerprint().map_err(Error::Protocol)?;
         let prior: Option<(String, String, String)> = tx
             .query_row(
                 "SELECT device,fingerprint,outcome FROM receipts WHERE command=?1",
@@ -59,7 +59,7 @@ impl Database {
             if owner != caller.device.to_string() || hash != fingerprint {
                 return Err(Error::ReceiptMismatch);
             }
-            serde_json::from_str::<ReceiptOutcome>(&outcome)?
+            serde_json::from_str(&outcome).map_err(|_| Error::damaged("receipt"))?
         } else {
             let outcome = match state.apply(command, server_time) {
                 Ok(()) => {
@@ -67,10 +67,7 @@ impl Database {
                         "INSERT INTO history VALUES (?1,?2)",
                         params![integer(state.snapshot.revision)?, state.snapshot.history],
                     )?;
-                    tx.execute(
-                        "UPDATE dataset SET state=?1 WHERE id=1",
-                        [serde_json::to_string(&state)?],
-                    )?;
+                    tx.execute("UPDATE dataset SET state=?1 WHERE id=1", [json(&state)?])?;
                     ReceiptOutcome::Applied {
                         revision: state.snapshot.revision,
                     }
@@ -83,7 +80,7 @@ impl Database {
                     command.id.to_string(),
                     caller.device.to_string(),
                     hash,
-                    serde_json::to_string(&outcome)?
+                    json(&outcome)?
                 ],
             )?;
             outcome

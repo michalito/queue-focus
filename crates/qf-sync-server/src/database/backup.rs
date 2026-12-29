@@ -1,6 +1,6 @@
 //! Copies of the queue to keep, and going on from one.
 
-use super::{integer, parent, read_dataset, sqlite_path, Database};
+use super::{integer, json, parent, read_dataset, sqlite_path, Database};
 use crate::Error;
 use qf_core::sync::Id;
 use rusqlite::{params, Connection, OpenFlags, TransactionBehavior};
@@ -45,16 +45,15 @@ impl Database {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (mut state, _) = read_dataset(&tx)?;
-        state.reset_generation(Id::new_v4())?;
+        state
+            .reset_generation(Id::new_v4())
+            .map_err(|refused| Error::Invalid(refused.to_string()))?;
         tx.execute("DELETE FROM history", [])?;
         tx.execute(
             "INSERT INTO history VALUES (?1,?2)",
             params![integer(state.snapshot.revision)?, state.snapshot.history],
         )?;
-        tx.execute(
-            "UPDATE dataset SET state=?1 WHERE id=1",
-            [serde_json::to_string(&state)?],
-        )?;
+        tx.execute("UPDATE dataset SET state=?1 WHERE id=1", [json(&state)?])?;
         tx.commit()?;
         self.generation = state.snapshot.generation;
         Ok(())

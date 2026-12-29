@@ -1,11 +1,8 @@
 use super::{database::Now, *};
-use axum::{
-    body::{to_bytes, Body},
-    http::{Request, StatusCode},
-};
 use qf_core::{sync::*, Bucket};
 use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
-use tower::ServiceExt;
+
+mod http;
 
 /// What the machine's clocks say `time` seconds after both began.
 fn at(time: u64) -> impl Now {
@@ -563,62 +560,6 @@ fn startup_never_creates_or_overwrites_and_storage_is_private() {
     assert_ne!(token_hash, f.device.token);
 }
 
-#[tokio::test]
-async fn http_auth_limits_bootstrap_and_round_trip() {
-    let mut f = Fixture::new();
-    let snapshot = f.initialize();
-    let app = router(Database::open(&f.directory.join("queue.db")).unwrap());
-    let send = |token: Option<&str>, bytes: Vec<u8>| {
-        let mut request = Request::post("/v1/exchange")
-            .header("content-type", "application/json")
-            .header("x-queue-focus-device", f.device.device.to_string());
-        if let Some(token) = token {
-            request = request.header("authorization", format!("Bearer {token}"));
-        }
-        app.clone()
-            .oneshot(request.body(Body::from(bytes)).unwrap())
-    };
-    let bytes = serde_json::to_vec(&fetch(None)).unwrap();
-    assert_eq!(
-        send(None, bytes.clone()).await.unwrap().status(),
-        StatusCode::UNAUTHORIZED
-    );
-    assert_eq!(
-        send(Some("invalid"), bytes.clone()).await.unwrap().status(),
-        StatusCode::UNAUTHORIZED
-    );
-    let response = send(Some(&f.device.token), bytes).await.unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let data = to_bytes(response.into_body(), MAX_HTTP_BYTES)
-        .await
-        .unwrap();
-    let response: ExchangeResponse = serde_json::from_slice(&data).unwrap();
-    assert_eq!(response.snapshot, Some(snapshot.clone()));
-    let mut req = fetch(None);
-    req.command = Some(create(&snapshot, "no checkpoint"));
-    assert_eq!(
-        send(Some(&f.device.token), serde_json::to_vec(&req).unwrap())
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::BAD_REQUEST
-    );
-    assert_eq!(
-        send(Some(&f.device.token), vec![b' '; MAX_HTTP_BYTES + 1])
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::PAYLOAD_TOO_LARGE
-    );
-    assert_eq!(
-        app.oneshot(Request::get("/health").body(Body::empty()).unwrap())
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::OK
-    );
-}
-
 /// Every device asks what is new every few seconds, for as long as it is on.
 /// While nothing is, that writes nothing, and the answer is short.
 #[test]
@@ -743,79 +684,71 @@ fn the_clock_is_saved_now_and_then_and_as_the_server_stops() {
     assert_eq!(f.poll(&snapshot, at(191)), 191);
 }
 
-/// A server does not wait for the machine's clock to catch up with a time
-/// told before that was set back, and counts from its start on.
-#[tokio::test]
-async fn a_server_ahead_of_the_machine_s_clock_does_not_wait_for_it() {
-    let f = Fixture::new();
-    let ahead = qf_core::unix_now() + 3600;
-    f.aside()
-        .execute("UPDATE dataset SET last_time=?1", [ahead as i64])
-        .unwrap();
-    let app = router(Database::open(&f.directory.join("queue.db")).unwrap());
-    let time = || {
-        let poll = Request::post("/v1/exchange")
-            .header("content-type", "application/json")
-            .header("x-queue-focus-device", f.device.device.to_string())
-            .header("authorization", format!("Bearer {}", f.device.token))
-            .body(Body::from(serde_json::to_vec(&fetch(None)).unwrap()));
-        let answer = app.clone().oneshot(poll.unwrap());
-        async {
-            let body = answer.await.unwrap().into_body();
-            let data = to_bytes(body, MAX_HTTP_BYTES).await.unwrap();
-            serde_json::from_slice::<ExchangeResponse>(&data)
-                .unwrap()
-                .server_time
-        }
-    };
-    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
-    let first = time().await;
-    assert!(first > ahead);
-    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
-    let later = time().await;
-    assert!(later > first);
-}
-
-/// Devices and servers are not upgraded together, and version 0.7.2 refuses a
-/// body with a field it does not know. It is answered as it always was.
-#[tokio::test]
-async fn a_device_that_does_not_say_it_can_is_answered_as_before() {
+/// The file is held to the rules a request is. What it fails of them is not
+/// the device's doing: told so, it would stop until its user acts, and what
+/// is wrong is only the server's to put right. Nor is the log to quote it.
+#[test]
+fn what_is_damaged_in_the_file_is_not_held_against_the_device() {
     let mut f = Fixture::new();
     let snapshot = f.initialize();
-    let app = router(Database::open(&f.directory.join("queue.db")).unwrap());
-    let ask = |accepts: Option<&'static str>, body: String| {
-        let mut request = Request::post("/v1/exchange")
-            .header("content-type", "application/json")
-            .header("authorization", format!("Bearer {}", f.device.token))
-            .header("x-queue-focus-device", f.device.device.to_string());
-        if let Some(accepts) = accepts {
-            request = request.header("x-queue-focus-accept", accepts);
+    let command = request(&snapshot, create(&snapshot, "secret"));
+    let snapshot = queue(f.database.exchange(&caller(&f.device), &command, at(100)));
+    let aside = f.aside();
+    let path = f.directory.join("queue.db");
+    let good: String = aside
+        .query_row("SELECT state FROM dataset", [], |row| row.get(0))
+        .unwrap();
+    let damage = [
+        ("dataset", "state", "{"),
+        ("dataset", "state", r#"{"snapshot":"secret"}"#),
+        // Well formed, but there is no task without an ID that was used.
+        (
+            "dataset",
+            "state",
+            &good.replace(r#""used_ids":["#, r#""used_ids":[],"was":["#),
+        ),
+        (
+            "dataset",
+            "state",
+            &good.replace(r#""revision":2"#, r#""revision":0"#),
+        ),
+        ("receipts", "outcome", r#"{"status":"secret"}"#),
+    ];
+    for (table, column, value) in damage {
+        let set = |value: &str| {
+            aside
+                .execute(&format!("UPDATE {table} SET {column}=?1"), [value])
+                .unwrap()
+        };
+        let before: String = aside
+            .query_row(&format!("SELECT {column} FROM {table}"), [], |r| r.get(0))
+            .unwrap();
+        set(value);
+        // The command again, for its receipt.
+        let failed = f.database.exchange(&caller(&f.device), &command, at(101));
+        match failed.map(|_| ()) {
+            Err(Error::Storage(problem)) => {
+                assert!(problem.contains("damaged"), "{problem}");
+                assert!(!problem.contains("secret"), "{problem}");
+            }
+            other => panic!("{table} as {value}: {other:?}"),
         }
-        let sent = app.clone().oneshot(request.body(Body::from(body)).unwrap());
-        async {
-            let response = sent.await.unwrap();
-            let status = response.status();
-            let body = to_bytes(response.into_body(), MAX_HTTP_BYTES)
-                .await
-                .unwrap();
-            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            let mut fields: Vec<String> = body.as_object().unwrap().keys().cloned().collect();
-            fields.sort();
-            (status, fields)
+        if table == "dataset" {
+            assert!(matches!(
+                Database::open_at(&path, at(101)).map(|_| ()),
+                Err(Error::Storage(_))
+            ));
         }
-    };
-    let up_to_date = serde_json::to_string(&fetch(Some(&snapshot))).unwrap();
-    let full = ["device", "receipt", "server_time", "snapshot", "version"];
-    let (status, fields) = ask(None, up_to_date.clone()).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(fields, full);
-    let (_, fields) = ask(Some("something-newer"), up_to_date.clone()).await;
-    assert_eq!(fields, full);
-    let (_, fields) = ask(Some("something-newer, unchanged"), up_to_date).await;
-    assert_eq!(fields, ["device", "receipt", "server_time", "version"]);
+        set(&before);
+    }
+    let again = f.database.exchange(&caller(&f.device), &command, at(102));
+    assert_eq!(queue(again), snapshot);
 
-    // What the server refuses, it refuses in words of its own.
-    let (status, fields) = ask(None, "{}".into()).await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(fields, ["message", "reason"]);
+    aside
+        .execute("UPDATE history SET fingerprint='elsewhere'", [])
+        .unwrap();
+    assert!(matches!(
+        Database::open_at(&path, at(102)).map(|_| ()),
+        Err(Error::Storage(_))
+    ));
 }

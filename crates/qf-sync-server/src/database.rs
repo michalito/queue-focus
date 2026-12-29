@@ -10,6 +10,7 @@ use crate::clock::{self, ServerClock};
 use crate::Error;
 use qf_core::sync::*;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
+use serde::Serialize;
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -67,11 +68,9 @@ impl Database {
              CREATE TABLE receipts (command TEXT PRIMARY KEY, device TEXT NOT NULL REFERENCES devices(id), fingerprint TEXT NOT NULL, outcome TEXT NOT NULL);
              PRAGMA user_version=1;"
         )?;
-        let state = ServerState::new(Id::new_v4(), Id::new_v4())?;
-        tx.execute(
-            "INSERT INTO dataset VALUES (1, ?1, 0)",
-            [serde_json::to_string(&state)?],
-        )?;
+        let state = ServerState::new(Id::new_v4(), Id::new_v4())
+            .map_err(|refused| Error::Invalid(refused.to_string()))?;
+        tx.execute("INSERT INTO dataset VALUES (1, ?1, 0)", [json(&state)?])?;
         tx.execute(
             "INSERT INTO history VALUES (0, ?1)",
             [&state.snapshot.history],
@@ -107,7 +106,9 @@ impl Database {
             ));
         }
         let (state, last_time) = read_dataset(&connection)?;
-        verify_checkpoint(&connection, &state, &state.snapshot.checkpoint())?;
+        if !is_newest(&connection, &state.snapshot.checkpoint())? {
+            return Err(Error::damaged("history"));
+        }
         Ok(Self {
             connection,
             dataset: state.snapshot.dataset,
@@ -118,12 +119,11 @@ impl Database {
         })
     }
 
-    pub fn healthy(&self) -> bool {
+    /// Whether the file can be read at all.
+    pub fn check(&self) -> Result<(), Error> {
         self.connection
-            .query_row("SELECT 1 FROM dataset WHERE id=1", [], |r| {
-                r.get::<_, i64>(0)
-            })
-            .is_ok()
+            .query_row("SELECT 1 FROM dataset WHERE id=1", [], |_| Ok(()))?;
+        Ok(())
     }
 }
 
@@ -162,8 +162,8 @@ fn read_dataset(conn: &Connection) -> Result<(ServerState, u64), Error> {
         [],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    let state: ServerState = serde_json::from_str(&json)?;
-    state.validate()?;
+    let state: ServerState = serde_json::from_str(&json).map_err(|_| Error::damaged("queue"))?;
+    state.validate().map_err(|_| Error::damaged("queue"))?;
     Ok((state, server_time(last_time)?))
 }
 /// The latest time saved. A timer the device has may have been started by
@@ -175,7 +175,7 @@ fn read_time(conn: &Connection) -> Result<u64, Error> {
     server_time(last_time)
 }
 fn server_time(saved: i64) -> Result<u64, Error> {
-    u64::try_from(saved).map_err(|_| Error::Storage("invalid server time".into()))
+    u64::try_from(saved).map_err(|_| Error::damaged("time"))
 }
 /// Time is only ever moved on.
 fn save_time(conn: &Connection, time: u64) -> Result<(), Error> {
@@ -207,7 +207,12 @@ fn verify_checkpoint(
             |row| row.get(0),
         )
         .optional()?;
-    Ok(checkpoint.verify(&state.snapshot, historical.as_deref())?)
+    checkpoint
+        .verify(&state.snapshot, historical.as_deref())
+        .map_err(Error::Protocol)
+}
+fn json(value: &impl Serialize) -> Result<String, Error> {
+    serde_json::to_string(value).map_err(|_| Error::Storage("cannot write JSON".into()))
 }
 fn integer(value: u64) -> Result<i64, Error> {
     i64::try_from(value).map_err(|_| Error::Invalid("integer exceeds database range".into()))
