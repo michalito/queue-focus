@@ -1,5 +1,5 @@
 use super::*;
-use crate::http::SLOTS;
+use crate::http::{router, SLOTS};
 use axum::{
     body::{to_bytes, Body},
     http::{Request, StatusCode},
@@ -16,8 +16,8 @@ use tower::ServiceExt;
 async fn listen(f: &Fixture) -> SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let app = router(Database::open(&f.directory.join("queue.db")).unwrap());
-    tokio::spawn(async move { axum::serve(listener, app).await });
+    let database = Database::open(&f.directory.join("queue.db")).unwrap();
+    tokio::spawn(serve(database, listener, std::future::pending()));
     address
 }
 

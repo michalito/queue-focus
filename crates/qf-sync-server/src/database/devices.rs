@@ -11,6 +11,13 @@ pub struct Enrollment {
     pub token: String,
 }
 
+/// A device as the operator sees it.
+pub struct Device {
+    pub id: Id,
+    pub label: String,
+    pub revoked: bool,
+}
+
 /// Who a request comes from, as its headers say. Do not derive Debug: it
 /// holds the credential.
 pub struct Caller {
@@ -26,9 +33,12 @@ pub struct Caller {
 
 impl Database {
     pub fn enroll(&mut self, label: &str) -> Result<Enrollment, Error> {
-        if label.trim().is_empty() || label.chars().count() > 128 {
+        if label.trim().is_empty()
+            || label.chars().count() > 128
+            || label.contains(char::is_control)
+        {
             return Err(Error::Invalid(
-                "device label must contain 1–128 characters".into(),
+                "device label must be 1–128 characters on one line".into(),
             ));
         }
         let enrollment = Enrollment {
@@ -46,7 +56,25 @@ impl Database {
         Ok(enrollment)
     }
 
+    /// Every device there ever was, in the order they were enrolled. One that
+    /// is lost took its UUID with it, and can only be told by its label.
+    pub fn devices(&self) -> Result<Vec<Device>, Error> {
+        let mut devices = self
+            .connection
+            .prepare("SELECT id, label, revoked FROM devices ORDER BY rowid")?;
+        let rows = devices.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get(1)?, row.get(2)?))
+        })?;
+        rows.map(|row| {
+            let (id, label, revoked) = row?;
+            let id = id.parse().map_err(|_| Error::damaged("device"))?;
+            Ok(Device { id, label, revoked })
+        })
+        .collect()
+    }
+
     /// Rotation retains the device identity used by all old command receipts.
+    /// A device that was revoked is let in again, with the new token.
     pub fn rotate(&mut self, device: Id) -> Result<Enrollment, Error> {
         let enrollment = Enrollment {
             device,

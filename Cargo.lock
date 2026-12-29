@@ -1443,7 +1443,6 @@ dependencies = [
 name = "qf-sync"
 version = "0.7.4"
 dependencies = [
- "axum",
  "qf-core",
  "qf-sync-server",
  "reqwest",
@@ -1469,7 +1468,6 @@ dependencies = [
 name = "queue-focus"
 version = "0.7.4"
 dependencies = [
- "axum",
  "futures-channel",
  "gio",
  "glib-unix",

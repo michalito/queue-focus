@@ -3,7 +3,7 @@
 use super::{integer, json, parent, read_dataset, sqlite_path, Database};
 use crate::Error;
 use qf_core::sync::Id;
-use rusqlite::{params, Connection, OpenFlags, TransactionBehavior};
+use rusqlite::{params, Connection, ErrorCode, OpenFlags, TransactionBehavior};
 use std::fs::{self, OpenOptions};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
@@ -40,7 +40,8 @@ impl Database {
     /// Run against a *copy* of a backup, while the service is stopped.
     /// Establish a new history root; keep used IDs, devices and receipts so
     /// recovering clients cannot accidentally reuse identities.
-    pub fn restore_generation(&mut self) -> Result<(), Error> {
+    pub fn restore_generation(mut self) -> Result<(), Error> {
+        self.hold_alone()?;
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -55,7 +56,28 @@ impl Database {
         )?;
         tx.execute("UPDATE dataset SET state=?1 WHERE id=1", [json(&state)?])?;
         tx.commit()?;
-        self.generation = state.snapshot.generation;
         Ok(())
+    }
+
+    /// Have the file to this connection alone until it is closed. A new
+    /// generation in a queue that is being served would put every device into
+    /// recovery, for good. SQLite leaves WAL mode only where nobody else has
+    /// the file open, whichever version of the server that is, and in this
+    /// locking mode it lets nobody in afterwards.
+    pub(crate) fn hold_alone(&self) -> Result<(), Error> {
+        let set = |pragma, value| {
+            self.connection
+                .pragma_update_and_check(None, pragma, value, |row| row.get::<_, String>(0))
+        };
+        set("locking_mode", "EXCLUSIVE")?;
+        match set("journal_mode", "DELETE") {
+            Ok(mode) if mode == "delete" => Ok(()),
+            Err(error) if error.sqlite_error_code() != Some(ErrorCode::DatabaseBusy) => {
+                Err(error.into())
+            }
+            _ => Err(Error::Invalid(
+                "the database is in use; stop the service first".into(),
+            )),
+        }
     }
 }

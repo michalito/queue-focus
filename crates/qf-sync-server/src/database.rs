@@ -4,7 +4,7 @@ mod backup;
 mod devices;
 mod exchange;
 
-pub use devices::{Caller, Enrollment};
+pub use devices::{Caller, Device, Enrollment};
 
 use crate::clock::{self, ServerClock};
 use crate::Error;
@@ -53,12 +53,13 @@ impl Database {
             fs::create_dir_all(parent)?;
             fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
         }
-        let file = OpenOptions::new()
+        // Closed before SQLite opens it: that would undo SQLite's own locks.
+        OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .open(path)?;
-        file.sync_all()?;
+            .open(path)?
+            .sync_all()?;
         let mut connection = open_connection(path)?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(
@@ -92,7 +93,7 @@ impl Database {
     }
     pub(crate) fn open_at(path: &Path, now: impl Now) -> Result<Self, Error> {
         let metadata = fs::symlink_metadata(path)?;
-        if !metadata.is_file() || metadata.file_type().is_symlink() {
+        if !metadata.is_file() {
             return Err(Error::Invalid(
                 "database must be an existing regular file".into(),
             ));

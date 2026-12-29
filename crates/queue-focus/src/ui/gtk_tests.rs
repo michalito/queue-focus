@@ -2082,10 +2082,8 @@ impl SyncServer {
                 .unwrap()
                 .block_on(async {
                     let listener = tokio::net::TcpListener::from_std(listener).unwrap();
-                    axum::serve(listener, qf_sync_server::router(http))
-                        .with_graceful_shutdown(async {
-                            let _ = stopped.await;
-                        })
+                    let stopped = async { drop(stopped.await) };
+                    qf_sync_server::serve(http, listener, stopped)
                         .await
                         .unwrap();
                 });

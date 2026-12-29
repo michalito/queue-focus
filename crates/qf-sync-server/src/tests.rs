@@ -511,6 +511,7 @@ fn backup_is_standalone_and_restore_rotates_generation() {
         snapshot
     );
     restored.restore_generation().unwrap();
+    let mut restored = Database::open_at(&backup, at(101)).unwrap();
     assert!(matches!(
         restored.exchange(&caller(&f.device), &fetch(Some(&snapshot)), at(101)),
         Err(Error::Protocol(Rejection::WrongDataset))
@@ -751,4 +752,52 @@ fn what_is_damaged_in_the_file_is_not_held_against_the_device() {
         Database::open_at(&path, at(102)).map(|_| ()),
         Err(Error::Storage(_))
     ));
+}
+
+/// One that is lost took its UUID with it: it is found by its label.
+#[test]
+fn a_device_is_found_by_its_label_to_be_revoked() {
+    let mut f = Fixture::new();
+    f.database.enroll("Ubuntu").unwrap();
+    let list = |database: &Database| -> Vec<(String, bool)> {
+        let devices = database.devices().unwrap().into_iter();
+        devices.map(|d| (d.label, d.revoked)).collect()
+    };
+    let device = |label: &str, revoked| (label.to_owned(), revoked);
+    assert_eq!(
+        list(&f.database),
+        [device("test Mac", false), device("Ubuntu", false)]
+    );
+    let lost = f.database.devices().unwrap().remove(0).id;
+    assert_eq!(lost, f.device.device);
+    f.database.revoke(lost).unwrap();
+    assert_eq!(
+        list(&f.database),
+        [device("test Mac", true), device("Ubuntu", false)]
+    );
+    f.database.rotate(lost).unwrap();
+    assert_eq!(list(&f.database)[0], device("test Mac", false));
+    for label in ["", " ", "two\nlines", "\u{1b}[2J", &"x".repeat(129)] {
+        assert!(matches!(f.database.enroll(label), Err(Error::Invalid(_))));
+    }
+}
+
+/// Nor may a server start while a new generation is made.
+#[test]
+fn a_file_held_alone_is_free_of_others_and_kept_so() {
+    let mut f = Fixture::new();
+    let path = f.directory.join("queue.db");
+    let copy = f.directory.join("copy.db");
+    f.database.backup(&copy).unwrap();
+    let other = Database::open_at(&path, at(101)).unwrap();
+    assert!(matches!(other.hold_alone(), Err(Error::Invalid(_))));
+    drop(other);
+    f.discover();
+
+    let alone = Database::open_at(&copy, at(101)).unwrap();
+    alone.hold_alone().unwrap();
+    let late = Database::open_at(&copy, at(101)).map(|_| ());
+    assert!(matches!(late, Err(Error::Storage(_))), "{late:?}");
+    drop(alone);
+    Database::open_at(&copy, at(101)).unwrap();
 }

@@ -15,12 +15,23 @@ use qf_core::sync::{
     MAX_HTTP_BYTES,
 };
 use serde::Serialize;
-use std::{sync::Arc, time::Duration};
-use tokio::sync::{Mutex, Semaphore};
+use std::{
+    future::{Future, IntoFuture},
+    io,
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{
+    net::TcpListener,
+    sync::{oneshot, Mutex, Semaphore},
+};
 
 /// How many requests are taken in at once. Each can be `MAX_HTTP_BYTES` long.
 pub(crate) const SLOTS: usize = 8;
 const DEADLINE: Duration = Duration::from_secs(30);
+/// How long a server that is stopped waits for what is under way. Docker
+/// kills one that takes ten seconds.
+const GRACE: Duration = Duration::from_secs(3);
 
 #[derive(Clone)]
 struct App {
@@ -50,7 +61,30 @@ impl App {
     }
 }
 
-pub fn router(database: Database) -> Router {
+/// Serve until `stop`, and then what is under way. A connection on which the
+/// rest of a request never comes would hold that up for ever, so it is not
+/// waited for longer than `GRACE`.
+pub async fn serve(
+    database: Database,
+    listener: TcpListener,
+    stop: impl Future<Output = ()> + Send + 'static,
+) -> io::Result<()> {
+    let (stopping, stopped) = oneshot::channel();
+    let serving = axum::serve(listener, router(database)).with_graceful_shutdown(async {
+        stop.await;
+        let _ = stopping.send(());
+    });
+    let overdue = async {
+        let _ = stopped.await;
+        tokio::time::sleep(GRACE).await;
+    };
+    tokio::select! {
+        result = serving.into_future() => result,
+        () = overdue => Ok(()),
+    }
+}
+
+pub(crate) fn router(database: Database) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/v1/exchange", post(exchange))

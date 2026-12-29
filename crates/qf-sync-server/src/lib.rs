@@ -5,9 +5,9 @@ mod database;
 mod error;
 mod http;
 
-pub use database::{Caller, Database, Enrollment};
+pub use database::{Caller, Database, Device, Enrollment};
 pub use error::Error;
-pub use http::router;
+pub use http::serve;
 
 #[cfg(test)]
 mod tests;
