@@ -56,6 +56,9 @@ impl Database {
             )
             .optional()?;
         let outcome = if let Some((owner, fingerprint, outcome)) = prior {
+            if !valid_hash(&fingerprint) {
+                return Err(Error::damaged("receipt"));
+            }
             if owner != caller.device.to_string() || hash != fingerprint {
                 return Err(Error::ReceiptMismatch);
             }

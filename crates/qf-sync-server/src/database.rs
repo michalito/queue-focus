@@ -131,11 +131,19 @@ impl Database {
     }
 }
 
-/// A server that is stopped goes on from the time it left off.
+/// A server that is stopped goes on from the time it left off. It has little
+/// time left itself, so another who has the file is not waited for as usual.
 impl Drop for Database {
     fn drop(&mut self) {
         if self.told > self.saved {
-            let _ = save_time(&self.connection, self.told);
+            let saved = self
+                .connection
+                .busy_timeout(Duration::from_secs(1))
+                .map_err(Error::from)
+                .and_then(|()| save_time(&self.connection, self.told));
+            if let Err(problem) = saved {
+                eprintln!("qf-sync-server: the clock was not saved: {problem}");
+            }
         }
     }
 }
@@ -215,12 +223,14 @@ fn verify_checkpoint(
             .optional()?,
         Err(_) => None,
     };
-    if historical.as_deref().is_some_and(|hash| !valid_hash(hash)) {
-        return Err(Error::damaged("history"));
+    let current = &state.snapshot;
+    let own = checkpoint.dataset == current.dataset && checkpoint.generation == current.generation;
+    match historical.as_deref() {
+        // The history has every revision there was, each with its hash.
+        Some(hash) if !valid_hash(hash) => Err(Error::damaged("history")),
+        None if own && checkpoint.revision <= current.revision => Err(Error::damaged("history")),
+        hash => checkpoint.verify(current, hash).map_err(Error::Protocol),
     }
-    checkpoint
-        .verify(&state.snapshot, historical.as_deref())
-        .map_err(Error::Protocol)
 }
 fn json(value: &impl Serialize) -> Result<String, Error> {
     serde_json::to_string(value).map_err(|_| Error::Storage("cannot write JSON".into()))

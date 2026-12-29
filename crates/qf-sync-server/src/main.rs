@@ -39,8 +39,10 @@ fn run(args: &[&str]) -> Result<(), Box<dyn Error>> {
         ["enroll", path, label] => print(open(path)?.enroll(label)?),
         ["devices", path] => {
             for device in open(path)?.devices()? {
-                let revoked = if device.revoked { "  (revoked)" } else { "" };
-                println!("{}  {}{revoked}", device.id, device.label);
+                let state = if device.revoked { "revoked" } else { "active " };
+                // One line each, also where an older version took a label of two.
+                let label = device.label.replace(char::is_control, " ");
+                println!("{}  {state}  {label}", device.id);
             }
         }
         ["rotate", path, device] => print(open(path)?.rotate(device.parse()?)?),

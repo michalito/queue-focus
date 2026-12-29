@@ -5,7 +5,7 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     net::TcpStream,
     path::PathBuf,
-    process::{Child, Command, Output, Stdio},
+    process::{Child, ChildStderr, Command, Output, Stdio},
     thread::sleep,
     time::{Duration, Instant},
 };
@@ -57,11 +57,14 @@ impl Operator {
             .spawn()
             .unwrap();
         let mut line = String::new();
-        BufReader::new(process.stderr.take().unwrap())
-            .read_line(&mut line)
-            .unwrap();
+        let mut log = BufReader::new(process.stderr.take().unwrap());
+        log.read_line(&mut line).unwrap();
         let address = line.trim().rsplit(' ').next().unwrap().to_owned();
-        Serving { process, address }
+        Serving {
+            process,
+            address,
+            log,
+        }
     }
 }
 impl Drop for Operator {
@@ -73,8 +76,26 @@ impl Drop for Operator {
 struct Serving {
     process: Child,
     address: String,
+    log: BufReader<ChildStderr>,
 }
 impl Serving {
+    /// Tell it to, as Docker does, which kills it after ten seconds.
+    fn stop(&mut self) {
+        let told = Instant::now();
+        Command::new("kill")
+            .arg(self.process.id().to_string())
+            .status()
+            .unwrap();
+        let status = loop {
+            if let Some(status) = self.process.try_wait().unwrap() {
+                break status;
+            }
+            assert!(told.elapsed() < Duration::from_secs(9), "still there");
+            sleep(Duration::from_millis(50));
+        };
+        assert!(status.success());
+    }
+
     /// The time told to a device that only asks what is new.
     fn poll(&self, device: &str, token: &str) -> u64 {
         let request = ExchangeRequest {
@@ -114,12 +135,12 @@ fn a_lost_device_is_found_and_shut_out() {
     operator.done(&["enroll", "Ubuntu"]);
     let listed = operator.done(&["devices"]);
     let first = listed.lines().next().unwrap();
-    assert_eq!(first, format!("{device}  old laptop"));
+    assert_eq!(first, format!("{device}  active   old laptop"));
     assert_eq!(listed.lines().count(), 2);
     operator.done(&["revoke", &device]);
     let listed = operator.done(&["devices"]);
     let first = listed.lines().next().unwrap();
-    assert_eq!(first, format!("{device}  old laptop  (revoked)"));
+    assert_eq!(first, format!("{device}  revoked  old laptop"));
 }
 
 /// It would put every device into recovery, for good.
@@ -152,27 +173,30 @@ fn a_request_that_never_comes_does_not_keep_the_server_from_stopping() {
             break time;
         }
     };
-    let stopped = Instant::now();
-    Command::new("kill")
-        .arg(server.process.id().to_string())
-        .status()
-        .unwrap();
-    let status = loop {
-        if let Some(status) = server.process.try_wait().unwrap() {
-            break status;
-        }
-        assert!(
-            stopped.elapsed() < Duration::from_secs(9),
-            "Docker waits 10"
-        );
-        sleep(Duration::from_millis(50));
-    };
-    assert!(status.success());
+    server.stop();
     let saved: i64 = rusqlite::Connection::open(&operator.path)
         .unwrap()
         .query_row("SELECT last_time FROM dataset", [], |row| row.get(0))
         .unwrap();
     assert_eq!(saved as u64, told);
+}
+
+/// Whoever has the file is not waited for until Docker's patience ends, and
+/// that the time was lost is not kept quiet.
+#[test]
+fn a_file_that_is_locked_does_not_keep_the_server_from_stopping() {
+    let (operator, device, token) = Operator::new();
+    let mut server = operator.serve();
+    let first = server.poll(&device, &token);
+    while server.poll(&device, &token) == first {
+        sleep(Duration::from_millis(100));
+    }
+    let other = rusqlite::Connection::open(&operator.path).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    server.stop();
+    let mut log = String::new();
+    server.log.read_to_string(&mut log).unwrap();
+    assert!(log.contains("clock was not saved"), "{log}");
 }
 
 #[test]

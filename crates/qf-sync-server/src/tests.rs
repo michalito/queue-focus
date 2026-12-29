@@ -724,20 +724,23 @@ fn what_is_damaged_in_the_file_is_not_held_against_the_device() {
         "UPDATE dataset SET state=json_set(state, '$.snapshot.revision', 0)",
         "UPDATE dataset SET last_time=-1",
         "UPDATE history SET fingerprint='secret'",
+        // The device's queue is an earlier one that the history lacks.
+        "DELETE FROM history WHERE revision>0",
     ] {
         let (mut database, path) = served(damage);
         let answer = database.exchange(&caller, &command, at(101));
         damaged(answer.map(|_| ()), damage);
         damaged(Database::open_at(&path, at(101)).map(|_| ()), damage);
     }
-    // The device would refuse a receipt of a change the queue has not seen.
-    for receipt in [
-        r#"{"status":"secret"}"#,
-        r#"{"status":"applied","revision":900}"#,
+    // What only the command that is sent again finds. The device would refuse
+    // a receipt of a change the queue has not seen.
+    for damage in [
+        r#"UPDATE receipts SET outcome='{"status":"secret"}'"#,
+        r#"UPDATE receipts SET outcome='{"status":"applied","revision":900}'"#,
+        "UPDATE receipts SET fingerprint='secret'",
     ] {
-        let damage = format!("UPDATE receipts SET outcome='{receipt}'");
-        let answer = served(&damage).0.exchange(&caller, &command, at(101));
-        damaged(answer.map(|_| ()), receipt);
+        let answer = served(damage).0.exchange(&caller, &command, at(101));
+        damaged(answer.map(|_| ()), damage);
     }
     // The queue is one change behind its history.
     let ahead =

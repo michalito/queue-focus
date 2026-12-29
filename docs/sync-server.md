@@ -32,8 +32,9 @@ Keep each enrollment token in that device's private credential file during
 client setup. Do not put it in a URL, Compose file, source control or shared
 logs. Enrollment output contains the secret; run it in a private terminal.
 The device's UUID is not secret. Revocation and rotation go by it, and
-`devices` lists them all, in the order they were enrolled, with the label each
-was given: that is how to find the UUID of a device that is lost.
+`devices` lists them all, in the order they were enrolled, each with whether it
+is active or revoked and the label it was given: that is how to find the UUID
+of a device that is lost.
 
 ```sh
 qf-sync-server devices /data/queue.db
@@ -90,8 +91,10 @@ A failure of storage is written to the container's log, by SQLite's error code
 or as what is damaged, never with anything of the queue. The device is answered
 500 and goes on trying, so nothing is lost while it is put right.
 
-A server that is told to stop finishes what is under way and saves its clock,
-within three seconds.
+A server that is told to stop finishes what is under way, for up to three
+seconds, and saves its clock. Where another command has the file locked it takes
+a few seconds more, but not the ten after which Docker kills it, and the log
+says if the clock could not be saved.
 
 ## Consistent backups
 

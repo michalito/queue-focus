@@ -25,7 +25,7 @@ use std::{
 };
 use tokio::{
     net::TcpListener,
-    sync::{oneshot, Mutex, Semaphore},
+    sync::{oneshot, Mutex, Semaphore, SemaphorePermit},
 };
 
 /// How many requests are taken in at once. Each can be `MAX_HTTP_BYTES` long.
@@ -66,11 +66,20 @@ impl App {
         .unwrap_or_else(|_| Err(Error::Storage("the work on the database stopped".into())))
     }
 
-    /// The device a request comes from.
-    async fn known(&self, headers: &HeaderMap) -> Result<Caller, Error> {
+    /// Settle who asks, and only then whether there is a slot. A stranger costs
+    /// one look-up in the database, and takes no slot that a device needs.
+    async fn admit(&self, headers: &HeaderMap) -> Result<(Caller, SemaphorePermit<'_>), Refusal> {
         let caller = caller(headers).ok_or(Error::Unauthorized)?;
-        self.with(move |database| database.authenticate(&caller).map(|()| caller))
-            .await
+        let caller = self
+            .with(move |database| database.authenticate(&caller).map(|()| caller))
+            .await?;
+        let slot = self.slots.try_acquire().map_err(|_| {
+            Refusal::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Server is busy. Retry the same command.",
+            )
+        })?;
+        Ok((caller, slot))
     }
 }
 
@@ -128,25 +137,18 @@ async fn health(State(app): State<App>) -> StatusCode {
     }
 }
 
-/// Who asks is settled first. A stranger costs one look-up in the database: it
-/// holds none of the slots the devices need, and nothing it sends is kept.
+/// The body is only taken in once the request is admitted.
 async fn exchange(
     State(app): State<App>,
     request: Request,
 ) -> Result<Json<ExchangeResponse>, Refusal> {
-    let caller = match app.known(request.headers()).await {
-        Ok(caller) => caller,
-        Err(error) => {
+    let (caller, _slot) = match app.admit(request.headers()).await {
+        Ok(admitted) => admitted,
+        Err(refusal) => {
             let_pass(request).await;
-            return Err(error.into());
+            return Err(refusal);
         }
     };
-    let _slot = app.slots.try_acquire().map_err(|_| {
-        Refusal::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Server is busy. Retry the same command.",
-        )
-    })?;
     let Json(request) = Json::<ExchangeRequest>::from_request(request, &()).await?;
     let response = app
         .with(move |database| database.exchange(&caller, &request, clock::now))
@@ -154,9 +156,10 @@ async fn exchange(
     Ok(Json(response))
 }
 
-/// Let the rest of a request go by before it is refused, but not for longer
-/// than `PATIENCE`. The answer can be lost on one who is still sending when the
-/// connection is closed, and a device that is not told goes on asking.
+/// Let the rest of a request go by, kept nowhere, before it is refused, but not
+/// for longer than `PATIENCE`. The answer can be lost on one who is still
+/// sending when the connection is closed, and a device that is not told goes on
+/// asking.
 async fn let_pass(request: Request) {
     let mut body = request.with_limited_body().into_body();
     let rest =

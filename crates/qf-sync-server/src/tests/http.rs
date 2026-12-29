@@ -136,6 +136,9 @@ async fn devices_that_send_slowly_make_the_server_busy_until_they_leave() {
     };
     eventually(|| refused() == 2);
     assert_eq!(poll(address, &f.device), 503);
+    let much = vec![b' '; 3_000_000];
+    let busy = begin(address, &f.device.token, f.device.device, much.len(), &much);
+    assert_eq!(answer(busy).0, 503);
     assert_eq!(health(address), 200);
     assert_eq!(refused(), 2);
     drop(slow);
