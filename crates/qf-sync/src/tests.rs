@@ -249,8 +249,49 @@ pub(crate) struct Server {
     pub dir: PathBuf,
     pub database: Database,
     pub config: Config,
+    served: Served,
+}
+
+/// A server on a free local port.
+struct Served {
+    url: String,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     thread: Option<thread::JoinHandle<()>>,
+}
+impl Served {
+    fn start(database: Database) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        listener.set_nonblocking(true).unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let thread = thread::spawn(move || {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                    let stopped = async { drop(stopped.await) };
+                    qf_sync_server::serve(database, listener, stopped)
+                        .await
+                        .unwrap();
+                });
+        });
+        Self {
+            url,
+            stop: Some(stop),
+            thread: Some(thread),
+        }
+    }
+    fn stop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(thread) = self.thread.take() {
+            thread.join().unwrap();
+        }
+    }
 }
 
 #[test]
@@ -301,27 +342,7 @@ impl Server {
         let dir = std::env::temp_dir().join(format!("qf-transport-{}", Id::new_v4()));
         let mut database = Database::create(&dir.join("server/queue.db")).unwrap();
         let enrolled = database.enroll("Mac").unwrap();
-        let http_db = Database::open(&dir.join("server/queue.db")).unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let (stop, stopped) = tokio::sync::oneshot::channel();
-        let thread = thread::spawn(move || {
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(1)
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(async {
-                    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
-                    axum::serve(listener, qf_sync_server::router(http_db))
-                        .with_graceful_shutdown(async {
-                            let _ = stopped.await;
-                        })
-                        .await
-                        .unwrap();
-                });
-        });
+        let served = Served::start(Database::open(&dir.join("server/queue.db")).unwrap());
         Self {
             dir,
             database,
@@ -329,12 +350,21 @@ impl Server {
                 version: PROTOCOL_VERSION,
                 device: enrolled.device,
                 token: enrolled.token,
-                url: format!("http://{address}"),
+                url: served.url.clone(),
                 allow_loopback_http: true,
             },
-            stop: Some(stop),
-            thread: Some(thread),
+            served,
         }
+    }
+    /// Go on from a backup, as an operator does whose server is lost.
+    pub fn restore(&mut self) {
+        let copy = self.dir.join("server/restored.db");
+        self.database.backup(&copy).unwrap();
+        self.served.stop();
+        Database::open(&copy).unwrap().restore_generation().unwrap();
+        self.database = Database::open(&copy).unwrap();
+        self.served = Served::start(Database::open(&copy).unwrap());
+        self.config.url = self.served.url.clone();
     }
     pub fn enroll(&mut self) -> Config {
         let e = self.database.enroll("Ubuntu").unwrap();
@@ -378,12 +408,7 @@ impl Server {
 }
 impl Drop for Server {
     fn drop(&mut self) {
-        if let Some(stop) = self.stop.take() {
-            let _ = stop.send(());
-        }
-        if let Some(thread) = self.thread.take() {
-            thread.join().unwrap();
-        }
+        self.served.stop();
         let _ = fs::remove_dir_all(&self.dir);
     }
 }
@@ -592,7 +617,7 @@ fn transport_rejects_wrong_device_and_exposes_history_recovery_without_queue_ove
         .unwrap()
         .tasks
         .is_empty());
-    server.database.restore_generation().unwrap();
+    server.restore();
     let error = Transport::new(server.config.clone())
         .unwrap()
         .exchange(&client.request().unwrap())

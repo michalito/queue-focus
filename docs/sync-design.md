@@ -214,7 +214,7 @@ a poll only once the two clocks are more than two seconds out of step.
 A device sends `X-Queue-Focus-Accept: unchanged` with every request. A server
 that knows it answers a poll from a device that is up to date without the
 `snapshot` field. Up to date means the checkpoint names this dataset and
-generation, and the newest revision and hash in the history. That takes three
+generation, and the newest revision and hash in the history. That takes a few
 short reads, and no write but the clock's once a minute. Everything else, a
 command's receipt included, is answered in full. The bodies refuse fields they do not know, so this header
 is where new abilities are agreed on: an older server passes over it and
@@ -305,6 +305,13 @@ returns its original outcome together with the current snapshot.
 
 Keep command receipts and tombstone IDs indefinitely initially. Receipts need
 command identity/hash and result, not permanent copies of deleted task titles.
+The tombstones are part of the state that every command reads and writes again,
+39 bytes for each task there ever was. A command that takes 1 ms at first takes
+3 to 5 ms after 10,000 tasks and 11 ms after 30,000, and the poll of a device
+that is up to date does not read it, so they stay there. A table of their own needs a second schema, and an older server
+would refuse the file: going back would mean restoring a backup, and recovery on
+every device. Do it with the first change that needs a new schema anyway, and
+have one release read it before the next one writes it.
 The short-lived undo record is removed/invalidated on the next mutation.
 No client uploads a whole snapshot to overwrite the server.
 
@@ -312,16 +319,24 @@ Validate bounds, identifiers, uniqueness, bucket invariants and version
 compatibility before applying a remote snapshot or command. HTTP timeouts,
 response limits and disabled cross-origin redirects prevent unbounded work or
 credential forwarding. HTTPS is required except explicit loopback development.
+The server looks a caller up before it takes anything in, so that nobody without
+a token can hold up the devices; the check in the command's own transaction is
+the one that counts. What a stranger still sends is let go by for up to three
+seconds before the refusal, as closing the connection on a sender can cost it
+the answer, and a device that is not told goes on trying.
+
 Only the server itself can stop a device. It refuses in JSON with a `message`
 and a `reason`, both always there. Such a 4xx for authentication,
 configuration or protocol suspends exchange with Needs attention and an
 actionable repair/export path. Do not discard the head: a prior attempt may
 have committed before its response was lost. A 4xx without a receipt does not
-prove the command never applied. After token or server configuration repair,
-retry the same command identity. The suspension is saved, for `qf-sync status`
-to show, and lifted by a retry or by the next start of the app, which finds out
-whether it still holds. A history mismatch is never lifted. Either holds from
-the moment it is known, even if the journal cannot be written to say so.
+prove the command never applied. So the server refuses only what a request did
+wrong: anything in its own file that it cannot use is a 500, which passes. After
+token or server configuration repair, retry the same command identity. The
+suspension is saved, for `qf-sync status` to show, and lifted by a retry or by
+the next start of the app, which finds out whether it still holds. A history
+mismatch is never lifted. Either holds from the moment it is known, even if the
+journal cannot be written to say so.
 
 Any other answer is no word of the server's: most come from something in front
 of it. Traefik, for one, answers with a 502, and then with a 404 of its own
