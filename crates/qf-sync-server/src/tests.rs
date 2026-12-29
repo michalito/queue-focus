@@ -686,72 +686,111 @@ fn the_clock_is_saved_now_and_then_and_as_the_server_stops() {
 }
 
 /// The file is held to the rules a request is. What it fails of them is not
-/// the device's doing: told so, it would stop until its user acts, and what
-/// is wrong is only the server's to put right. Nor is the log to quote it.
+/// the device's doing: told so, it would stop until its user acts, or go into
+/// recovery for good, and what is wrong is only the server's to put right.
+/// Nor is the log to quote it.
 #[test]
 fn what_is_damaged_in_the_file_is_not_held_against_the_device() {
     let mut f = Fixture::new();
     let snapshot = f.initialize();
     let command = request(&snapshot, create(&snapshot, "secret"));
-    let snapshot = queue(f.database.exchange(&caller(&f.device), &command, at(100)));
-    let aside = f.aside();
-    let path = f.directory.join("queue.db");
-    let good: String = aside
-        .query_row("SELECT state FROM dataset", [], |row| row.get(0))
-        .unwrap();
-    let damage = [
-        ("dataset", "state", "{"),
-        ("dataset", "state", r#"{"snapshot":"secret"}"#),
-        // Well formed, but there is no task without an ID that was used.
-        (
-            "dataset",
-            "state",
-            &good.replace(r#""used_ids":["#, r#""used_ids":[],"was":["#),
-        ),
-        (
-            "dataset",
-            "state",
-            &good.replace(r#""revision":2"#, r#""revision":0"#),
-        ),
-        ("receipts", "outcome", r#"{"status":"secret"}"#),
-    ];
-    for (table, column, value) in damage {
-        let set = |value: &str| {
-            aside
-                .execute(&format!("UPDATE {table} SET {column}=?1"), [value])
-                .unwrap()
-        };
-        let before: String = aside
-            .query_row(&format!("SELECT {column} FROM {table}"), [], |r| r.get(0))
-            .unwrap();
-        set(value);
-        // The command again, for its receipt.
-        let failed = f.database.exchange(&caller(&f.device), &command, at(101));
-        match failed.map(|_| ()) {
-            Err(Error::Storage(problem)) => {
-                assert!(problem.contains("damaged"), "{problem}");
-                assert!(!problem.contains("secret"), "{problem}");
-            }
-            other => panic!("{table} as {value}: {other:?}"),
+    let caller = caller(&f.device);
+    f.database.exchange(&caller, &command, at(100)).unwrap();
+    let damaged = |result: Result<(), Error>, damage: &str| match result {
+        Err(Error::Storage(problem)) => {
+            assert!(problem.contains("damaged"), "{damage}: {problem}");
+            assert!(!problem.contains("secret"), "{damage}: {problem}");
         }
-        if table == "dataset" {
-            assert!(matches!(
-                Database::open_at(&path, at(101)).map(|_| ()),
-                Err(Error::Storage(_))
-            ));
-        }
-        set(&before);
+        other => panic!("{damage}: {other:?}"),
+    };
+    let mut copies = 0;
+    // A server on a copy of the file, which is damaged under it.
+    let mut served = |damage: &str| {
+        copies += 1;
+        let path = f.directory.join(format!("{copies}.db"));
+        f.database.backup(&path).unwrap();
+        let database = Database::open_at(&path, at(100)).unwrap();
+        let aside = rusqlite::Connection::open(&path).unwrap();
+        aside.execute_batch(damage).unwrap();
+        (database, path)
+    };
+    for damage in [
+        "UPDATE dataset SET state='{'",
+        r#"UPDATE dataset SET state='{"snapshot":"secret"}'"#,
+        // The first fits the format, but not the rules: a task that is there
+        // was never made. Nor does the second: a queue before its first change
+        // is empty.
+        "UPDATE dataset SET state=json_set(state, '$.used_ids', json('[]'))",
+        "UPDATE dataset SET state=json_set(state, '$.snapshot.revision', 0)",
+        "UPDATE dataset SET last_time=-1",
+        "UPDATE history SET fingerprint='secret'",
+    ] {
+        let (mut database, path) = served(damage);
+        let answer = database.exchange(&caller, &command, at(101));
+        damaged(answer.map(|_| ()), damage);
+        damaged(Database::open_at(&path, at(101)).map(|_| ()), damage);
     }
-    let again = f.database.exchange(&caller(&f.device), &command, at(102));
-    assert_eq!(queue(again), snapshot);
+    // The device would refuse a receipt of a change the queue has not seen.
+    for receipt in [
+        r#"{"status":"secret"}"#,
+        r#"{"status":"applied","revision":900}"#,
+    ] {
+        let damage = format!("UPDATE receipts SET outcome='{receipt}'");
+        let answer = served(&damage).0.exchange(&caller, &command, at(101));
+        damaged(answer.map(|_| ()), receipt);
+    }
+    // The queue is one change behind its history.
+    let ahead =
+        "INSERT INTO history SELECT revision + 1, fingerprint FROM history WHERE revision=2";
+    let (_, path) = served(ahead);
+    damaged(Database::open_at(&path, at(101)).map(|_| ()), ahead);
 
-    aside
-        .execute("UPDATE history SET fingerprint='elsewhere'", [])
+    let (mut database, _) = served(&format!("UPDATE dataset SET last_time={}", i64::MAX));
+    database.exchange(&caller, &command, at(101)).unwrap();
+    let beyond = database.exchange(&caller, &command, at(102));
+    assert!(matches!(beyond, Err(Error::Storage(_))));
+}
+
+/// The operator's commands run beside the server, a backup every day.
+#[test]
+fn a_queue_that_changes_meanwhile_is_not_taken_for_damaged() {
+    let mut f = Fixture::new();
+    let mut snapshot = f.initialize();
+    let path = f.directory.join("queue.db");
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let opening = scope.spawn(|| {
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                Database::open_at(&path, at(100)).unwrap();
+            }
+        });
+        for number in 0..300 {
+            let command = create(&snapshot, &format!("task {number}"));
+            snapshot = f.send(&snapshot, command, 100).snapshot;
+        }
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        opening.join().unwrap();
+    });
+}
+
+/// What SQLite says is not repeated, as it can be anything.
+#[test]
+fn what_sqlite_says_is_told_by_its_code() {
+    let mut f = Fixture::new();
+    f.initialize();
+    f.aside()
+        .execute_batch(
+            "CREATE TRIGGER telling BEFORE INSERT ON devices \
+             BEGIN SELECT RAISE(ABORT, 'secret'); END;",
+        )
         .unwrap();
-    assert!(matches!(
-        Database::open_at(&path, at(102)).map(|_| ()),
-        Err(Error::Storage(_))
-    ));
+    match f.database.enroll("Ubuntu").map(|_| ()) {
+        Err(Error::Storage(problem)) => {
+            assert!(!problem.contains("secret"), "{problem}");
+            assert!(problem.contains("1811"), "{problem}");
+        }
+        other => panic!("{other:?}"),
+    }
 }
 
 /// One that is lost took its UUID with it: it is found by its label.

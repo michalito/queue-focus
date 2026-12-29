@@ -25,7 +25,7 @@ async fn listen(f: &Fixture) -> SocketAddr {
 fn begin(address: SocketAddr, token: &str, device: Id, length: usize, body: &[u8]) -> TcpStream {
     let mut stream = TcpStream::connect(address).unwrap();
     stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
+        .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
     write!(
         stream,
@@ -64,7 +64,7 @@ fn poll(address: SocketAddr, device: &Enrollment) -> u16 {
 fn health(address: SocketAddr) -> u16 {
     let mut stream = TcpStream::connect(address).unwrap();
     stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
+        .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
     write!(
         stream,
@@ -95,9 +95,22 @@ async fn strangers_who_send_slowly_keep_no_device_out() {
     assert_eq!(health(address), 200);
     for stranger in open {
         let (status, body) = answer(stranger);
-        assert_eq!(status, 401, "without waiting for the rest");
+        assert_eq!(status, 401, "without waiting for all of it");
         let body: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert!(body["message"].is_string() && body["reason"].is_null());
+    }
+}
+
+/// A device that is told nothing goes on asking, where it should stop. Closing
+/// the connection on one that is still sending can cost it the answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_reaches_a_device_that_has_much_to_send() {
+    let f = Fixture::new();
+    let address = listen(&f).await;
+    let body = vec![b' '; 3_000_000];
+    for _ in 0..40 {
+        let stream = begin(address, "revoked", f.device.device, body.len(), &body);
+        assert_eq!(answer(stream).0, 401);
     }
 }
 
@@ -143,7 +156,10 @@ async fn a_damaged_queue_is_a_failure_of_the_server_s() {
     f.initialize();
     let app = router(Database::open(&f.directory.join("queue.db")).unwrap());
     f.aside()
-        .execute("UPDATE dataset SET state='{}'", [])
+        .execute(
+            "UPDATE dataset SET state=json_set(state, '$.snapshot.revision', 0)",
+            [],
+        )
         .unwrap();
     let poll = Request::post("/v1/exchange")
         .header("content-type", "application/json")

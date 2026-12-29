@@ -31,16 +31,20 @@ The default listen address is `127.0.0.1:8787`.
 Keep each enrollment token in that device's private credential file during
 client setup. Do not put it in a URL, Compose file, source control or shared
 logs. Enrollment output contains the secret; run it in a private terminal.
-The enrollment UUID is safe to use for revocation and rotation:
+The device's UUID is not secret. Revocation and rotation go by it, and
+`devices` lists them all, in the order they were enrolled, with the label each
+was given: that is how to find the UUID of a device that is lost.
 
 ```sh
+qf-sync-server devices /data/queue.db
 qf-sync-server revoke /data/queue.db DEVICE_UUID
 qf-sync-server rotate /data/queue.db DEVICE_UUID
 ```
 
 Rotation retains the UUID so retries can still find that device's previous
-receipts. Put the replacement token on the same device. Revocation affects
-subsequent transactions; a transaction already committed remains committed.
+receipts. Put the replacement token on the same device. It also lets a device
+that was revoked in again. Revocation affects subsequent transactions; a
+transaction already committed remains committed.
 
 ## Dokploy on the VPS
 
@@ -76,9 +80,18 @@ data directory must have mode 0700.
 to date, so polling costs little traffic, and one small write a minute to
 save the clock; versions up to 0.7.2 do not send it, and cost a write and the
 whole queue each time. Devices and the server can be upgraded in any order.
-Requests have a 4 MiB limit, at most eight requests are admitted before
-reading bodies, and request processing has a 30-second deadline. A timeout does
-not mean a command failed: clients retain and retry the same command ID.
+Requests have a 4 MiB limit and a 30-second deadline. The token is checked
+before anything else: what a stranger sends is not kept, and takes up none of
+the eight places there are for devices' requests. When those are taken, a
+device is told that the server is busy, and `/health` still answers. A timeout
+does not mean a command failed: clients retain and retry the same command ID.
+
+A failure of storage is written to the container's log, by SQLite's error code
+or as what is damaged, never with anything of the queue. The device is answered
+500 and goes on trying, so nothing is lost while it is put right.
+
+A server that is told to stop finishes what is under way and saves its clock,
+within three seconds.
 
 ## Consistent backups
 
@@ -118,6 +131,10 @@ References: [SQLite backup API](https://www.sqlite.org/backup.html) and
    will report that recovery is required. Export and reconcile their pending
    work through the client recovery flow; do not delete their journals or
    bypass their history checks.
+
+`restore-generation` refuses a database that is in use, by a server or by
+another command. On the queue that is being served it would put every device
+into recovery.
 
 The generation change invalidates old concurrency tokens and undo eligibility.
 Task identities and timer elapsed time are preserved. The server also retains

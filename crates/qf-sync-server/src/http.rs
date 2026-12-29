@@ -3,12 +3,13 @@
 
 use crate::{clock, Caller, Database, Error};
 use axum::{
+    body::HttpBody,
     extract::{rejection::JsonRejection, DefaultBodyLimit, FromRequest, Request, State},
     http::{HeaderMap, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
-    Json, Router,
+    Json, RequestExt, Router,
 };
 use qf_core::sync::{
     ExchangeRequest, ExchangeResponse, Rejection, ACCEPT_HEADER, ACCEPT_UNCHANGED, DEVICE_HEADER,
@@ -16,8 +17,9 @@ use qf_core::sync::{
 };
 use serde::Serialize;
 use std::{
-    future::{Future, IntoFuture},
+    future::{poll_fn, Future, IntoFuture},
     io,
+    pin::Pin,
     sync::Arc,
     time::Duration,
 };
@@ -29,6 +31,8 @@ use tokio::{
 /// How many requests are taken in at once. Each can be `MAX_HTTP_BYTES` long.
 pub(crate) const SLOTS: usize = 8;
 const DEADLINE: Duration = Duration::from_secs(30);
+/// How long one who is refused may go on sending.
+const PATIENCE: Duration = Duration::from_secs(3);
 /// How long a server that is stopped waits for what is under way. Docker
 /// kills one that takes ten seconds.
 const GRACE: Duration = Duration::from_secs(3);
@@ -44,20 +48,29 @@ impl App {
     /// wait go in turn, and one who has left by then is passed over. Work that
     /// has begun is finished, whoever leaves.
     ///
-    /// A device is only told that storage failed. How is said here, for the
-    /// operator.
+    /// A device is only told that storage failed, if it is still there. How is
+    /// said here, for the operator.
     async fn with<T: Send + 'static>(
         &self,
         work: impl FnOnce(&mut Database) -> Result<T, Error> + Send + 'static,
     ) -> Result<T, Error> {
         let mut database = self.database.clone().lock_owned().await;
-        let result = tokio::task::spawn_blocking(move || work(&mut database))
+        tokio::task::spawn_blocking(move || {
+            let result = work(&mut database);
+            if let Err(Error::Storage(problem)) = &result {
+                eprintln!("qf-sync-server: storage failed: {problem}");
+            }
+            result
+        })
+        .await
+        .unwrap_or_else(|_| Err(Error::Storage("the work on the database stopped".into())))
+    }
+
+    /// The device a request comes from.
+    async fn known(&self, headers: &HeaderMap) -> Result<Caller, Error> {
+        let caller = caller(headers).ok_or(Error::Unauthorized)?;
+        self.with(move |database| database.authenticate(&caller).map(|()| caller))
             .await
-            .unwrap_or_else(|error| Err(Error::Storage(error.to_string())));
-        if let Err(Error::Storage(problem)) = &result {
-            eprintln!("qf-sync-server: storage failed: {problem}");
-        }
-        result
     }
 }
 
@@ -115,16 +128,19 @@ async fn health(State(app): State<App>) -> StatusCode {
     }
 }
 
-/// Who asks is settled first. A stranger costs one look-up in the database:
-/// it holds none of the slots the devices need, and its body is not read.
+/// Who asks is settled first. A stranger costs one look-up in the database: it
+/// holds none of the slots the devices need, and nothing it sends is kept.
 async fn exchange(
     State(app): State<App>,
     request: Request,
 ) -> Result<Json<ExchangeResponse>, Refusal> {
-    let caller = caller(request.headers()).ok_or(Error::Unauthorized)?;
-    let caller = app
-        .with(move |database| database.authenticate(&caller).map(|()| caller))
-        .await?;
+    let caller = match app.known(request.headers()).await {
+        Ok(caller) => caller,
+        Err(error) => {
+            let_pass(request).await;
+            return Err(error.into());
+        }
+    };
     let _slot = app.slots.try_acquire().map_err(|_| {
         Refusal::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -136,6 +152,16 @@ async fn exchange(
         .with(move |database| database.exchange(&caller, &request, clock::now))
         .await?;
     Ok(Json(response))
+}
+
+/// Let the rest of a request go by before it is refused, but not for longer
+/// than `PATIENCE`. The answer can be lost on one who is still sending when the
+/// connection is closed, and a device that is not told goes on asking.
+async fn let_pass(request: Request) {
+    let mut body = request.with_limited_body().into_body();
+    let rest =
+        async { while let Some(Ok(_)) = poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await {} };
+    let _ = tokio::time::timeout(PATIENCE, rest).await;
 }
 
 fn caller(headers: &HeaderMap) -> Option<Caller> {

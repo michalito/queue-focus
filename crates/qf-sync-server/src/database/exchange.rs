@@ -59,7 +59,12 @@ impl Database {
             if owner != caller.device.to_string() || hash != fingerprint {
                 return Err(Error::ReceiptMismatch);
             }
-            serde_json::from_str(&outcome).map_err(|_| Error::damaged("receipt"))?
+            match serde_json::from_str(&outcome) {
+                Ok(ReceiptOutcome::Applied { revision }) if revision > state.snapshot.revision => {
+                    return Err(Error::damaged("receipt"))
+                }
+                outcome => outcome.map_err(|_| Error::damaged("receipt"))?,
+            }
         } else {
             let outcome = match state.apply(command, server_time) {
                 Ok(()) => {

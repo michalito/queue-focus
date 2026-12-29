@@ -99,17 +99,20 @@ impl Database {
             ));
         }
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-        let connection = open_connection(path)?;
+        let mut connection = open_connection(path)?;
         let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
         if version != SCHEMA {
             return Err(Error::Invalid(
                 "unsupported database schema; refusing to serve".into(),
             ));
         }
-        let (state, last_time) = read_dataset(&connection)?;
-        if !is_newest(&connection, &state.snapshot.checkpoint())? {
+        // In one go: a server can be changing both meanwhile.
+        let tx = connection.transaction()?;
+        let (state, last_time) = read_dataset(&tx)?;
+        if !is_newest(&tx, &state.snapshot.checkpoint())? {
             return Err(Error::damaged("history"));
         }
+        tx.finish()?;
         Ok(Self {
             connection,
             dataset: state.snapshot.dataset,
@@ -193,7 +196,7 @@ fn is_newest(conn: &Connection, checkpoint: &Checkpoint) -> Result<bool, Error> 
         [],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    Ok(integer(checkpoint.revision)? == revision && checkpoint.history == fingerprint)
+    Ok(u64::try_from(revision) == Ok(checkpoint.revision) && checkpoint.history == fingerprint)
 }
 /// Refuse a device whose queue is not an earlier state of this one.
 fn verify_checkpoint(
@@ -201,13 +204,20 @@ fn verify_checkpoint(
     state: &ServerState,
     checkpoint: &Checkpoint,
 ) -> Result<(), Error> {
-    let historical: Option<String> = conn
-        .query_row(
-            "SELECT fingerprint FROM history WHERE revision=?1",
-            [integer(checkpoint.revision)?],
-            |row| row.get(0),
-        )
-        .optional()?;
+    // A revision the file has no room for is not in it either.
+    let historical: Option<String> = match i64::try_from(checkpoint.revision) {
+        Ok(revision) => conn
+            .query_row(
+                "SELECT fingerprint FROM history WHERE revision=?1",
+                [revision],
+                |row| row.get(0),
+            )
+            .optional()?,
+        Err(_) => None,
+    };
+    if historical.as_deref().is_some_and(|hash| !valid_hash(hash)) {
+        return Err(Error::damaged("history"));
+    }
     checkpoint
         .verify(&state.snapshot, historical.as_deref())
         .map_err(Error::Protocol)
@@ -216,7 +226,7 @@ fn json(value: &impl Serialize) -> Result<String, Error> {
     serde_json::to_string(value).map_err(|_| Error::Storage("cannot write JSON".into()))
 }
 fn integer(value: u64) -> Result<i64, Error> {
-    i64::try_from(value).map_err(|_| Error::Invalid("integer exceeds database range".into()))
+    i64::try_from(value).map_err(|_| Error::Storage("a number is too large to be saved".into()))
 }
 fn parent(path: &Path) -> &Path {
     path.parent()

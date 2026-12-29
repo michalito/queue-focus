@@ -11,7 +11,7 @@ pub enum Error {
     ReceiptMismatch,
     /// The request is refused.
     Protocol(Rejection),
-    /// What is asked for cannot be done, mostly by the operator.
+    /// What the operator asks for cannot be done.
     Invalid(String),
     /// The file cannot be read or written, or what it holds cannot be used.
     /// Written to the log, so it must not quote the queue.
@@ -45,7 +45,11 @@ impl std::error::Error for Error {}
 
 impl From<rusqlite::Error> for Error {
     fn from(e: rusqlite::Error) -> Self {
-        Self::Storage(e.to_string())
+        Self::Storage(match e {
+            // By its code: its own message can quote anything.
+            rusqlite::Error::SqliteFailure(e, _) => e.to_string(),
+            e => e.to_string(),
+        })
     }
 }
 
